@@ -42,5 +42,6 @@ nav:
   - Главная: index.md
   - Разбор проекта: project-review.md
   - Архитектура: architecture.md
+  - Интерфейс: ui.md
   - Как мы работаем: contributing.md
   - Решения (ADR): adr/index.md

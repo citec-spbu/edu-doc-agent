@@ -27,7 +27,7 @@ run-api:  ## API локально с автоперезагрузкой
 	uv run uvicorn edu_doc_agent.main:app --reload
 
 run-ui:  ## UI локально
-	uv run streamlit run ui/app.py
+	uv run streamlit run ui/app.py --server.address=0.0.0.0 --server.port=8501
 
 up:  ## Вся система в Docker
 	docker compose up --build
