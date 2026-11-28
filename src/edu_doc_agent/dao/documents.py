@@ -1,6 +1,7 @@
 """Репозиторий для управления метаданными документов сессии в PostgreSQL."""
 
-from uuid import UUID
+from typing import Literal
+from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -11,6 +12,9 @@ from edu_doc_agent.dao.models import Document, Run, Session
 from edu_doc_agent.dao.repositories import ActiveRunConflictError
 
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
+DocumentKind = Literal["input", "check_protocol", "corrected_document"]
+OutputDocumentKind = Literal["check_protocol", "corrected_document"]
+_OUTPUT_DOCUMENT_KINDS = frozenset({"check_protocol", "corrected_document"})
 
 
 class DocumentCreateRolledBackError(Exception):
@@ -38,7 +42,7 @@ class DocumentDAO:
         doc_type: str | None = None,
         derived_from: UUID | None = None,
     ) -> Document:
-        """Сохраняет документ; только DocumentCreateRolledBackError разрешает компенсацию.
+        """Сохраняет входной документ; только DocumentCreateRolledBackError разрешает компенсацию.
 
         Любая другая ошибка может означать потерянное подтверждение COMMIT,
         включая ошибку при возврате/закрытии сессии после успешной фиксации.
@@ -52,6 +56,7 @@ class DocumentDAO:
             doc = Document(
                 id=doc_id,
                 session_id=session_id,
+                kind="input",
                 filename=filename,
                 content_type=content_type,
                 size_bytes=size_bytes,
@@ -72,12 +77,93 @@ class DocumentDAO:
             await db.commit()
             return doc
 
+    async def register_output_document(
+        self,
+        *,
+        session_id: str,
+        run_id: UUID,
+        filename: str,
+        content_type: str,
+        size_bytes: int,
+        storage_key: str,
+        kind: OutputDocumentKind,
+        doc_id: UUID | None = None,
+        doc_type: str | None = None,
+        derived_from: UUID | None = None,
+    ) -> Document:
+        """Идемпотентно регистрирует выходной артефакт графа, сохранённый в FileStorage.
+
+        Повторный вызов с тем же (run_id, storage_key) не создаёт дубль и возвращает
+        существующую запись. Попытка переиспользовать storage_key в другой сессии или
+        в другом run завершается ValueError.
+        """
+        if kind not in _OUTPUT_DOCUMENT_KINDS:
+            raise ValueError(f"Unsupported output document kind: {kind!r}")
+        if size_bytes <= 0:
+            raise ValueError("Document size_bytes must be positive")
+
+        actual_doc_id = doc_id or uuid4()
+        async with self._session_factory() as db:
+            stmt = (
+                pg_insert(Document)
+                .values(
+                    id=actual_doc_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    kind=kind,
+                    filename=filename,
+                    content_type=content_type,
+                    size_bytes=size_bytes,
+                    storage_key=storage_key,
+                    doc_type=doc_type,
+                    derived_from=derived_from,
+                )
+                .on_conflict_do_nothing(index_elements=[Document.storage_key])
+            )
+            await db.execute(stmt)
+            existing = await db.scalar(select(Document).where(Document.storage_key == storage_key))
+            if existing is None:
+                await db.rollback()
+                raise RuntimeError(f"Failed to register output document: storage_key={storage_key}")
+            if existing.session_id != session_id or existing.run_id != run_id:
+                await db.rollback()
+                raise ValueError(
+                    "Storage key is already registered for another session or run: "
+                    f"storage_key={storage_key}"
+                )
+            await db.commit()
+            return existing
+
     async def list_by_session(self, session_id: str) -> list[Document]:
         """Возвращает доступный пакет сессии без логически удалённых документов."""
         async with self._session_factory() as db:
             stmt = (
                 select(Document)
                 .where(Document.session_id == session_id, Document.deletion_pending.is_(False))
+                .order_by(Document.created_at.asc(), Document.id.asc())
+            )
+            result = await db.execute(stmt)
+            return list(result.scalars().all())
+
+    async def list_by_run(
+        self,
+        session_id: str,
+        run_id: UUID,
+        *,
+        output_only: bool = True,
+    ) -> list[Document]:
+        """Возвращает доступные документы, созданные в рамках указанного run."""
+        conditions = [
+            Document.session_id == session_id,
+            Document.run_id == run_id,
+            Document.deletion_pending.is_(False),
+        ]
+        if output_only:
+            conditions.append(Document.kind != "input")
+        async with self._session_factory() as db:
+            stmt = (
+                select(Document)
+                .where(*conditions)
                 .order_by(Document.created_at.asc(), Document.id.asc())
             )
             result = await db.execute(stmt)
