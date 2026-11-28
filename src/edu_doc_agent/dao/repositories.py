@@ -1,19 +1,20 @@
 """Репозиторий для управления каноническим состоянием Session и Run в PostgreSQL."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import func
 
 from edu_doc_agent.dao.database import async_session_maker
-from edu_doc_agent.dao.models import Message, Run, Session
+from edu_doc_agent.dao.models import Document, Message, Run, Session
 
 ACTIVE_RUN_CONSTRAINT = "uq_runs_active_session"
+ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
 _ERROR_RECONCILE_EXHAUSTED = "Исчерпан лимит попыток восстановления задачи."
 
 
@@ -27,12 +28,43 @@ class ReconciledRun:
     reconcile_pending: bool = False
 
 
+@dataclass(frozen=True)
+class SessionSummary:
+    """Агрегированная строка сессии для листинга без N+1."""
+
+    session_id: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    last_run_status: str | None
+    documents_count: int
+
+
+@dataclass(frozen=True)
+class SessionSnapshot:
+    """Полный консистентный снимок сессии из одной read-only транзакции."""
+
+    session: Session
+    active_run: Run | None
+    last_run: Run | None
+    messages: list[Message]
+    documents: list[Document]
+
+
 class ActiveRunConflictError(Exception):
     """В рамках данной сессии уже существует активный запуск (run)."""
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         super().__init__(f"Active run already exists for session '{session_id}'")
+
+
+class SessionAlreadyExistsError(Exception):
+    """Сессия с указанным идентификатором уже существует."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        super().__init__(f"Session '{session_id}' already exists")
 
 
 def _is_active_run_conflict(exc: IntegrityError) -> bool:
@@ -479,3 +511,157 @@ class SessionRunDAO:
             stmt = select(Run).where(Run.id == run_id, Run.session_id == session_id)
             result = await db.execute(stmt)
             return result.scalar_one_or_none()
+
+    async def create_session(self, session_id: str | None = None) -> Session:
+        """Создаёт новую сессию со статусом 'active'.
+
+        Если session_id не передан, генерирует UUID на сервере.
+        Если сессия с таким ID уже существует, бросает SessionAlreadyExistsError.
+        """
+        actual_session_id = session_id if session_id is not None else str(uuid4())
+        async with self._session_factory() as db:
+            stmt = (
+                pg_insert(Session)
+                .values(id=actual_session_id, status="active")
+                .on_conflict_do_nothing(index_elements=[Session.id])
+                .returning(Session)
+            )
+            created = (await db.execute(stmt)).scalar_one_or_none()
+            if created is None:
+                await db.rollback()
+                raise SessionAlreadyExistsError(actual_session_id)
+            await db.commit()
+            return created
+
+    async def list_sessions(
+        self,
+        *,
+        status: str | None = "active",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[SessionSummary]:
+        """Возвращает список сессий одним SQL-запросом в read-only транзакции без N+1."""
+        active_priority = case((Run.status.in_(ACTIVE_RUN_STATUSES), 0), else_=1)
+        latest_run_sq = (
+            select(
+                Run.session_id.label("session_id"),
+                Run.status.label("run_status"),
+                Run.updated_at.label("run_updated_at"),
+            )
+            .distinct(Run.session_id)
+            .order_by(
+                Run.session_id,
+                active_priority.asc(),
+                Run.updated_at.desc(),
+                Run.created_at.desc(),
+                Run.id.desc(),
+            )
+            .subquery("latest_run")
+        )
+        doc_stats_sq = (
+            select(
+                Document.session_id.label("session_id"),
+                func.count(Document.id).label("documents_count"),
+                func.max(Document.created_at).label("last_doc_at"),
+            )
+            .where(Document.deletion_pending.is_(False))
+            .group_by(Document.session_id)
+            .subquery("doc_stats")
+        )
+        last_activity = func.greatest(
+            Session.updated_at,
+            func.coalesce(latest_run_sq.c.run_updated_at, Session.updated_at),
+            func.coalesce(doc_stats_sq.c.last_doc_at, Session.updated_at),
+        )
+
+        stmt = (
+            select(
+                Session.id,
+                Session.status,
+                Session.created_at,
+                Session.updated_at,
+                latest_run_sq.c.run_status,
+                func.coalesce(doc_stats_sq.c.documents_count, 0).label("documents_count"),
+            )
+            .outerjoin(latest_run_sq, latest_run_sq.c.session_id == Session.id)
+            .outerjoin(doc_stats_sq, doc_stats_sq.c.session_id == Session.id)
+        )
+        if status is not None:
+            stmt = stmt.where(Session.status == status)
+        stmt = (
+            stmt.order_by(last_activity.desc(), Session.created_at.desc(), Session.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+
+        async with self._session_factory() as db:
+            await db.execute(text("SET TRANSACTION READ ONLY"))
+            result = await db.execute(stmt)
+            return [
+                SessionSummary(
+                    session_id=row.id,
+                    status=row.status,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    last_run_status=row.run_status,
+                    documents_count=int(row.documents_count),
+                )
+                for row in result.all()
+            ]
+
+    async def get_session_snapshot(self, session_id: str) -> SessionSnapshot | None:
+        """Читает полный агрегированный снимок сессии в одной короткой read-only транзакции."""
+        active_priority = case((Run.status.in_(ACTIVE_RUN_STATUSES), 0), else_=1)
+        role_order = case((Message.role == "user", 0), else_=1)
+
+        async with self._session_factory() as db:
+            await db.execute(text("SET TRANSACTION READ ONLY"))
+
+            session = await db.scalar(select(Session).where(Session.id == session_id))
+            if session is None:
+                return None
+
+            target_run = await db.scalar(
+                select(Run)
+                .where(Run.session_id == session_id)
+                .order_by(
+                    active_priority.asc(),
+                    Run.updated_at.desc(),
+                    Run.created_at.desc(),
+                    Run.id.desc(),
+                )
+                .limit(1)
+            )
+            if target_run is not None and target_run.status in ACTIVE_RUN_STATUSES:
+                active_run: Run | None = target_run
+                last_run: Run | None = None
+            else:
+                active_run = None
+                last_run = target_run
+
+            messages_result = await db.execute(
+                select(Message)
+                .where(Message.session_id == session_id)
+                .order_by(
+                    Message.created_at.asc(),
+                    Message.sequence.asc(),
+                    role_order.asc(),
+                    Message.id.asc(),
+                )
+            )
+            messages = list(messages_result.scalars().all())
+
+            documents_result = await db.execute(
+                select(Document)
+                .where(Document.session_id == session_id, Document.deletion_pending.is_(False))
+                .order_by(Document.created_at.asc(), Document.id.asc())
+            )
+            documents = list(documents_result.scalars().all())
+
+            return SessionSnapshot(
+                session=session,
+                active_run=active_run,
+                last_run=last_run,
+                messages=messages,
+                documents=documents,
+            )
