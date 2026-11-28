@@ -151,18 +151,23 @@ SHA-256 вычисляется от полного идентификатора 
 
 ## Управление сессиями (Sessions API)
 
-Эндпоинты управления сессиями (`router.py`, префикс `/api/v1/sessions`) позволяют UI создавать сессии, получать список активных/архивных областей и восстанавливать полное состояние диалога после перезагрузки браузера за один HTTP-запрос. Все запросы чтения выполняются через `SessionRunDAO` в коротких `READ ONLY` транзакциях PostgreSQL.
+Эндпоинты управления сессиями (`router.py`, префикс `/api/v1/sessions`) позволяют UI создавать рабочие области, редактировать их название и описание, получать список сессий и восстанавливать полное состояние диалога после перезагрузки браузера за один HTTP-запрос.
+
+Таблица `sessions` хранит `id`, `status` (`active` / `archived`), опциональные `title` (`VARCHAR(255)`, nullable) и `description` (`TEXT`, nullable, добавлены миграцией `6ded79fc91c6`), `created_at` и `updated_at`. Неявное создание сессии в `POST /{session_id}/process` и `POST /{session_id}/documents` оставляет `title` и `description` равными `null`.
+
+Идентификатор `session_id` проходит единую проверку: отклоняются пустые строки, ведущие/хвостовые пробелы, dot-сегменты (`.` и `..`), разделители пути (`/` и `\`) и управляющие ASCII-символы (`U+0000`–`U+001F`, `U+007F`). В сегменте пути это даёт `400 Bad Request`, в JSON-теле `POST /api/v1/sessions` — `422 Unprocessable Entity`.
 
 - **`POST /api/v1/sessions`** (`201 Created`, `SessionResponse`) — создаёт новую сессию со статусом `active`.
-  - Тело запроса (`CreateSessionRequest`) опционально: можно передать `session_id` или оставить тело пустым (тогда `session_id` генерируется сервером как UUID).
-  - Некорректный `session_id` (пустая/пробельная строка, NUL или `/`) → `422 Unprocessable Entity`.
+  - Тело запроса (`CreateSessionRequest`) опционально: можно передать `session_id`, `title` (до 255 символов) и `description` либо оставить тело пустым (тогда `session_id` генерируется сервером как UUID).
   - Попытка создать сессию с уже существующим `session_id` → `409 Conflict`.
-- **`GET /api/v1/sessions`** (`200 OK`, `SessionListResponse`) — список сессий, отсортированных по дате последней активности (`DESC`: максимум из `sessions.updated_at`, времени последнего/активного `run` и времени последней загрузки документа).
+- **`PATCH /api/v1/sessions/{session_id}`** (`200 OK`, `SessionResponse` / `404 Not Found`) — обновляет `title` и/или `description` существующей сессии (`UpdateSessionRequest`), обновляя `sessions.updated_at`.
+  - Передаются только изменяемые поля; явно переданный пустой или пробельный `title` → `422 Unprocessable Entity`.
+- **`GET /api/v1/sessions`** (`200 OK`, `SessionListResponse`) — список сессий, отсортированных по дате последней активности (`DESC`).
   - Query-параметры: `status` (`active` по умолчанию; также допустимы `archived` и `all`), `limit` (1–200, по умолчанию 50), `offset` (≥ 0, по умолчанию 0).
-  - Выполняется одним SQL-запросом без N+1 (подзапросы `DISTINCT ON` для последнего/активного запуска и `GROUP BY` для счётчика доступных документов).
-  - Каждая запись (`SessionSummaryResponse`) содержит `session_id`, `status`, `created_at`, `updated_at`, `last_run_status` (статус активного запуска, либо последнего завершённого, либо `null`) и `documents_count` (число доступных документов без `deletion_pending = true`).
-- **`GET /api/v1/sessions/{session_id}`** (`200 OK`, `SessionSnapshotResponse` / `404 Not Found`) — полный агрегированный снимок сессии из одной консистентной `READ ONLY` транзакции:
-  - метаданные сессии: `session_id`, `status`, `created_at`, `updated_at`;
+  - Выполняется через `SessionRunDAO` одним SQL-запросом в короткой `READ ONLY` транзакции без N+1 (подзапросы `DISTINCT ON` для активного/последнего запуска и `GROUP BY` для счётчика доступных документов).
+  - Каждая запись (`SessionSummaryResponse`) содержит `session_id`, `status`, `title`, `description`, `created_at`, `updated_at` (вычисленная дата последней активности: максимум из `sessions.updated_at`, времени последнего/активного `run` и времени последней загрузки документа), `last_run_status` (статус активного запуска, либо последнего завершённого, либо `null`) и `documents_count` (число доступных документов без `deletion_pending = true`).
+- **`GET /api/v1/sessions/{session_id}`** (`200 OK`, `SessionSnapshotResponse` / `404 Not Found`) — полный агрегированный снимок сессии, читаемый через `SessionRunDAO` в одной транзакции с уровнем изоляции `REPEATABLE READ, READ ONLY` (единый консистентный MVCC-снимок для `sessions`, `runs`, `messages` и `documents`):
+  - метаданные сессии: `session_id`, `status`, `title`, `description`, `created_at`, `updated_at` (актуальная дата последней активности по сессии, запускам, сообщениям и документам);
   - `active_run` — полный `RunStatusResponse` (включая `question` при `waiting_for_input` и `files`), если в сессии есть активный запуск (`queued`, `running`, `waiting_for_input`), иначе `null`;
   - `last_run` — полный `RunStatusResponse` последнего запуска (включая `reply` при `completed`, `files`, `error_message` при `failed`), если активного запуска нет, иначе `null`;
   - `messages` — вся история диалога сессии (`MessageResponse`) в хронологическом порядке;
