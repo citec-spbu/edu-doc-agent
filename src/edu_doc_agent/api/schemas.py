@@ -9,6 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from edu_doc_agent.api.validation import is_valid_session_id
+
 ActionType = Literal["check", "generate", "qa"]
 QuestionType = Literal["clarification", "missing_data", "confirmation"]
 DocumentKind = Literal["input", "check_protocol", "corrected_document"]
@@ -149,6 +151,15 @@ class CreateSessionRequest(BaseModel):
     @classmethod
     def _validate_description(cls, value: str | None) -> str | None:
         return _normalize_optional_text(value)
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not is_valid_session_id(value):
+            raise ValueError("Некорректный идентификатор сессии.")
+        return value
 
 
 class UpdateSessionRequest(BaseModel):
