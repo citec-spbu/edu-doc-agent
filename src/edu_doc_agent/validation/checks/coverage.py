@@ -17,7 +17,7 @@ from edu_doc_agent.validation.checks import (
     register,
     violation,
 )
-from edu_doc_agent.validation.units import ProgramDocuments
+from edu_doc_agent.validation.units import ProgramDocuments, plan_entries_for
 
 _KIND_TITLES = {
     "plan": "учебных плана",
@@ -40,21 +40,35 @@ def competences_covered(program: ProgramDocuments) -> CheckOutcome:
         return not_checked("нет учебного плана")
     if not plan.competences:
         return not_checked("не удалось прочитать перечень компетенций учебного плана (1.1)")
-    formed = _codes([c for e in plan.entries for c in e.competences])
-    formed |= _codes([c for a in plan.final_attestation for c in a.competences])
-    missing = [c.code for c in plan.competences if canonical_code(c.code) not in formed]
-    if not missing:
+    if not plan.entries and not plan.final_attestation:
+        return not_checked("не удалось прочитать строки учебного плана")
+    common = [e for e in plan.entries if e.profile is None]
+    profiles = list(dict.fromkeys(e.profile for e in plan.entries if e.profile is not None))
+    gia = _codes([c for a in plan.final_attestation for c in a.competences])
+    lines, sources = [], []
+    for profile in profiles or [None]:
+        entries = common + [e for e in plan.entries if profile is not None and e.profile == profile]
+        formed = gia | _codes([c for e in entries for c in e.competences])
+        missing = [c for c in plan.competences if canonical_code(c.code) not in formed]
+        if missing:
+            prefix = f"{profile}: " if profile is not None else ""
+            lines.append(
+                prefix
+                + "не формируются ни одной строкой учебного плана: "
+                + ", ".join(c.code for c in missing)
+            )
+            sources.extend(c.source for c in missing)
+    if not lines:
         return passed()
-    return violation(
-        f"не формируются ни одной строкой учебного плана: {', '.join(missing)}",
-        [c.source for c in plan.competences if c.code in missing],
-    )
+    return violation("\n".join(lines), sources)
 
 
 def _plan_rows(
     entries: list[PlanEntry], discipline: str, semester: int | None, profile: str | None
 ):
     name = normalize(discipline)
+    if not name:
+        return []
     return [
         e
         for e in entries
@@ -83,6 +97,10 @@ def matrix_matches_plan(program: ProgramDocuments) -> CheckOutcome:
         return not_checked("нет учебного плана")
     if program.matrix is None:
         return not_checked("нет матрицы компетенций")
+    if not program.matrix.rows:
+        return not_checked("не удалось прочитать строки матрицы компетенций")
+    if not plan.entries and not plan.final_attestation:
+        return not_checked("не удалось прочитать строки учебного плана")
     lines: dict[str, None] = {}
     sources = []
     unmatched: dict[str, None] = {}
@@ -116,6 +134,68 @@ def matrix_matches_plan(program: ProgramDocuments) -> CheckOutcome:
         found = "\n".join(f"- {line}" for line in lines)
         return violation(f"{found}\n{skipped}" if skipped else found, sources)
     return not_checked(skipped) if skipped else passed()
+
+
+def _entry_title(entry: PlanEntry) -> str:
+    details = []
+    if entry.code:
+        details.append(f"код {entry.code}")
+    if entry.semester is not None:
+        details.append(f"семестр {entry.semester}")
+    if entry.profile:
+        details.append(entry.profile)
+    return f"«{entry.name}»" + (f" ({', '.join(details)})" if details else "")
+
+
+@register("rpd_covers_plan", fields=("entries", "title", "discipline_code"))
+def rpd_covers_plan(program: ProgramDocuments) -> CheckOutcome:
+    """Для каждой дисциплины/практики плана загружена РПД/РПП. Повторные семестры одной
+    дисциплины сопоставляются с одним документом; ГИА не требует РПД."""
+    if program.plan is None:
+        return not_checked("нет учебного плана")
+    if not program.plan.entries:
+        return not_checked("не удалось прочитать дисциплины и практики учебного плана")
+    covered = {
+        id(e) for course in program.courses for e in plan_entries_for(course.data, program.plan)
+    }
+    missing = [e for e in program.plan.entries if id(e) not in covered]
+    if not missing:
+        return passed()
+    names = dict.fromkeys(_entry_title(e) for e in missing)
+    return violation(
+        "не загружены РПД/РПП для строк плана: " + "; ".join(names), [e.source for e in missing]
+    )
+
+
+@register("matrix_covers_plan", fields=("entries", "final_attestation", "rows"))
+def matrix_covers_plan(program: ProgramDocuments) -> CheckOutcome:
+    """Обратная сверка: строки плана представлены в матрице с учётом семестра и профиля."""
+    plan, matrix = program.plan, program.matrix
+    if plan is None:
+        return not_checked("нет учебного плана")
+    if matrix is None:
+        return not_checked("нет матрицы компетенций")
+    if not matrix.rows:
+        return not_checked("не удалось прочитать строки матрицы компетенций")
+    if not plan.entries and not plan.final_attestation:
+        return not_checked("не удалось прочитать строки учебного плана")
+    covered = {
+        id(e)
+        for row in matrix.rows
+        if not normalize(row.discipline).startswith(_GIA)
+        for e in _plan_rows(plan.entries, row.discipline, row.semester, row.profile)
+    }
+    missing = [e for e in plan.entries if id(e) not in covered]
+    names = list(dict.fromkeys(_entry_title(e) for e in missing))
+    sources = [e.source for e in missing]
+    if plan.final_attestation and not any(
+        normalize(row.discipline).startswith(_GIA) for row in matrix.rows
+    ):
+        names.append("государственная итоговая аттестация")
+        sources.extend(a.source for a in plan.final_attestation)
+    if not names:
+        return passed()
+    return violation("в матрице нет строк учебного плана: " + "; ".join(names), sources)
 
 
 @register("no_duplicate_codes", fields=("competences",))

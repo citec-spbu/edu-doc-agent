@@ -45,6 +45,9 @@ CHECKER_PROMPT = """\
 правило по данным документов и реши, выполнено оно или нарушено.
 
 - Решай только по переданным данным и цитате норматива, не додумывай.
+- Если данных недостаточно для проверки (например, нельзя однозначно сопоставить ссылку \
+на оценочное средство с текстом задания), укажи not_checked_reason с причиной, satisfied \
+= false. Недостаток данных не означает ни выполнение, ни нарушение правила.
 - При нарушении приведи дословные цитаты из документов (поле quotes): документ — имя файла \
 из списка, quote — фрагмент текста документа без изменений. Если значения в документах \
 расходятся, нужна цитата из каждого документа. Если чего-то не хватает, приведи одну цитату \
@@ -73,6 +76,9 @@ class CheckerAnswer(BaseModel):
     satisfied: bool = Field(description="true — правило выполнено, false — нарушено")
     explanation: str
     quotes: list[Quote] = []
+    not_checked_reason: str | None = Field(
+        default=None, description="почему по переданным данным нельзя проверить правило"
+    )
 
 
 class ReviewerVerdict(BaseModel):
@@ -199,6 +205,9 @@ _FIELD_TITLES = {
     "goals": "цели дисциплины",
     "learning_outcomes": "результаты обучения",
     "practice": "сведения о практике",
+    "competences": "компетенции",
+    "assessments": "связи с оценочными средствами",
+    "control_materials": "тексты оценочных материалов",
 }
 
 
@@ -277,6 +286,8 @@ async def check_rule(
             answer = clean_quotes(await invoke_structured(checker, CheckerAnswer, history))
         except StructuredOutputError as error:
             return CheckerVerdict(not_checked(f"ответ агента-чекера не по схеме: {error}"), [])
+        if answer.not_checked_reason and answer.not_checked_reason.strip():
+            return CheckerVerdict(not_checked(answer.not_checked_reason.strip()), [])
         problems = verify_answer(answer, unit, quote_texts)
         if not problems:
             break

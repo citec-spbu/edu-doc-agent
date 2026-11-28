@@ -58,6 +58,7 @@ def run_check(name: str, unit_data: Any, params: dict[str, Any]) -> CheckOutcome
 
 # регистрация функций
 from edu_doc_agent.validation.checks import (  # noqa: E402, F401
+    assessments,
     competences,
     coverage,
     documents,
