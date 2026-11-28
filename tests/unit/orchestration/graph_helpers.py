@@ -15,6 +15,7 @@ from edu_doc_agent.extraction.curriculum import CurriculumPlan, FinalAttestation
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.llm import FakeChatModel
 from edu_doc_agent.orchestration import GraphDeps, build_graph
+from edu_doc_agent.orchestration.state import InputFile
 from edu_doc_agent.orchestration.stores import StoredDocument
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "validation"))
@@ -58,23 +59,39 @@ class Models:
         return self(role).calls
 
 
+def inputs(*keys: str) -> list[InputFile]:
+    """Документы сессии, как их передаёт воркер; ID — по имени файла."""
+    return [
+        {"document_id": f"doc:{Path(k).name}", "storage_key": k, "filename": Path(k).name}
+        for k in keys
+    ]
+
+
 class Ingestor:
-    """Отдаёт заранее заданные данные документов по пути файла."""
+    """Отдаёт заранее заданные данные документов по ключу файла в хранилище."""
 
     def __init__(self, documents: dict[str, tuple[str, BaseModel]], fail_times: int = 0) -> None:
         self.documents = documents
         self.paths: list[str] = []
         self.fail_times = fail_times
 
-    async def ingest(self, session_id: str, path: str) -> StoredDocument:
-        self.paths.append(path)
+    async def ingest(self, session_id: str, file: InputFile) -> StoredDocument:
+        key = file["storage_key"]
+        self.paths.append(key)
         if self.fail_times:
             self.fail_times -= 1
             raise RuntimeError("сбой извлечения")
-        doc_type, data = self.documents[path]
+        doc_type, data = self.documents[key]
         text = getattr(data, "goals", None) or ""
-        name = Path(path).name  # ID по имени файла, как у ExtractionIngestor
-        return StoredDocument(f"doc:{name}", session_id, doc_type, data, name, text, path)
+        return StoredDocument(
+            file["document_id"],
+            session_id,
+            doc_type,
+            data,
+            file["filename"],
+            text,
+            storage_key=key,
+        )
 
 
 def plan(*entries: PlanEntry, gia: float = 9) -> CurriculumPlan:

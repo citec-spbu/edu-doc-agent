@@ -25,6 +25,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, RetryPolicy, interrupt
 
+from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.orchestration.agent import answer_message
 from edu_doc_agent.orchestration.check import build_check_subgraph, fgos_codes, select_rules
 from edu_doc_agent.orchestration.corrected import apply_draft
@@ -32,7 +33,7 @@ from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
 from edu_doc_agent.orchestration.edits import change_text
 from edu_doc_agent.orchestration.generation import build_generation_subgraph
 from edu_doc_agent.orchestration.history import question_turn, remember
-from edu_doc_agent.orchestration.ingest import UnknownDocumentError, original_filename
+from edu_doc_agent.orchestration.ingest import UnknownDocumentError
 from edu_doc_agent.orchestration.orchestrator import decide
 from edu_doc_agent.orchestration.program import direction_codes, invalidate, session_id_of
 from edu_doc_agent.orchestration.qa import build_qa_subgraph
@@ -47,6 +48,7 @@ from edu_doc_agent.orchestration.state import (
     GraphOutput,
     GraphState,
     OutputFile,
+    QuestionPayload,
     empty_scope,
     question,
 )
@@ -68,20 +70,19 @@ async def _ask_user(state: GraphState) -> Command:
     """Пауза с вопросом агента или подтверждением; ответ — в диалог и агенту, который спросил."""
     pending = state["pending"]
     assert pending is not None
-    answer = str(
-        interrupt(
-            {
-                "type": pending["type"],
-                "question": pending["question"],
-                "options": pending["options"],
-            }
-        )
-    )
+    payload: QuestionPayload = {
+        "type": pending["type"],
+        "question": pending["question"],
+        "options": pending["options"],
+        "change_id": pending["change_id"],
+    }
+    answer = str(interrupt(payload))
     update: dict = {
         "messages": question_turn(
             pending["question"], pending["options"], answer, _AUTHORS[pending["resume_to"]]
         ),
         "answer": answer,
+        "resumes": state["resumes"] + 1,
         "pending": None,
     }
     if pending["call_id"]:
@@ -116,7 +117,7 @@ def build_graph(
         invalidate(deps, session_id_of(config))
         return {
             "document_ids": state.get("document_ids", []),
-            "ingested_paths": state.get("ingested_paths", []),
+            "ingested": state.get("ingested", []),
             "finding_ids": state.get("finding_ids", []),
             "change_ids": state.get("change_ids", []),
             "direction_code": state.get("direction_code"),
@@ -126,6 +127,7 @@ def build_graph(
             "scope": None,
             "pending": None,
             "answer": None,
+            "resumes": 0,
             "work": [],
             "work_agent": None,
             "ingest_errors": [],
@@ -140,27 +142,41 @@ def build_graph(
         }
 
     async def ingest(state: GraphState, config: RunnableConfig) -> dict:
+        """Новые документы сессии. Документ с именем уже загруженного файла — его новая
+        версия: прежний документ и его замечания убираются."""
+        assert deps.ingestor is not None
         session_id = session_id_of(config)
         document_ids = list(state["document_ids"])
-        ingested = list(state["ingested_paths"])
+        finding_ids = list(state["finding_ids"])
+        ingested = list(state["ingested"])
         errors = []
-        for path in state["file_paths"]:
-            if path in ingested:
+        for file in state["input_files"]:
+            if file["storage_key"] in ingested:
                 continue
             try:
-                document = await deps.ingestor.ingest(session_id, path)
-            except (UnknownDocumentError, ValueError, OSError) as error:
-                errors.append(str(error) or original_filename(path))
+                document = await deps.ingestor.ingest(session_id, file)
+            except (UnknownDocumentError, ValueError, OSError, FileStorageError) as error:
+                errors.append(str(error) or file["filename"])
                 continue
+            for old in await deps.stores.list_documents(session_id):
+                if old.filename == document.filename and old.document_id != document.document_id:
+                    await deps.stores.delete_document(session_id, old.document_id)
+                    document_ids = [i for i in document_ids if i != old.document_id]
+                    finding_ids = [i for i in finding_ids if not i.endswith(f":{old.document_id}")]
             await deps.stores.save_document(document)
-            ingested.append(path)
+            ingested.append(file["storage_key"])
             if document.document_id not in document_ids:
                 document_ids.append(document.document_id)
         invalidate(deps, session_id)
-        return {"document_ids": document_ids, "ingested_paths": ingested, "ingest_errors": errors}
+        return {
+            "document_ids": document_ids,
+            "finding_ids": finding_ids,
+            "ingested": ingested,
+            "ingest_errors": errors,
+        }
 
     def after_start(state: GraphState) -> str:
-        new = [p for p in state["file_paths"] if p not in state["ingested_paths"]]
+        new = [f for f in state["input_files"] if f["storage_key"] not in state["ingested"]]
         return "ingest" if new else "orchestrator"
 
     async def session_tools(state: GraphState, config: RunnableConfig) -> SessionTools:

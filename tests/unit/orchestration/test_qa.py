@@ -1,6 +1,6 @@
 """Подграф «Вопросы»: Q&A-агент с инструментами сессии и поиска по нормативам."""
 
-from graph_helpers import Models, call, make_graph, rpd, run
+from graph_helpers import Models, call, inputs, make_graph, rpd, run
 from langchain_core.messages import ToolMessage
 
 from edu_doc_agent.orchestration import make_input
@@ -27,7 +27,7 @@ def test_qa_uses_session_and_regulation_tools() -> None:
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика"))}, regulations=regulations)
 
     state, nodes = run(
-        graph, make_input("r1", "какой объём практики?", action="qa", file_paths=["a.md"])
+        graph, make_input("r1", "какой объём практики?", action="qa", files=inputs("a.md"))
     )
 
     assert nodes == ["start", "ingest", "orchestrator", "qa", "remember"]

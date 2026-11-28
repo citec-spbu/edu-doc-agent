@@ -7,6 +7,7 @@
 репортеру не передаётся: на вопросы отвечает Q&A-агент, репортер лишь пересказывает, что сделано.
 """
 
+import asyncio
 import logging
 from datetime import datetime
 
@@ -199,11 +200,9 @@ async def save_protocol(
     )
     filename = f"Протокол проверки {created:%Y-%m-%d %H-%M}.docx"
     try:
+        content = await asyncio.to_thread(protocol_docx, header, findings)
         key = await deps.storage.save(
-            session_id=session_id,
-            doc_id=f"protocol-{run_id}",
-            filename=filename,
-            content=protocol_docx(header, findings),
+            session_id=session_id, doc_id=f"protocol-{run_id}", filename=filename, content=content
         )
     except FileStorageError:
         logger.exception("протокол проверки не сохранён")
@@ -213,6 +212,7 @@ async def save_protocol(
         "filename": filename,
         "kind": "check_protocol",
         "derived_from": None,
+        "derived_from_id": None,
     }
 
 

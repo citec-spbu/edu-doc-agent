@@ -7,7 +7,18 @@ LLM подменяется `FakeChatModel` по ролям агентов, со�
 import asyncio
 
 import pytest
-from graph_helpers import Ingestor, Models, ask, call, config, decision, make_graph, rpd, run
+from graph_helpers import (
+    Ingestor,
+    Models,
+    ask,
+    call,
+    config,
+    decision,
+    inputs,
+    make_graph,
+    rpd,
+    run,
+)
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
@@ -41,7 +52,7 @@ def test_check_route_and_reporter() -> None:
     )
     graph, _ = make_graph(models, RPD_FILES)
 
-    state, nodes = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    state, nodes = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     assert nodes == ["start", "ingest", "orchestrator", "check", "reporter", "remember"]
     assert state.values["direction_code"] == "02.03.02"
@@ -56,7 +67,7 @@ def test_check_route_and_reporter() -> None:
 def test_check_and_fix_without_fixable_findings() -> None:
     graph, _ = make_graph(Models(orchestrator=[decision(kind="check_and_fix")]), RPD_FILES)
 
-    state, nodes = run(graph, make_input("r1", "проверь и исправь", file_paths=["a.md"]))
+    state, nodes = run(graph, make_input("r1", "проверь и исправь", files=inputs("a.md")))
 
     assert nodes[-4:] == ["check", "generate", "reporter", "remember"]
     assert "Изменений нет" in state.values["reply"]
@@ -66,7 +77,7 @@ def test_action_routes_without_llm() -> None:
     models = Models()
     graph, _ = make_graph(models, RPD_FILES)
 
-    state, nodes = run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    state, nodes = run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     assert nodes == ["start", "ingest", "orchestrator", "check", "reporter", "remember"]
     assert state.values["kind"] == "check"
@@ -84,7 +95,7 @@ def test_orchestrator_reads_findings_with_tools() -> None:
         generator=[ask("Сколько з.е. оставить?")],
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", credits=6))})
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     state, nodes = run(graph, make_input("r2", "исправь трудоёмкость физики"))
 
@@ -102,7 +113,7 @@ def test_scope_from_decision() -> None:
     scope = {"courses": ["Физика"], "rule_sets": ["cross_check"]}
     graph, _ = make_graph(Models(orchestrator=[decision(kind="check", scope=scope)]), RPD_FILES)
 
-    state, _ = run(graph, make_input("r1", "сверь физику", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "сверь физику", files=inputs("a.md")))
 
     assert state.values["scope"] == {
         "courses": ["Физика"],
@@ -120,7 +131,7 @@ def test_clarification_pauses_and_resumes() -> None:
     models = Models(orchestrator=[unclear, decision(kind="check")])
     graph, _ = make_graph(models, RPD_FILES)
 
-    paused, nodes = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    paused, nodes = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     assert nodes == ["start", "ingest", "orchestrator"]
     assert paused.next == ("ask_user",)
@@ -128,6 +139,7 @@ def test_clarification_pauses_and_resumes() -> None:
         "type": "clarification",
         "question": "Какие дисциплины проверить?",
         "options": ["Все", "Только физику"],
+        "change_id": None,
     }
 
     done, nodes = run(graph, Command(resume="все, кроме практики"))
@@ -150,7 +162,7 @@ def test_button_answer_is_marked_by_code() -> None:
         generator=[ask("Сколько з.е.?", ["6", "8"]), ask("Точно?", ["Да"])],
     )
     graph, _ = make_graph(models, RPD_FILES)
-    run(graph, make_input("r1", "измени трудоёмкость", file_paths=["a.md"]))
+    run(graph, make_input("r1", "измени трудоёмкость", files=inputs("a.md")))
 
     run(graph, Command(resume="6"))
 
@@ -171,7 +183,7 @@ def test_question_comment_is_shown_before_question() -> None:
         ],
     )
     graph, _ = make_graph(models, RPD_FILES)
-    run(graph, make_input("r1", "измени трудоёмкость", file_paths=["a.md"]))
+    run(graph, make_input("r1", "измени трудоёмкость", files=inputs("a.md")))
 
     again, _ = run(graph, Command(resume="а почему спрашиваете?"))
 
@@ -196,7 +208,7 @@ def test_asks_direction_code_when_missing(
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
 
-    paused, nodes = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    paused, nodes = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     assert nodes[-1] == "orchestrator"
     assert paused.interrupts[0].value["type"] == "clarification"
@@ -226,7 +238,7 @@ def test_check_without_code_is_refused_until_asked() -> None:
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
 
-    paused, _ = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    paused, _ = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     refused = models.calls("orchestrator")[1][-1]
     assert isinstance(refused, ToolMessage)
@@ -244,7 +256,7 @@ def test_entered_direction_code_must_have_rules() -> None:
         ]
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     again, _ = run(graph, Command(resume="03.03.02"))
 
@@ -266,18 +278,18 @@ def test_ingest_only_with_files() -> None:
     _, nodes = run(graph, make_input("r1", "?", action="qa"))
     assert "ingest" not in nodes
 
-    run(graph, make_input("r2", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r2", "проверь", action="check", files=inputs("a.md")))
     assert ingestor.paths == ["a.md"]
 
 
 def test_unknown_document_is_reported() -> None:
     class Failing(Ingestor):
-        async def ingest(self, session_id, path):
-            raise ValueError(f"{path}: не удалось определить тип документа по титулу")
+        async def ingest(self, session_id, file):
+            raise ValueError(f"{file['filename']}: не удалось определить тип документа по титулу")
 
     graph, _ = make_graph(Models(), ingestor=Failing({}))
 
-    state, _ = run(graph, make_input("r1", "проверь", action="check", file_paths=["x.docx"]))
+    state, _ = run(graph, make_input("r1", "проверь", action="check", files=inputs("x.docx")))
 
     assert "x.docx: не удалось определить тип документа" in state.values["reply"]
 
@@ -288,7 +300,7 @@ def test_run_fields_reset_and_session_data_kept() -> None:
         qa=[call("QAAnswer", answer="ответ")],
     )
     graph, _ = make_graph(models, RPD_FILES)
-    first, _ = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    first, _ = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     second, nodes = run(graph, make_input("r2", "вопрос"))
 
@@ -302,7 +314,7 @@ def test_run_fields_reset_and_session_data_kept() -> None:
 def test_action_not_inherited_by_next_run() -> None:
     models = Models(orchestrator=[decision(kind="question")], qa=[call("QAAnswer", answer="ok")])
     graph, _ = make_graph(models, RPD_FILES)
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     state, _ = run(graph, make_input("r2", "вопрос"))
 
@@ -315,7 +327,7 @@ def test_retry_after_failure_continues_from_last_step() -> None:
     graph, _ = make_graph(Models(), ingestor=ingestor)
 
     with pytest.raises(RuntimeError, match="сбой извлечения"):
-        run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+        run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
     failed = asyncio.run(graph.aget_state(config()))
     assert failed.next == ("ingest",)
     assert not failed.interrupts
@@ -329,7 +341,7 @@ def test_retry_after_failure_continues_from_last_step() -> None:
 
 def test_sessions_are_isolated() -> None:
     graph, _ = make_graph(Models(), RPD_FILES)
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]), session="s1")
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")), session="s1")
 
     state, _ = run(graph, make_input("r1", "проверь", action="check"), session="s2")
 
@@ -341,7 +353,7 @@ def test_invalid_decision_is_retried_with_error() -> None:
     models = Models(orchestrator=[decision(scope={}), decision(kind="check")])
     graph, _ = make_graph(models, RPD_FILES)
 
-    state, _ = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     assert state.values["kind"] == "check"
     retry = models.calls("orchestrator")[1][-1]
@@ -361,7 +373,7 @@ def test_scope_passed_as_json_string_is_decoded() -> None:
     scope = '{"courses": ["Физика"], "rule_sets": ["cross_check"]}'
     graph, _ = make_graph(Models(orchestrator=[decision(kind="check", scope=scope)]), RPD_FILES)
 
-    state, _ = run(graph, make_input("r1", "сверь физику", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "сверь физику", files=inputs("a.md")))
 
     assert state.values["scope"]["courses"] == ["Физика"]
 
@@ -378,7 +390,7 @@ def test_scope_courses_must_be_session_documents() -> None:
     )
     graph, _ = make_graph(models, RPD_FILES)
 
-    state, _ = run(graph, make_input("r1", "что в программе?", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "что в программе?", files=inputs("a.md")))
 
     refused = models.calls("orchestrator")[1][-1]
     assert "среди документов нет дисциплин: Программирование и информационные" in (refused.content)
@@ -476,7 +488,7 @@ def test_empty_session_answers_without_session_tools() -> None:
 def test_document_code_without_rules_is_reported() -> None:
     graph, _ = make_graph(Models(), {"a.md": ("rpd", rpd(direction_code="09.03.04"))})
 
-    state, _ = run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     reply = state.values["reply"]
     assert "Правила ФГОС не применялись: для направления 09.03.04 их нет в каталоге." in reply
@@ -493,7 +505,7 @@ def test_code_not_named_by_user_is_refused() -> None:
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
 
-    paused, _ = run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    paused, _ = run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     refused = models.calls("orchestrator")[1][-1]
     assert "кода 02.03.02 нет ни в документах, ни в репликах пользователя" in refused.content
@@ -520,7 +532,7 @@ def test_unclear_kind_is_asked_and_decided_again() -> None:
     models = Models(orchestrator=[unclear, decision(kind="check")])
     graph, _ = make_graph(models, RPD_FILES)
 
-    paused, _ = run(graph, make_input("r1", "сделай с физикой", file_paths=["a.md"]))
+    paused, _ = run(graph, make_input("r1", "сделай с физикой", files=inputs("a.md")))
 
     assert paused.interrupts[0].value["question"] == "Проверить или исправить?"
     done, nodes = run(graph, Command(resume="Проверить"))
@@ -544,7 +556,7 @@ def test_declined_fgos_for_code_without_rules_is_reported() -> None:
         ]
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
-    run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", files=inputs("a.md")))
     run(graph, Command(resume="03.03.02"))
 
     done, _ = run(graph, Command(resume="Без ФГОС"))
@@ -562,9 +574,46 @@ def test_declined_fgos_without_code_is_reported() -> None:
         ]
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(direction_code=None))})
-    run(graph, make_input("r1", "проверь", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", files=inputs("a.md")))
 
     done, _ = run(graph, Command(resume="не надо ФГОС"))
 
     assert done.values["direction_code"] == ""
     assert "проверка по ФГОС отменена пользователем" in done.values["reply"]
+
+
+def test_declined_fgos_wins_over_the_document_code() -> None:
+    models = Models(orchestrator=[decision(kind="check", skip_fgos=True)])
+    graph, _ = make_graph(models, RPD_FILES)  # в РПД единственный код 02.03.02
+
+    done, _ = run(graph, make_input("r1", "проверь без ФГОС", files=inputs("a.md")))
+
+    assert done.values["direction_code"] == ""
+    assert done.values["check_summary"]["direction_code"] == ""
+    assert not any(i.startswith("fgos-") for i in done.values["finding_ids"])
+    assert "проверка по ФГОС отменена пользователем" in done.values["reply"]
+
+    # интерфейс задал проверку: модель не вызывается, отказ сессии сохраняется
+    again, _ = run(graph, make_input("r2", "проверь", action="check"))
+
+    assert again.values["direction_code"] == ""
+    assert "проверка по ФГОС отменена пользователем" in again.values["reply"]
+
+
+def test_new_version_of_a_file_replaces_the_document() -> None:
+    files = {
+        "v1.md": ("rpd", rpd(title="Физика", credits=8)),
+        "v2.md": ("rpd", rpd(title="Физика")),
+    }
+    graph, deps = make_graph(Models(), files)
+    old = {"document_id": "d-old", "storage_key": "v1.md", "filename": "РПД.md"}
+    new = {"document_id": "d-new", "storage_key": "v2.md", "filename": "РПД.md"}
+    first, _ = run(graph, make_input("r1", "проверь", action="check", files=[old]))
+    assert any(i.endswith(":d-old") for i in first.values["finding_ids"])
+
+    second, _ = run(graph, make_input("r2", "проверь", action="check", files=[old, new]))
+
+    assert second.values["document_ids"] == ["d-new"]
+    assert not any(i.endswith(":d-old") for i in second.values["finding_ids"])
+    stored = asyncio.run(deps.stores.list_documents("s1"))
+    assert [d.document_id for d in stored] == ["d-new"]

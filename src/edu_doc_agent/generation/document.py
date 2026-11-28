@@ -246,6 +246,18 @@ def _apply(place: _Row | Paragraph | list[Paragraph], patch: Patch) -> str | Non
     return "прежнее значение в найденном месте документа не найдено"
 
 
+def patched_quote(patch: Patch) -> str | None:
+    """Цитата места после замены значения, как `_replace` меняет абзац: последнее вхождение
+    прежнего значения. None — цитата не меняется или места нет."""
+    if patch.op != "set" or not patch.quote or not (new := _text(patch.new)):
+        return None
+    for old in _text(patch.old):
+        if old in patch.quote:
+            head, _, tail = patch.quote.rpartition(old)
+            return head + new[0] + tail
+    return None
+
+
 def patch_docx(content: bytes, patches: list[Patch]) -> PatchResult:
     doc = Document(io.BytesIO(content))
     applied, manual = [], []

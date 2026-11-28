@@ -47,7 +47,7 @@ class StoredDocument:
     data: BaseModel  # результат extraction: RPDExtraction, CurriculumPlan, ...
     filename: str = ""
     text: str = ""  # Markdown документа: для цитат, поиска и чтения разделов
-    path: str = ""  # исходный файл сессии: из него собирается исправленный документ
+    storage_key: str = ""  # исходный файл в FileStorage: из него собирается исправленный
     file_key: str = ""  # ключ FileStorage исправленной версии; пусто — исходный файл
 
 
@@ -72,6 +72,8 @@ class Change(BaseModel):
     finding_ids: list[str] = []
     skipped_finding_ids: list[str] = []  # замечания цели, которые пользователь просил оставить
     user_paths: list[str] = []  # пути правок, значение которых дал пользователь
+    # замечания правил `method: llm`, выполненных на черновике: применение их снимает
+    verified_finding_ids: list[str] = []
     consequences: list[str] = []
     status: Literal["draft", "applied", "rejected", "superseded", "failed"] = "draft"
     problems: list[str] = []  # при status=failed: что не удалось исправить
@@ -93,12 +95,15 @@ class SessionStores:
                 "doc_type": document.doc_type,
                 "filename": document.filename,
                 "text": document.text,
-                "path": document.path,
+                "storage_key": document.storage_key,
                 "file_key": document.file_key,
                 "data": document.data.model_dump(mode="json"),
             },
             index=False,
         )
+
+    async def delete_document(self, session_id: str, document_id: str) -> None:
+        await self.store.adelete(("documents", session_id), document_id)
 
     async def get_document(self, session_id: str, document_id: str) -> StoredDocument | None:
         item = await self.store.aget(("documents", session_id), document_id)
@@ -165,6 +170,6 @@ def _document(session_id: str, key: str, value: dict) -> StoredDocument:
         data=model.model_validate(value["data"]),
         filename=value.get("filename", ""),
         text=value.get("text", ""),
-        path=value.get("path", ""),
+        storage_key=value.get("storage_key", ""),
         file_key=value.get("file_key", ""),
     )

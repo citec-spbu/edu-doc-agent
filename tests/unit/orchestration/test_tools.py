@@ -7,14 +7,10 @@ import pytest
 from graph_helpers import SRC, entry, plan, rpd
 from langgraph.store.memory import InMemoryStore
 
+from edu_doc_agent.dao.storage import LocalFileStorage
 from edu_doc_agent.extraction.matrix import CompetenceMatrix, MatrixRow
 from edu_doc_agent.orchestration import tools as tools_module
-from edu_doc_agent.orchestration.ingest import (
-    ExtractionIngestor,
-    detect_doc_type,
-    document_id,
-    original_filename,
-)
+from edu_doc_agent.orchestration.ingest import ExtractionIngestor, detect_doc_type
 from edu_doc_agent.orchestration.stores import SessionStores, StoredDocument
 from edu_doc_agent.orchestration.tools import SessionTools
 from edu_doc_agent.validation.findings import Finding
@@ -195,17 +191,17 @@ def test_detect_doc_type() -> None:
     assert detect_doc_type("Протокол заседания") is None
 
 
-def test_storage_file_names() -> None:
-    path = "/storage/sessions/abc/~" + "0" * 64 + "_РПД Физика.docx"
+def test_ingest_reads_document_from_storage(tmp_path) -> None:
+    storage = LocalFileStorage(tmp_path)
+    content = (FIXTURES / "rpd_synthetic.md").read_bytes()
+    name = "Р" * 150 + ".md"  # длинное имя: в хранилище оно обрезается
+    key = asyncio.run(storage.save(session_id="s1", doc_id="d1", filename=name, content=content))
+    file = {"document_id": "d1", "storage_key": key, "filename": name}
 
-    assert original_filename(path) == "РПД Физика.docx"
-    assert document_id("s1", path) == document_id("s1", path) != document_id("s2", path)
+    document = asyncio.run(ExtractionIngestor(storage).ingest("s1", file))
 
-
-def test_ingest_markdown_rpd() -> None:
-    document = asyncio.run(ExtractionIngestor().ingest("s1", str(FIXTURES / "rpd_synthetic.md")))
-
+    assert (document.document_id, document.storage_key) == ("d1", key)
     assert document.doc_type == "rpd"
-    assert document.filename == "rpd_synthetic.md"
+    assert document.filename == name
     assert document.data.title == "Синтетическая дисциплина"
     assert document.text.startswith("### Университет")

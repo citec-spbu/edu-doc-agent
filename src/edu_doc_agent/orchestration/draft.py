@@ -5,6 +5,8 @@
 результатов обучения, новый код компетенции и удаление компетенции генератор не придумывает.
 """
 
+import asyncio
+import dataclasses
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,7 +32,7 @@ from edu_doc_agent.orchestration.program import program_documents
 from edu_doc_agent.orchestration.stores import ChangeEdit, StoredDocument
 from edu_doc_agent.validation.catalog import Rule
 from edu_doc_agent.validation.checks.competences import same_wording
-from edu_doc_agent.validation.findings import Finding
+from edu_doc_agent.validation.findings import Finding, finding_id
 from edu_doc_agent.validation.runner import CheckResults, check_with_code
 from edu_doc_agent.validation.units import plan_entries_for, units
 
@@ -45,6 +47,8 @@ class DraftReview:
     consequences: list[str]
     problems: list[str]
     remaining: list[str]  # замечания цели, которые черновик не исправляет
+    # замечания правил `method: llm`, которые на черновике проверены и выполнены
+    passed: list[str] = dataclasses.field(default_factory=list)
 
 
 def _violations(results: CheckResults) -> dict[str, Finding]:
@@ -72,12 +76,19 @@ async def review_draft(
     before, _ = program_documents(documents)
     after, texts = program_documents(draft)
     affected = {e.document_id for e in edits}
-    old, new = (
+    old, new = [
         _violations(
-            check_with_code(rules, p, session_id=session_id, run_id=run_id, document_ids=affected)
+            await asyncio.to_thread(
+                check_with_code,
+                rules,
+                p,
+                session_id=session_id,
+                run_id=run_id,
+                document_ids=affected,
+            )
         )
         for p in (before, after)
-    )
+    ]
     using = rules_using(rules, {top_field(e.path) for e in edits})
     consequences = _hours(draft, edits)
     if using:
@@ -101,6 +112,7 @@ async def review_draft(
     if problems:
         return DraftReview(consequences, problems, remaining)
 
+    passed = []
     for rule in (r for r in using if r.method == "llm"):
         for unit in units(rule.applies_to, rule.doc_kinds, after):
             if unit.document_id not in affected:
@@ -108,15 +120,17 @@ async def review_draft(
             verdict = await check_rule(
                 deps.models("checker"), deps.models("reviewer"), rule, unit, texts, after
             )
+            if verdict.outcome.status == "passed":
+                passed.append(finding_id(rule.id, unit.document_id))
             if verdict.outcome.status != "violation":
-                continue
+                continue  # not_checked: замечание, если оно есть, остаётся
             text = f"«{rule.title}» ({unit.course}): {verdict.outcome.message}"
             paths = [e.path for e in edits if top_field(e.path) in rule.fields]
             if paths and set(paths) <= set(user_paths):
                 consequences.append(f"после правки будет нарушено {text} (текст дал пользователь)")
             else:
                 problems.append(f"после правки нарушено {text}")
-    return DraftReview(consequences, problems, remaining)
+    return DraftReview(consequences, problems, remaining, passed)
 
 
 def _hours(draft: list[StoredDocument], edits: list[ChangeEdit]) -> list[str]:
@@ -157,32 +171,72 @@ def unsupported_edits(
     plan = next((d.data for d in documents.values() if isinstance(d.data, CurriculumPlan)), None)
     wordings = fgos_wordings(rules)
     problems = []
-    for e, answer_id in zip(edits, answer_ids, strict=True):
+    for whole, answer_id in zip(edits, answer_ids, strict=True):
         answer = user_answer(history, answer_id)
         given = answer["answer"].strip() if answer else None
-        if e.op != "remove" and _AUTHORED.match(e.path):
-            problems += _authored_problem(e, given, answer_id)
-        if (code := _new_code(e)) is not None and not _code_grounded(
-            e, code, documents[e.document_id], plan, wordings, given
-        ):
-            where = "учебного плана нет" if plan is None else "в учебном плане у дисциплины его нет"
+        if isinstance(documents[whole.document_id].data, CurriculumPlan) and answer is None:
             problems.append(
-                f"{e.path}: код {code} не подтверждён ({where}, формулировка компетенции в "
-                "документе не совпадает с формулировкой этого кода во ФГОС) — спроси код у "
-                "пользователя (ask_user, варианты в options) и укажи answer_id ответа"
-            )
-        if isinstance(documents[e.document_id].data, CurriculumPlan) and answer is None:
-            problems.append(
-                f"{e.path}: учебный план — источник истины, его не меняй: исправь документ, "
+                f"{whole.path}: учебный план — источник истины, его не меняй: исправь документ, "
                 "который с ним расходится; менять план можно, только если об этом попросил "
                 "пользователь (укажи answer_id ответа)"
             )
-        if e.op == "remove" and _COMPETENCE.match(e.path) and answer is None:
-            problems.append(
-                f"{e.path}: компетенцию не удаляй без согласия пользователя — спроси его "
-                "(ask_user) и укажи answer_id ответа; если код ошибочный, исправь код"
-            )
+        for e in _elements(whole):
+            problems += _edit_problems(e, whole is not e, given, answer is not None, answer_id)
+            problems += _grounding_problems(e, documents, plan, wordings, given)
     return problems
+
+
+def _elements(e: ChangeEdit) -> list[ChangeEdit]:
+    """Правки элементов, если правка заменяет список целиком: опора каждого нового значения
+    проверяется так же, как при правке элемента."""
+    if e.op != "set" or not isinstance(e.new, list) or not isinstance(e.old, list):
+        return [e]
+    out = []
+    for i, item in enumerate(e.new):
+        if i >= len(e.old):
+            out.append(e.model_copy(update={"op": "append", "old": None, "new": item}))
+        elif item != e.old[i]:
+            out.append(e.model_copy(update={"path": f"{e.path}/{i}", "old": e.old[i], "new": item}))
+    out += [
+        e.model_copy(update={"path": f"{e.path}/{i}", "op": "remove", "old": e.old[i], "new": None})
+        for i in range(len(e.new), len(e.old))
+    ]
+    return out
+
+
+def _edit_problems(
+    e: ChangeEdit, part: bool, given: str | None, answered: bool, answer_id: str | None
+) -> list[str]:
+    """Авторский текст и удаление компетенции — только по ответу пользователя. `part` —
+    элемент списка, который правка заменяет целиком."""
+    problems = []
+    if e.op != "remove" and _AUTHORED.match(e.path):
+        problems += _authored_problem(e, given, answer_id, part)
+    if e.op == "remove" and _COMPETENCE.match(e.path) and not answered:
+        problems.append(
+            f"{e.path}: компетенцию не удаляй без согласия пользователя — спроси его "
+            "(ask_user) и укажи answer_id ответа; если код ошибочный, исправь код"
+        )
+    return problems
+
+
+def _grounding_problems(
+    e: ChangeEdit,
+    documents: dict[str, StoredDocument],
+    plan: CurriculumPlan | None,
+    wordings: dict[str, str],
+    given: str | None,
+) -> list[str]:
+    """Новый код компетенции — из учебного плана, формулировки ФГОС или ответа пользователя."""
+    code = _new_code(e)
+    if code is None or _code_grounded(e, code, documents[e.document_id], plan, wordings, given):
+        return []
+    where = "учебного плана нет" if plan is None else "в учебном плане у дисциплины его нет"
+    return [
+        f"{e.path}: код {code} не подтверждён ({where}, формулировка компетенции в "
+        "документе не совпадает с формулировкой этого кода во ФГОС) — спроси код у "
+        "пользователя (ask_user, варианты в options) и укажи answer_id ответа"
+    ]
 
 
 def user_paths(
@@ -196,15 +250,26 @@ def user_paths(
     ]
 
 
-def _authored_problem(e: ChangeEdit, given: str | None, answer_id: str | None) -> list[str]:
-    new = e.new.get("text") if isinstance(e.new, dict) else e.new
-    if not isinstance(new, str) or not new.strip():
+def _text_of(value: object) -> str | None:
+    text = value.get("text") if isinstance(value, dict) else value
+    return text if isinstance(text, str) else None
+
+
+def _authored_problem(
+    e: ChangeEdit, given: str | None, answer_id: str | None, part: bool = False
+) -> list[str]:
+    """Текст правки — ответ пользователя как есть; у элемента списка, заменённого целиком,
+    — часть ответа."""
+    new = _text_of(e.new)
+    if new is None or not new.strip() or new.split() == (_text_of(e.old) or "").split():
         return []
     if given is None:
         return [
             f"{e.path}: новый текст не придумывай — возьми его из ответа пользователя или "
             "предложи свой вариант (ask_user, текст целиком в draft) и укажи answer_id ответа"
         ]
+    if part and " ".join(new.split()) in " ".join(given.split()):
+        return []
     if given != new.strip():
         return [
             f"{e.path}: текст не совпадает с ответом {answer_id}. Записывай ответ пользователя "

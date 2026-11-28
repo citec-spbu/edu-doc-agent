@@ -1,20 +1,21 @@
 """Применение подтверждённого изменения: правки в данные документов, перепроверка правилами
 `method: code` и исправленный DOCX (правки в исходном файле) — в хранилище сессии."""
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.extraction.source import SourceRef
-from edu_doc_agent.generation.document import Patch, patch_docx, source_for
+from edu_doc_agent.generation.document import Patch, patch_docx, patched_quote, source_for
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.deps import GraphDeps
-from edu_doc_agent.orchestration.edits import apply_edits, rules_using, top_field
+from edu_doc_agent.orchestration.edits import apply_edits
 from edu_doc_agent.orchestration.program import invalidate, load_program
 from edu_doc_agent.orchestration.state import OutputFile, empty_scope
 from edu_doc_agent.orchestration.stores import Change, ChangeEdit, StoredDocument
-from edu_doc_agent.validation.findings import finding_id
 from edu_doc_agent.validation.runner import check_with_code
 
 
@@ -34,7 +35,7 @@ async def save_corrected(
     changed = {d.document_id: d for d in after}
     files: list[OutputFile] = []
     notes: list[str] = []
-    for doc_id in dict.fromkeys(e.document_id for e in change.edits):
+    for n, doc_id in enumerate(dict.fromkeys(e.document_id for e in change.edits), start=1):
         document = by_id[doc_id]
         edits = [e for e in change.edits if e.document_id == doc_id]
         content = await _current_file(deps, document)
@@ -43,21 +44,23 @@ async def save_corrected(
             notes.append(f"{document.filename}: {reason}, правки ({len(edits)}) внесите вручную")
             continue
         patches = _document_patches(document, edits)
-        result = patch_docx(content, patches)
+        result = await asyncio.to_thread(patch_docx, content, patches)
         name = f"{Path(document.filename).stem} (исправлено).docx"
         key = await deps.storage.save(
             session_id=session_id,
-            doc_id=f"corrected-{change.id}",
+            doc_id=f"corrected-{change.id}-{n}",  # свой ключ у каждого документа изменения
             filename=name,
             content=result.content,
         )
-        await deps.stores.save_document(replace(changed[doc_id], file_key=key))
+        corrected = _synced(changed[doc_id], patches, result.applied)
+        await deps.stores.save_document(replace(corrected, file_key=key))
         files.append(
             {
                 "storage_key": key,
                 "filename": name,
                 "kind": "corrected_document",
                 "derived_from": document.filename,
+                "derived_from_id": doc_id,
             }
         )
         note = f"{name}: перенесено правок {len(result.applied)} из {len(patches)}"
@@ -128,12 +131,50 @@ def _patches(document: StoredDocument, edit: ChangeEdit) -> list[Patch]:
     return [Patch(edit.path, edit.op, edit.old, edit.new, quote)]
 
 
+def _synced(document: StoredDocument, patches: list[Patch], applied: list[str]) -> StoredDocument:
+    """Текст и цитаты источников как в исправленном файле: следующая правка ищет место
+    значения по ним."""
+    text = document.text
+    for patch in (p for p in patches if p.label in applied):
+        if patch.op == "set" and isinstance(patch.old, str) and "\n" in patch.old.strip():
+            text = text.replace(patch.old, str(patch.new), 1)  # многострочный текст: блок
+            continue
+        if not patch.quote:
+            continue
+        new = patched_quote(patch)
+        if patch.op == "remove":
+            text = text.replace(patch.quote + "\n", "", 1).replace(patch.quote, "", 1)
+        elif new is not None:
+            text = text.replace(patch.quote, new, 1)
+            _requote(document.data, patch.quote, new)
+    return replace(document, text=text)
+
+
+def _requote(value: object, old: str, new: str) -> None:
+    """Цитата `old` во всех ссылках на источник данных документа → `new`."""
+    if isinstance(value, SourceRef):
+        if value.quote == old:
+            value.quote = new
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            _requote(getattr(value, name), old, new)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _requote(item, old, new)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _requote(item, old, new)
+
+
 async def _current_file(deps: GraphDeps, document: StoredDocument) -> bytes | None:
     """Текущая версия файла: последний исправленный или исходный."""
-    if document.file_key and deps.storage is not None:
-        return await deps.storage.read(document.file_key)
-    path = Path(document.path)
-    return path.read_bytes() if document.path and path.is_file() else None
+    key = document.file_key or document.storage_key
+    if not key or deps.storage is None:
+        return None
+    try:
+        return await deps.storage.read(key)
+    except FileStorageError:
+        return None
 
 
 async def apply_draft(
@@ -160,17 +201,16 @@ async def apply_draft(
     invalidate(deps, session_id)
     program, _ = await load_program(deps, session_id)
     rules = select_rules(deps.rules_dir, direction_code, empty_scope())
-    results = check_with_code(
-        rules, program, session_id=session_id, run_id=run_id, document_ids=affected
+    results = await asyncio.to_thread(
+        check_with_code,
+        rules,
+        program,
+        session_id=session_id,
+        run_id=run_id,
+        document_ids=affected,
     )
-    # правила method: llm по изменённым полям проверены на черновике и выполнены
-    fields = {top_field(e.path) for e in change.edits}
-    passed = results.passed_ids + [
-        finding_id(r.id, doc_id)
-        for r in rules_using(rules, fields)
-        if r.method == "llm"
-        for doc_id in affected
-    ]
+    # правила method: llm снимаются, только если на черновике они проверены и выполнены
+    passed = results.passed_ids + change.verified_finding_ids
     await deps.stores.delete_findings(session_id, passed)
     await deps.stores.save_findings(session_id, results.findings)
     evaluated = set(passed) | {f.id for f in results.findings}

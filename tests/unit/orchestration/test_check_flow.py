@@ -12,6 +12,7 @@ from graph_helpers import (
     decision,
     entry,
     findings,
+    inputs,
     make_graph,
     plan,
     row,
@@ -37,7 +38,7 @@ def broken_rpd():
 
 
 def check(graph, run_id: str, files: list[str]) -> dict:
-    state, _ = run(graph, make_input(run_id, "проверь", action="check", file_paths=files))
+    state, _ = run(graph, make_input(run_id, "проверь", action="check", files=inputs(*files)))
     return state.values
 
 
@@ -132,7 +133,7 @@ def test_scope_limits_courses_and_rule_sets() -> None:
     graph, _ = make_graph(models, {"ok.md": ("rpd", rpd()), "bad.md": ("rpd", broken_rpd())})
 
     state, _ = run(
-        graph, make_input("r1", "сверь трудоёмкость физики", file_paths=["ok.md", "bad.md"])
+        graph, make_input("r1", "сверь трудоёмкость физики", files=inputs("ok.md", "bad.md"))
     )
 
     reply = state.values["reply"]
@@ -325,7 +326,7 @@ def test_ingested_files_are_skipped() -> None:
     graph, deps = make_graph(Models(), {"a.md": ("rpd", rpd())})
     check(graph, "r1", ["a.md"])
 
-    _, nodes = run(graph, make_input("r2", "проверь", action="check", file_paths=["a.md"]))
+    _, nodes = run(graph, make_input("r2", "проверь", action="check", files=inputs("a.md")))
 
     assert "ingest" not in nodes
     assert deps.ingestor.paths == ["a.md"]
@@ -345,7 +346,7 @@ def test_rule_set_without_rules_is_reported(llm_rules: Path) -> None:
         rules_dir=llm_rules,
     )
 
-    state, _ = run(graph, make_input("r1", "проверь по нормам СПбГУ", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "проверь по нормам СПбГУ", files=inputs("a.md")))
 
     reply = state.values["reply"]
     assert "Нет правил проверки для выбранных наборов (spbu)." in reply
@@ -358,7 +359,7 @@ def test_unknown_course_is_reported() -> None:
         Models(orchestrator=[decision(kind="check", scope=scope)]), {"a.md": ("rpd", rpd())}
     )
 
-    state, _ = run(graph, make_input("r1", "проверь химию", file_paths=["a.md"]))
+    state, _ = run(graph, make_input("r1", "проверь химию", files=inputs("a.md")))
 
     assert "Не найдены дисциплины: Химия." in state.values["reply"]
 

@@ -434,6 +434,7 @@ async def _prepare(
         "skipped_finding_ids": skipped,
         "consequences": review.consequences,
         "user_paths": paths,
+        "verified_finding_ids": review.passed,
     }
 
 
@@ -478,6 +479,7 @@ async def _drop(
         "consequences": review.consequences
         + [f"останется замечание «{f.rule_title}» ({f.course or 'программа'})" for f in left],
         "user_paths": paths,
+        "verified_finding_ids": review.passed,
     }
 
 

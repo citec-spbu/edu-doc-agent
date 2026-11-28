@@ -19,6 +19,7 @@ import asyncio
 import logging
 import operator
 import re
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
@@ -101,8 +102,14 @@ def fgos_codes(rules_dir: Path) -> list[str]:
     return sorted(p.stem for p in (rules_dir / "fgos").glob("*.yaml"))
 
 
+@cache
+def _catalog(rules_dir: Path, direction_code: str | None) -> tuple[Rule, ...]:
+    """Правила из YAML читаются один раз за процесс."""
+    return tuple(load_rules(rules_dir, [direction_code] if direction_code else []))
+
+
 def select_rules(rules_dir: Path, direction_code: str | None, scope: Scope) -> list[Rule]:
-    rules = load_rules(rules_dir, [direction_code] if direction_code else [])
+    rules = list(_catalog(rules_dir, direction_code))
     if scope["rule_sets"]:
         rules = [r for r in rules if r.rule_set in scope["rule_sets"]]
     return rules
@@ -185,7 +192,8 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 if _title_matches(c.data.title, scope["courses"])
             }
             rules = [r for r in rules if r.applies_to != "program"]
-        checked = check_with_code(
+        checked = await asyncio.to_thread(
+            check_with_code,
             rules,
             program,
             session_id=session_id,

@@ -193,7 +193,9 @@ async def decide(
     fixed = ACTION_KINDS[state["action"]] if state["action"] is not None else None
     if fixed is not None and not _needs_code(fixed, [], state, codes):
         update: dict = {"kind": fixed, "scope": empty_scope()}
-        return update | ({"direction_code": codes[0]} if len(codes) == 1 else {})
+        if len(codes) == 1 and state["direction_code"] is None:  # отказ от ФГОС сохраняется
+            update["direction_code"] = codes[0]
+        return update
 
     async def validate(name: str, result: BaseModel, history: list[BaseMessage]) -> list[str]:
         assert isinstance(result, OrchestratorDecision)
@@ -233,11 +235,11 @@ async def decide(
         "change_goal": decision.scope.change_goal,
     }
     update = {"kind": decision.kind, "scope": scope}
-    if len(codes) == 1:
-        update["direction_code"] = codes[0]
-    elif decision.skip_fgos:  # код без правил сохраняется: отчёт назовёт его
+    if decision.skip_fgos:  # код без правил сохраняется: отчёт назовёт его
         code = decision.direction_code
         update["direction_code"] = code if code and code not in available else ""
+    elif len(codes) == 1:
+        update["direction_code"] = codes[0]
     elif decision.direction_code:
         update["direction_code"] = decision.direction_code
     return update

@@ -42,6 +42,15 @@ class PendingQuestion(TypedDict):
     change_id: str | None
 
 
+class QuestionPayload(TypedDict):
+    """Вопрос графа для API и интерфейса: значение `interrupt()`, `Turn.question`."""
+
+    type: QuestionType
+    question: str
+    options: list[str]
+    change_id: str | None  # при подтверждении — изменение, которое применяется или отклоняется
+
+
 class CheckSummary(TypedDict):
     """Итог проверки в этом запуске."""
 
@@ -63,19 +72,28 @@ class OutputFile(TypedDict):
     filename: str
     kind: str  # «check_protocol», «corrected_document»
     derived_from: str | None  # у исправленного документа — имя исходного файла
+    derived_from_id: str | None  # и его document_id
+
+
+class InputFile(TypedDict):
+    """Документ сессии из Documents API (`dao/documents.py`)."""
+
+    document_id: str
+    storage_key: str  # ключ FileStorage (`dao/storage.py`)
+    filename: str
 
 
 class GraphInput(TypedDict):
     run_id: str
     message: str
     action: Action | None  # если задано, маршрут без LLM
-    file_paths: list[str]  # файлы сессии в /storage; уже обработанные пропускаются
+    input_files: list[InputFile]  # документы сессии; уже обработанные пропускаются
 
 
 class GraphState(GraphInput):
     # данные сессии
     document_ids: list[str]
-    ingested_paths: list[str]  # обработанные файлы
+    ingested: list[str]  # storage_key обработанных файлов
     finding_ids: list[str]
     change_ids: list[str]
     direction_code: str | None  # "" — пользователь отказался указать код, ФГОС не проверяется
@@ -87,6 +105,7 @@ class GraphState(GraphInput):
     scope: Scope | None
     pending: PendingQuestion | None
     answer: str | None  # последний ответ пользователя на вопрос графа
+    resumes: int  # ответов пользователя в этом запуске: повтор ответа не принимается дважды
     # работа агента, который ждёт ответа пользователя или подтверждения своего черновика:
     # сообщения с вызовами инструментов; агент продолжает с ними после ответа
     work: list[AnyMessage]
@@ -116,14 +135,14 @@ def make_input(
     message: str,
     *,
     action: Action | None = None,
-    file_paths: list[str] | None = None,
+    files: list[InputFile] | None = None,
 ) -> GraphInput:
     """Вход запуска со всеми ключами."""
     return {
         "run_id": run_id,
         "message": message,
         "action": action,
-        "file_paths": file_paths or [],
+        "input_files": files or [],
     }
 
 

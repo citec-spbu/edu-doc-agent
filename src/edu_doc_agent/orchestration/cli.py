@@ -3,7 +3,8 @@
     uv run python -m edu_doc_agent.orchestration.cli [файлы...] [--out ПАПКА] [--action ВИД]
 
 Тот же вход, что у воркера (`run_turn`), но состояние — в памяти процесса: PostgreSQL и Redis
-не нужны, нужен ключ LLM в `.env`. На вопрос графа можно ответить номером варианта или своим
+не нужны, нужен ключ LLM в `.env`. Документы копируются в локальное хранилище файлов, как
+при загрузке через Documents API. На вопрос графа можно ответить номером варианта или своим
 текстом. Файлы ответа (протокол проверки, исправленные документы) сохраняются в `--out`.
 Команды: `/file путь` — добавить документ, `/exit` — выйти.
 """
@@ -18,6 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
 from edu_doc_agent.orchestration.graph import build_graph
 from edu_doc_agent.orchestration.session import Turn, run_turn
+from edu_doc_agent.orchestration.state import InputFile
 
 
 def render(turn: Turn) -> tuple[str, list[str]]:
@@ -39,24 +41,40 @@ def answer_text(text: str, options: list[str]) -> str:
     return text
 
 
-async def save_files(deps: GraphDeps, turn: Turn, out: Path) -> list[Path]:
+async def save_files(deps: GraphDeps, turn: Turn, out: Path, done: set[str]) -> list[Path]:
+    """Новые файлы запуска в `out`; `done` — ключи уже сохранённых (запуск отдаёт файлы
+    и на паузе, и в итоге)."""
     saved = []
     if deps.storage is None:
         return saved
-    for file in turn.files:
+    for file in (f for f in turn.files if f["storage_key"] not in done):
         path = out / file["filename"]
         path.write_bytes(await deps.storage.read(file["storage_key"]))
+        done.add(file["storage_key"])
         saved.append(path)
     return saved
+
+
+async def upload(deps: GraphDeps, session_id: str, path: Path) -> InputFile:
+    """Локальный файл в хранилище сессии, как загрузка через Documents API."""
+    assert deps.storage is not None
+    document_id = str(uuid.uuid4())
+    key = await deps.storage.save(
+        session_id=session_id, doc_id=document_id, filename=path.name, content=path.read_bytes()
+    )
+    return {"document_id": document_id, "storage_key": key, "filename": path.name}
 
 
 async def chat(files: list[Path], out: Path, action: str | None) -> None:
     deps = default_deps()
     graph = build_graph(InMemorySaver(), deps)
     session_id = f"cli-{uuid.uuid4().hex[:8]}"
-    paths = [str(f.resolve()) for f in files]
+    inputs = [await upload(deps, session_id, f) for f in files]
     out.mkdir(parents=True, exist_ok=True)
-    print(f"Сессия {session_id}. Документов: {len(paths)}. Файлы ответа — в {out}/.")
+    print(f"Сессия {session_id}. Документов: {len(inputs)}. Файлы ответа — в {out}/.")
+    run_id, resume_seq = "", 0
+    turn_question = False
+    done: set[str] = set()
     options: list[str] = []
     while True:
         try:
@@ -70,18 +88,29 @@ async def chat(files: list[Path], out: Path, action: str | None) -> None:
         if text.startswith("/file "):
             path = Path(text.removeprefix("/file ").strip())
             if path.is_file():
-                paths.append(str(path.resolve()))
+                inputs.append(await upload(deps, session_id, path))
                 print(f"Добавлен: {path.name} (обработается со следующим сообщением)")
             else:
                 print(f"Нет файла: {path}")
             continue
         message = answer_text(text, options)
+        if turn_question:  # ответ на вопрос графа — в том же запуске
+            resume_seq += 1
+        else:
+            run_id, resume_seq = uuid.uuid4().hex, 0
         turn = await run_turn(
-            graph, session_id, uuid.uuid4().hex, message, file_paths=paths, action=action
+            graph,
+            session_id,
+            run_id,
+            message,
+            files=inputs,
+            action=action,
+            resume_seq=resume_seq,
         )
+        turn_question = turn.question is not None
         reply, options = render(turn)
         print(reply)
-        for path in await save_files(deps, turn, out):
+        for path in await save_files(deps, turn, out, done):
             print(f"Файл: {path}")
 
 

@@ -14,6 +14,7 @@ from graph_helpers import (
     config,
     decision,
     entry,
+    inputs,
     make_graph,
     plan,
     rpd,
@@ -52,7 +53,7 @@ def setup(*generator, orchestrator=None):
         generator=list(generator),
     )
     graph, deps = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", credits=6))})
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
     return graph, deps, models
 
 
@@ -173,6 +174,7 @@ def test_generator_asks_user_for_missing_data() -> None:
         "type": "missing_data",
         "question": "Какая трудоёмкость верная?",
         "options": ["4", "6"],
+        "change_id": None,
     }
     confirm, nodes = run(graph, Command(resume="4"))
 
@@ -185,7 +187,7 @@ def test_check_and_fix_targets_fixable_findings() -> None:
     models = Models(orchestrator=[decision(kind="check_and_fix")], generator=[propose(4)])
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", credits=6))})
 
-    paused, nodes = run(graph, make_input("r1", "проверь и исправь", file_paths=["a.md"]))
+    paused, nodes = run(graph, make_input("r1", "проверь и исправь", files=inputs("a.md")))
 
     assert nodes[-3:] == ["check", "generate", "confirm"]
     goal = models.calls("generator")[0][-1].content
@@ -260,7 +262,7 @@ def fix_two_documents(*answers: str):
         "b.md": ("rpd", rpd(title="Химия", credits=6)),
     }
     graph, deps = make_graph(models, documents)
-    state, _ = run(graph, make_input("r1", "проверь и исправь", file_paths=["a.md", "b.md"]))
+    state, _ = run(graph, make_input("r1", "проверь и исправь", files=inputs("a.md", "b.md")))
     steps = [state]
     for answer in answers:
         state, _ = run(graph, Command(resume=answer))
@@ -310,8 +312,12 @@ def test_applied_change_produces_corrected_document(tmp_path) -> None:
         generator=[call("propose_change", edits=[edit], rationale="как в таблице")],
     )
     storage = LocalFileStorage(tmp_path / "storage")
-    graph, _ = make_graph(models, {str(path): ("rpd", course)}, storage=storage)
-    run(graph, make_input("r1", "проверь", action="check", file_paths=[str(path)]))
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="a", filename="a.docx", content=path.read_bytes())
+    )
+    file = {"document_id": "doc:a.docx", "storage_key": key, "filename": "a.docx"}
+    graph, _ = make_graph(models, {key: ("rpd", course)}, storage=storage)
+    run(graph, make_input("r1", "проверь", action="check", files=[file]))
     run(graph, make_input("r2", "исправь трудоёмкость"))
 
     done, _ = run(graph, Command(resume="Применить"))
@@ -320,6 +326,7 @@ def test_applied_change_produces_corrected_document(tmp_path) -> None:
     assert corrected["kind"] == "corrected_document"
     assert corrected["filename"] == "a (исправлено).docx"
     assert corrected["derived_from"] == "a.docx"
+    assert corrected["derived_from_id"] == "doc:a.docx"
     content = asyncio.run(storage.read(corrected["storage_key"]))
     assert Document(io.BytesIO(content)).paragraphs[0].text == "Трудоемкость в зачетных единицах: 4"
     assert "Документ: a (исправлено).docx: перенесено правок 1 из 1" in done.values["reply"]
@@ -421,7 +428,7 @@ def test_new_goals_text_comes_from_the_user() -> None:
         ],
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", goals="Борщ."))})
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     asked, _ = run(graph, make_input("r2", "замени цели физики"))
 
@@ -637,7 +644,7 @@ def test_draft_text_is_accepted_by_the_code_button() -> None:
         ],
     )
     graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", goals="Борщ."))})
-    run(graph, make_input("r1", "проверь", action="check", file_paths=["a.md"]))
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
 
     asked, _ = run(graph, make_input("r2", "возьми цели из РПД по ML"))
 
@@ -683,3 +690,115 @@ def test_internal_names_in_user_texts() -> None:
         internal_names(["Итог таблицы трудоёмкости — 6 з.е., в разделе 1.3 — 8."], rules, documents)
         == []
     )
+
+
+@pytest.mark.parametrize("satisfied", [True, False])
+def test_llm_finding_is_removed_only_when_the_draft_passes(tmp_path, satisfied: bool) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    (tmp_path / "cross_check.yaml").write_text(GOALS_RULE, encoding="utf-8")
+    quote = [] if satisfied else [{"document": "a.md", "quote": "научить готовить борщ"}]
+    models = Models(
+        checker=[call("CheckerAnswer", satisfied=satisfied, explanation="…", quotes=quote)],
+        reviewer=[call("ReviewerVerdict", confirm=True, reason="верно")],
+    )
+    _, deps = make_graph(models, rules_dir=tmp_path)
+    doc = StoredDocument(
+        "d1", "s1", "rpd", rpd(goals="Борщ."), "a.md", text="Цель — научить готовить борщ."
+    )
+    edit = ChangeEdit(document_id="d1", path="goals", old="Борщ.", new="Суп.")
+    rules = load_rules(tmp_path, [])
+    review = asyncio.run(
+        review_draft(deps, "s1", "r1", rules, [doc], [edit], [], user_paths=["goals"])
+    )
+    fid = "cross-check-goals:d1"
+    assert review.passed == ([fid] if satisfied else [])
+
+    finding = Finding(
+        id=fid,
+        session_id="s1",
+        run_id="r1",
+        rule_id="cross-check-goals",
+        rule_title="Цели согласуются с результатами",
+        rule_set="cross_check",
+        severity="warning",
+        fixable=True,
+        method="llm",
+        document_id="d1",
+        course="Физика",
+        status="violation",
+        message="цели о кулинарии",
+    )
+    asyncio.run(deps.stores.save_document(doc))
+    asyncio.run(deps.stores.save_findings("s1", [finding]))
+    change = Change(
+        id="c1",
+        session_id="s1",
+        run_id="r1",
+        goal="",
+        edits=[edit],
+        verified_finding_ids=review.passed,
+    )
+
+    open_ids, _ = asyncio.run(apply_draft(deps, "s1", "r1", change, None, [fid]))
+
+    # нарушение подтверждено (текст дал пользователь) — замечание остаётся
+    assert (fid in open_ids) is not satisfied
+    assert bool(asyncio.run(deps.stores.get_findings("s1", [fid]))) is not satisfied
+
+
+def test_second_edit_finds_its_place_in_the_corrected_file(tmp_path) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    original = Document()
+    original.add_paragraph("Освоить механику.")
+    buffer = io.BytesIO()
+    original.save(buffer)
+    storage = LocalFileStorage(tmp_path)
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="a", filename="a.docx", content=buffer.getvalue())
+    )
+    source = SourceRef(file="a.docx", line=1, quote="Освоить механику.")
+    course = rpd(title="Физика", goals="Освоить механику.", sources={"goals": source})
+    _, deps = make_graph(Models(), storage=storage)
+    asyncio.run(
+        deps.stores.save_document(
+            StoredDocument(
+                "d1", "s1", "rpd", course, "a.docx", text="Освоить механику.", storage_key=key
+            )
+        )
+    )
+
+    steps = [("Освоить механику.", "Освоить оптику."), ("Освоить оптику.", "Освоить акустику.")]
+    for i, (old, new) in enumerate(steps):
+        edit = ChangeEdit(document_id="d1", path="goals", old=old, new=new)
+        change = Change(id=f"c{i}", session_id="s1", run_id="r1", goal="", edits=[edit])
+        _, files = asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+
+    content = asyncio.run(storage.read(files[0]["storage_key"]))
+    assert Document(io.BytesIO(content)).paragraphs[0].text == "Освоить акустику."
+    stored = asyncio.run(deps.stores.get_document("s1", "d1"))
+    assert stored.text == "Освоить акустику."
+    assert stored.data.sources["goals"].quote == "Освоить акустику."
+    note = asyncio.run(deps.stores.get_change("s1", "c1")).document_notes
+    assert note == ["a (исправлено).docx: перенесено правок 1 из 1"]
+
+
+def test_whole_list_edit_is_checked_per_element() -> None:
+    documents, _, _, _ = _support_case()
+    competences = documents["d1"].data.model_dump(mode="json")["competences"]
+    guessed = [{**competences[0], "code": "УК-8"}]
+    (problem,) = _problems("competences", guessed, old=competences)
+    assert "competences/0: код УК-8 не подтверждён" in problem
+    (problem,) = _problems("competences", [], old=competences)  # список без компетенции
+    assert "компетенцию не удаляй без согласия пользователя" in problem
+
+    outcomes = [{"text": "Знать физику.", "competence_codes": ["УК-1"]}]
+    invented = [{**outcomes[0], "text": "Знать оптику."}]
+    (problem,) = _problems("learning_outcomes", invented, old=outcomes)
+    assert "learning_outcomes/0: новый текст не придумывай" in problem
+    # текст элемента — из ответа пользователя
+    answered = [{**outcomes[0], "text": "Цель — изучить физику."}]
+    assert _problems("learning_outcomes", answered, old=outcomes, answer="q3") == []
