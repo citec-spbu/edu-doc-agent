@@ -155,7 +155,7 @@ SHA-256 вычисляется от полного идентификатора 
 
 Таблица `sessions` хранит `id`, `status` (`active` / `archived`), опциональные `title` (`VARCHAR(255)`, nullable) и `description` (`TEXT`, nullable, добавлены миграцией `6ded79fc91c6`), `created_at` и `updated_at`. Неявное создание сессии в `POST /{session_id}/process` и `POST /{session_id}/documents` оставляет `title` и `description` равными `null`.
 
-Идентификатор `session_id` проходит единую проверку: отклоняются пустые строки, ведущие/хвостовые пробелы, dot-сегменты (`.` и `..`), разделители пути (`/` и `\`) и управляющие ASCII-символы (`U+0000`–`U+001F`, `U+007F`). В сегменте пути это даёт `400 Bad Request`, в JSON-теле `POST /api/v1/sessions` — `422 Unprocessable Entity`.
+Идентификатор `session_id` проходит единую проверку: отклоняются пустые строки, ведущие/хвостовые пробелы, dot-сегменты (`.` и `..`), разделители пути (`/`) и управляющие ASCII-символы (`U+0000`–`U+001F`, `U+007F`). В сегменте пути это даёт `400 Bad Request`, в JSON-теле `POST /api/v1/sessions` — `422 Unprocessable Entity`.
 
 - **`POST /api/v1/sessions`** (`201 Created`, `SessionResponse`) — создаёт новую сессию со статусом `active`.
   - Тело запроса (`CreateSessionRequest`) опционально: можно передать `session_id`, `title` (до 255 символов) и `description` либо оставить тело пустым (тогда `session_id` генерируется сервером как UUID).

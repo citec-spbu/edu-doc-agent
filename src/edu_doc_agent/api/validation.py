@@ -7,7 +7,7 @@ def is_valid_session_id(session_id: str) -> bool:
         return False
     if session_id in {".", ".."}:
         return False
-    if "/" in session_id or "\\" in session_id:
+    if "/" in session_id:
         return False
     if any(ord(ch) < 32 or ch == "\x7f" for ch in session_id):
         return False
