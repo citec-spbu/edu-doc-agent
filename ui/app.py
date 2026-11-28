@@ -1,5 +1,6 @@
 """Streamlit workspace for the HTTP capabilities available before issues 56–58."""
 
+from html import escape
 from pathlib import Path
 from uuid import uuid4
 
@@ -309,7 +310,16 @@ def render_documents() -> None:
                     [6, 1, 1], vertical_alignment="center", gap="small"
                 )
             with name:
-                st.text(short_filename(document.filename), help=document.filename)
+                filename = document.filename
+                middle = len(filename) // 2
+                st.markdown(
+                    '<div class="attachment-filename">'
+                    f"<span><bdi>{escape(filename[:middle])}</bdi></span>"
+                    f'<span dir="rtl"><bdi>{escape(filename[middle:])}</bdi></span>'
+                    "</div>",
+                    unsafe_allow_html=True,
+                    help=filename,
+                )
                 if document.size_bytes < 1024 * 1024:
                     st.caption(f"{document.size_bytes / 1024:.1f} КиБ")
                 else:
@@ -368,16 +378,21 @@ def close_bulk_confirmation() -> None:
 def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
     target = projects[session_id]
     st.write(f"Будут удалены документы проекта «{target.name}»: {len(chosen)}")
-    for _, filename in chosen:
-        st.text(filename)
+    with st.expander("Список удаляемых документов", expanded=False):
+        for _, filename in chosen:
+            st.text(filename)
     st.caption(
         "Удаляются документы проекта вместе с файлами. "
         "Для неподтверждённых результатов сохранится ручной повтор."
     )
     if target.active:
         st.caption("Дождитесь завершения запуска")
-    confirm, cancel = st.columns(2)
-    if confirm.button("Подтвердить удаление", disabled=target.active):
+    with st.container(horizontal=True, horizontal_alignment="distribute", wrap=False):
+        if st.button("Отмена"):
+            close_bulk_confirmation()
+            st.rerun()
+        confirmed = st.button("Удалить", key="confirm_bulk_delete", disabled=target.active)
+    if confirmed:
         bar = st.progress(0, text=f"Обработано: 0/{len(chosen)}")
 
         def update_progress(done: int, total: int, filename: str) -> None:
@@ -386,9 +401,6 @@ def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
             )
 
         delete_documents(target, api, chosen, progress=update_progress)
-        close_bulk_confirmation()
-        st.rerun()
-    if cancel.button("Отмена"):
         close_bulk_confirmation()
         st.rerun()
 
@@ -405,12 +417,13 @@ def confirm_delete(session_id: str, doc_id: str, filename: str) -> None:
     )
     if target.active:
         st.caption("Дождитесь завершения запуска")
-    confirm, cancel = st.columns(2)
-    if confirm.button("Подтвердить удаление", disabled=target.active):
+    with st.container(horizontal=True, horizontal_alignment="distribute", wrap=False):
+        if st.button("Отмена"):
+            close_delete_confirmation()
+            st.rerun()
+        confirmed = st.button("Удалить", key="confirm_single_delete", disabled=target.active)
+    if confirmed:
         delete_document(target, api, doc_id, filename)
-        close_delete_confirmation()
-        st.rerun()
-    if cancel.button("Отмена"):
         close_delete_confirmation()
         st.rerun()
 

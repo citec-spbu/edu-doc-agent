@@ -134,7 +134,7 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     assert app.get("download_button")[0].proto.label == "Скачать"
     button(app, "Удалить").click().run()
     assert delete_count == 0
-    button(app, "Подтвердить удаление").click().run()
+    app.button(key="confirm_single_delete").click().run()
     assert not app.exception
     assert project.documents == []
     assert "doc-1" in project.pending_deletes
@@ -593,7 +593,7 @@ def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http
 
 def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
     handler, requests = http
-    filename = "Очень длинное имя документа " + "подробное название " * 12 + ".pdf"
+    filename = "Очень длинное имя <документа> " + "подробное название " * 12 + ".pdf"
     document = {**DOC, "filename": filename}
 
     def respond(request):
@@ -605,11 +605,19 @@ def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
     app = app_with_project()
     assert document_button(app).label == "Документы · 1"
     document_button(app).click().run()
-    displayed = next(item for item in app.text if item.proto.help == filename)
-    assert len(displayed.value) <= 48
-    assert displayed.value.startswith("Очень длинное") and displayed.value.endswith("….pdf")
+    displayed = next(item for item in app.markdown if item.proto.help == filename)
+    assert "Очень длинное имя &lt;документа&gt;" in displayed.value
+    assert ".pdf</bdi>" in displayed.value
     button(app, "Удалить").click().run()
     assert not app.exception
+    assert [
+        item.label
+        for item in app.button
+        if item.label == "Отмена" or item.key == "confirm_single_delete"
+    ] == [
+        "Отмена",
+        "Удалить",
+    ]
     assert any(item.value == filename for item in app.text)
     assert any("документ проекта" in item.value for item in app.markdown)
     assert not any(request.method == "DELETE" for request in requests)
@@ -655,7 +663,7 @@ def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
     app.session_state["projects"][sid].run = Run(**{**RUN, "session_id": sid, "status": "running"})
     app.run()
     assert not app.exception
-    assert button(app, "Подтвердить удаление").disabled
+    assert app.button(key="confirm_single_delete").disabled
     assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
     assert not any(request.method == "DELETE" for request in requests)
     button(app, "Отмена").click().run()
@@ -751,12 +759,22 @@ def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http)
     assert all(item.value for item in app.checkbox)
     button(app, "Удалить выбранные").click().run()
     assert not deleted
-    assert all(any(item.value == doc["filename"] for item in app.text) for doc in documents)
+    assert [
+        item.label
+        for item in app.button
+        if item.label == "Отмена" or item.key == "confirm_bulk_delete"
+    ] == [
+        "Отмена",
+        "Удалить",
+    ]
+    file_list = next(item for item in app.expander if item.label == "Список удаляемых документов")
+    assert not file_list.proto.expanded
+    assert [item.value for item in file_list.text] == [doc["filename"] for doc in documents]
     button(app, "Отмена").click().run()
     assert all(item.value for item in app.checkbox)
     assert not deleted
     button(app, "Удалить выбранные").click().run()
-    button(app, "Подтвердить удаление").click().run()
+    app.button(key="confirm_bulk_delete").click().run()
     assert not app.exception
     assert deleted == ["doc-0", "doc-1", "doc-2"]
     assert any(item.value == "Удалено: 1; не подтверждено: 2" for item in app.caption)
@@ -867,7 +885,7 @@ def test_successful_bulk_delete_exits_selection_and_results_hide_when_reopened(h
     button(app, "Выбрать").click().run()
     button(app, "Выбрать все").click().run()
     button(app, "Удалить выбранные").click().run()
-    button(app, "Подтвердить удаление").click().run()
+    app.button(key="confirm_bulk_delete").click().run()
     assert not app.exception and not app.checkbox
     project = app.session_state["projects"][app.session_state["selected_session"]]
     assert not project.selection_mode and not project.selected_documents

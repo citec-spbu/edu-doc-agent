@@ -2,6 +2,7 @@
 
 import re
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
 from lzma import LZMAError
@@ -67,7 +68,13 @@ def unpack_zip(content: bytes) -> ZipContents:
             unsupported = []
             total = 0
             for info in entries:
-                path = PurePosixPath(info.filename.replace("\\", "/"))
+                filename = info.filename
+                if not info.flag_bits & 0x800:
+                    # Some ZIP writers omit the UTF-8 flag. Undo zipfile's CP437
+                    # decoding and use UTF-8 only when the original bytes are valid.
+                    with suppress(UnicodeDecodeError):
+                        filename = filename.encode("cp437").decode("utf-8")
+                path = PurePosixPath(filename.replace("\\", "/"))
                 if (
                     path.is_absolute()
                     or ".." in path.parts
@@ -80,7 +87,7 @@ def unpack_zip(content: bytes) -> ZipContents:
                     continue
                 suffix = path.suffix.lower()
                 if suffix not in CONTENT_TYPES:
-                    unsupported.append(info.filename)
+                    unsupported.append(filename)
                     continue
                 if info.flag_bits & 1:
                     raise ArchiveError("ZIP с зашифрованными документами не поддерживается.")

@@ -35,6 +35,32 @@ def test_nested_documents_are_flattened_without_recursing_into_office_containers
     assert result.unsupported == ["readme.txt", "nested.zip"]
 
 
+def test_unflagged_utf8_names_are_recovered_in_a_mixed_archive():
+    replacements = {
+        "folder/Учебный план.pdf".encode(): b"synthetic plan",
+        "Примечание.txt".encode(): b"unsupported",
+        "café.docx".encode("cp437"): b"synthetic docx",
+    }
+    placeholders = [str(n).encode() * len(name) for n, name in enumerate(replacements, 1)]
+    entries = [
+        (placeholder.decode(), data)
+        for placeholder, data in zip(placeholders, replacements.values(), strict=True)
+    ]
+    content = make_zip([*entries, ("Матрица.xlsx", b"synthetic xlsx")], ZIP_STORED)
+    # Replace names of equal byte length in both headers without setting the UTF-8 flag.
+    for placeholder, raw_name in zip(placeholders, replacements, strict=True):
+        content = content.replace(placeholder, raw_name)
+
+    result = unpack_zip(content)
+
+    assert [(name, data) for name, data, _ in result.files] == [
+        ("Учебный план.pdf", b"synthetic plan"),
+        ("café.docx", b"synthetic docx"),
+        ("Матрица.xlsx", b"synthetic xlsx"),
+    ]
+    assert result.unsupported == ["Примечание.txt"]
+
+
 @pytest.mark.parametrize("count", [1, 3, 4, 8])
 def test_one_warning_lists_first_three_and_counts_the_rest(count):
     names = [f"file-{index}.txt" for index in range(count)]

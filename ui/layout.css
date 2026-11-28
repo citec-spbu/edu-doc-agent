@@ -57,15 +57,24 @@
 .st-key-attachments_panel [class*="st-key-attachment_row_"] [data-testid="stVerticalBlock"] {
     gap: 0.15rem;
 }
-.st-key-attachments_panel [data-testid="stText"] {
-    font-family: inherit;
+.st-key-attachments_panel [data-testid="stMarkdownContainer"]:has(> .attachment-filename) {
+    min-width: 0;
+    width: auto;
+    margin-bottom: 0;
+}
+.attachment-filename {
+    display: flex;
     font-size: 0.82rem;
     line-height: 1.35;
-    overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    white-space: pre;
+}
+.attachment-filename > span {
+    min-width: 0;
     overflow: hidden;
+}
+/* The second half clips from its left edge, keeping the filename ending visible. */
+.attachment-filename > span:first-child {
+    text-overflow: ellipsis;
 }
 .st-key-attachments_panel [data-testid="stCaptionContainer"] p {
     font-size: 0.72rem;
@@ -304,18 +313,27 @@
 .st-key-selection_toolbar {
     padding: 0.2rem 0;
 }
-/* These tooltips belong only to the compact selection actions. */
-body:has(.st-key-selection_toolbar) [role="tooltip"],
-body:has(.st-key-selection_toolbar) [role="tooltip"] * {
-    font-size: 10px !important;
-}
 /* Native caption negative margins assume Streamlit's larger default vertical gaps. */
 .st-key-attachments_panel [data-testid="stCaptionContainer"] {
     margin-bottom: 0 !important;
 }
-body:has(.st-key-selection_toolbar) [role="tooltip"] [data-testid="stTooltipContent"] {
-    padding: 2px !important;
+/* Tooltips are rendered outside the drawer, so size them against the viewport.
+   Filenames can run for hundreds of characters without a word break. */
+[role="tooltip"] [data-testid="stTooltipContent"] {
+    max-width: min(28rem, calc(100vw - 1rem));
+    overflow-wrap: anywhere;
 }
-body:has(.st-key-selection_toolbar) [role="tooltip"] p {
-    margin: 0 !important;
+/* Use compact spacing only while a toolbar action is showing its tooltip. */
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] {
+    padding: 2px;
+}
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] * {
+    font-size: 10px;
+}
+/* Streamlit offsets paragraph margins on their Markdown container. */
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] :is([data-testid="stMarkdownContainer"], p) {
+    margin-bottom: 0;
 }
