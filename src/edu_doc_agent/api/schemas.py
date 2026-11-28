@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 ActionType = Literal["check", "generate", "qa"]
 QuestionType = Literal["clarification", "missing_data", "confirmation"]
 DocumentKind = Literal["input", "check_protocol", "corrected_document"]
+SessionStatus = Literal["active", "archived"]
+MessageRole = Literal["user", "assistant"]
 
 
 class ProcessRequest(BaseModel):
@@ -115,3 +117,92 @@ class DocumentListResponse(BaseModel):
     """Список документов сессии."""
 
     items: list[DocumentResponse] = Field(default_factory=list)
+
+
+class CreateSessionRequest(BaseModel):
+    """Тело запроса на создание новой сессии."""
+
+    session_id: str | None = Field(
+        default=None,
+        description="Опциональный ID сессии (если не указан, генерируется сервером)",
+    )
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value or not value.strip() or "\x00" in value or "/" in value:
+            raise ValueError("Некорректный идентификатор сессии.")
+        return value
+
+
+class SessionResponse(BaseModel):
+    """Метаданные созданной сессии."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+
+
+class SessionSummaryResponse(BaseModel):
+    """Краткая карточка сессии для списка."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+    last_run_status: str | None = Field(
+        default=None,
+        description="Статус активного или последнего запуска (None, если запусков не было)",
+    )
+    documents_count: int = Field(
+        default=0,
+        description="Количество доступных документов в сессии (без удаляемых)",
+    )
+
+
+class SessionListResponse(BaseModel):
+    """Список сессий."""
+
+    items: list[SessionSummaryResponse] = Field(default_factory=list)
+
+
+class MessageResponse(BaseModel):
+    """Сообщение из истории диалога сессии."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID = Field(..., description="Уникальный идентификатор сообщения")
+    session_id: str = Field(..., description="Идентификатор сессии")
+    run_id: UUID = Field(..., description="ID запуска, к которому относится сообщение")
+    role: MessageRole = Field(..., description="Автор сообщения (user или assistant)")
+    content: str = Field(..., description="Текст сообщения")
+    sequence: int = Field(..., description="Порядковый номер сообщения в рамках run и роли")
+    created_at: datetime = Field(..., description="Время создания сообщения")
+
+
+class SessionSnapshotResponse(BaseModel):
+    """Полный агрегированный снимок состояния сессии."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+    active_run: RunStatusResponse | None = Field(
+        default=None,
+        description="Текущий активный запуск (queued, running, waiting_for_input) или None",
+    )
+    last_run: RunStatusResponse | None = Field(
+        default=None,
+        description="Последний завершённый запуск (заполнен, только если нет active_run)",
+    )
+    messages: list[MessageResponse] = Field(
+        default_factory=list,
+        description="История диалога по возрастанию времени",
+    )
+    documents: list[DocumentResponse] = Field(
+        default_factory=list,
+        description="Список входных и выходных документов сессии (исключая удалённые)",
+    )

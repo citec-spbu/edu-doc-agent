@@ -6,11 +6,11 @@ import asyncio
 import logging
 from collections.abc import Coroutine
 from contextlib import suppress
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 from redis.exceptions import RedisError
 
 from edu_doc_agent.api.dependencies import (
@@ -20,14 +20,29 @@ from edu_doc_agent.api.dependencies import (
     get_session_run_dao,
 )
 from edu_doc_agent.api.schemas import (
+    CreateSessionRequest,
     DocumentResponse,
+    MessageResponse,
     PendingQuestionResponse,
     ProcessRequest,
     ProcessResponse,
     RunStatusResponse,
+    SessionListResponse,
+    SessionResponse,
+    SessionSnapshotResponse,
+    SessionSummaryResponse,
 )
 from edu_doc_agent.api.validation import validate_session_id
-from edu_doc_agent.dao import ActiveRunConflictError, DocumentDAO, MessageDAO, SessionRunDAO
+from edu_doc_agent.dao import (
+    ActiveRunConflictError,
+    Document,
+    DocumentDAO,
+    Message,
+    MessageDAO,
+    Run,
+    SessionAlreadyExistsError,
+    SessionRunDAO,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +55,44 @@ def _consume_task_result(task: asyncio.Task[Any]) -> None:
     """Забирает исключение брошенной задачи, чтобы не было 'exception never retrieved'."""
     with suppress(asyncio.CancelledError, Exception):
         task.exception()
+
+
+def _build_run_status_response(
+    run: Run,
+    *,
+    reply: str | None,
+    output_docs: list[Document],
+) -> RunStatusResponse:
+    """Собирает RunStatusResponse по единому контракту для /runs/{run_id} и снимка сессии."""
+    question: PendingQuestionResponse | None = None
+    if run.status == "waiting_for_input" and run.pending_question is not None:
+        question = PendingQuestionResponse.model_validate(run.pending_question)
+
+    files = [DocumentResponse.model_validate(doc) for doc in output_docs]
+    error_message = run.error_message if run.status == "failed" else None
+
+    return RunStatusResponse(
+        run_id=run.id,
+        session_id=run.session_id,
+        status=run.status,
+        question=question,
+        reply=reply if run.status == "completed" else None,
+        files=files,
+        error_message=error_message,
+        created_at=run.created_at,
+        updated_at=run.updated_at,
+    )
+
+
+def _extract_run_reply(messages: list[Message], run: Run) -> str | None:
+    """Извлекает последний ответ assistant для completed-запуска из уже загруженной истории."""
+    if run.status != "completed":
+        return None
+    assistant_messages = [m for m in messages if m.run_id == run.id and m.role == "assistant"]
+    if not assistant_messages:
+        return None
+    latest = max(assistant_messages, key=lambda m: (m.sequence, m.created_at, m.id))
+    return latest.content
 
 
 async def run_with_deadline[T](coro: Coroutine[Any, Any, T], timeout: float) -> T:
@@ -195,10 +248,6 @@ async def get_run_status(
             detail="Запуск не найден в рамках указанной сессии.",
         )
 
-    question: PendingQuestionResponse | None = None
-    if run.status == "waiting_for_input" and run.pending_question is not None:
-        question = PendingQuestionResponse.model_validate(run.pending_question)
-
     reply: str | None = None
     if run.status == "completed":
         reply = await message_dao.get_latest_assistant_reply(
@@ -207,18 +256,102 @@ async def get_run_status(
         )
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
-    files = [DocumentResponse.model_validate(doc) for doc in output_docs]
+    return _build_run_status_response(run, reply=reply, output_docs=output_docs)
 
-    error_message = run.error_message if run.status == "failed" else None
 
-    return RunStatusResponse(
-        run_id=run.id,
-        session_id=run.session_id,
-        status=run.status,
-        question=question,
-        reply=reply,
-        files=files,
-        error_message=error_message,
-        created_at=run.created_at,
-        updated_at=run.updated_at,
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SessionResponse,
+)
+async def create_session(
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    body: Annotated[CreateSessionRequest | None, Body()] = None,
+) -> SessionResponse:
+    """Создаёт новую сессию (с серверным или опциональным session_id) в статусе active."""
+    requested_id = body.session_id if body is not None else None
+    try:
+        session = await dao.create_session(session_id=requested_id)
+    except SessionAlreadyExistsError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Сессия с указанным идентификатором уже существует.",
+        ) from exc
+
+    return SessionResponse(
+        session_id=session.id,
+        status=session.status,
+        created_at=session.created_at,
+        updated_at=session.updated_at,
+    )
+
+
+@router.get(
+    "",
+    status_code=status.HTTP_200_OK,
+    response_model=SessionListResponse,
+)
+async def list_sessions(
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    session_status: Annotated[
+        Literal["active", "archived", "all"],
+        Query(alias="status", description="Фильтр по статусу (по умолчанию active)"),
+    ] = "active",
+    limit: Annotated[int, Query(ge=1, le=200, description="Максимум записей")] = 50,
+    offset: Annotated[int, Query(ge=0, description="Смещение для пагинации")] = 0,
+) -> SessionListResponse:
+    """Возвращает список сессий, отсортированных по дате последней активности (DESC)."""
+    status_filter = None if session_status == "all" else session_status
+    summaries = await dao.list_sessions(status=status_filter, limit=limit, offset=offset)
+    return SessionListResponse(
+        items=[
+            SessionSummaryResponse(
+                session_id=item.session_id,
+                status=item.status,
+                created_at=item.created_at,
+                updated_at=item.updated_at,
+                last_run_status=item.last_run_status,
+                documents_count=item.documents_count,
+            )
+            for item in summaries
+        ]
+    )
+
+
+@router.get(
+    "/{session_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=SessionSnapshotResponse,
+)
+async def get_session_snapshot(
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+) -> SessionSnapshotResponse:
+    """Возвращает полный агрегированный снимок сессии за один HTTP-запрос."""
+    validate_session_id(session_id)
+    snapshot = await dao.get_session_snapshot(session_id)
+    if snapshot is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Сессия не найдена.",
+        )
+
+    def _to_run_response(run: Run | None) -> RunStatusResponse | None:
+        if run is None:
+            return None
+        output_docs = [
+            doc for doc in snapshot.documents if doc.run_id == run.id and doc.kind != "input"
+        ]
+        reply = _extract_run_reply(snapshot.messages, run)
+        return _build_run_status_response(run, reply=reply, output_docs=output_docs)
+
+    return SessionSnapshotResponse(
+        session_id=snapshot.session.id,
+        status=snapshot.session.status,
+        created_at=snapshot.session.created_at,
+        updated_at=snapshot.session.updated_at,
+        active_run=_to_run_response(snapshot.active_run),
+        last_run=_to_run_response(snapshot.last_run),
+        messages=[MessageResponse.model_validate(msg) for msg in snapshot.messages],
+        documents=[DocumentResponse.model_validate(doc) for doc in snapshot.documents],
     )
