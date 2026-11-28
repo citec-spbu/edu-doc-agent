@@ -351,7 +351,11 @@ async def list_documents(
     status_code=status.HTTP_200_OK,
     response_class=Response,
     responses={
-        200: _DOWNLOAD_OPENAPI_CONTENT,
+        200: {
+            "description": "Содержимое документа",
+            "content": _DOWNLOAD_OPENAPI_CONTENT,
+        },
+        404: {"description": "Документ не найден"},
     },
 )
 async def download_document(
