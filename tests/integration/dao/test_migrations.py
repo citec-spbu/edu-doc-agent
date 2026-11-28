@@ -440,13 +440,17 @@ _INITIAL_RUN_COLUMNS = (
     "created_at",
     "updated_at",
 )
+_INITIAL_SESSION_COLUMNS = ("id", "status", "created_at", "updated_at")
 
 
 def rows(database: Database) -> tuple[list, list]:
     with database.engine.connect() as connection:
         return (
-            connection.execute(select(Session.__table__).order_by(Session.id)).all(),
-            # Сравниваем поля, существующие и до новых миграций, и после downgrade.
+            connection.execute(
+                select(*(Session.__table__.c[name] for name in _INITIAL_SESSION_COLUMNS)).order_by(
+                    Session.id
+                )
+            ).all(),
             connection.execute(
                 select(*(Run.__table__.c[name] for name in _INITIAL_RUN_COLUMNS)).order_by(Run.id)
             ).all(),
