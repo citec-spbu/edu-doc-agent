@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import case, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -81,6 +81,18 @@ class MessageDAO:
 
     async def list_by_session(self, session_id: str) -> list[Message]:
         """Возвращает всю историю сообщений сессии в хронологическом порядке."""
+        role_order = case((Message.role == "user", 0), else_=1)
+        stmt = (
+            select(Message)
+            .where(Message.session_id == session_id)
+            .order_by(
+                Message.created_at.asc(),
+                Message.sequence.asc(),
+                role_order.asc(),
+                Message.id.asc(),
+            )
+        )
+
         async with self._session_factory() as db:
             stmt = (
                 select(Message)
