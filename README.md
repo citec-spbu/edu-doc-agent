@@ -157,6 +157,7 @@ data/                реальные документы — вне git
 
 - [Разбор проекта](docs/project-review.md)
 - [Архитектура](docs/architecture.md)
+- [Интерфейс](docs/ui.md)
 - [Как мы работаем](docs/contributing.md)
 - [Решения (ADR)](docs/adr/index.md)
 

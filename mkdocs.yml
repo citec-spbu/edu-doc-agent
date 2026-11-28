@@ -43,6 +43,7 @@ nav:
   - Разбор проекта: project-review.md
   - Архитектура: architecture.md
   - Архитектура бекенда: backend-architecture.md
+  - Интерфейс: ui.md
   - Как мы работаем: contributing.md
   - Извлечение документов ОП: extraction-program-documents.md
   - Решения (ADR): adr/index.md

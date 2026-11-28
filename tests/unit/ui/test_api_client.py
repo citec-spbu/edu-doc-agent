@@ -1,0 +1,128 @@
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from ui.api_client import APIClient, APIError
+
+DOC = {
+    "id": "doc-1",
+    "session_id": "session",
+    "filename": "тест.pdf",
+    "content_type": "application/pdf",
+    "size_bytes": 4,
+    "doc_type": None,
+    "derived_from": None,
+    "created_at": "2026-11-28T10:00:00Z",
+}
+RUN = {"run_id": "run-1", "session_id": "session", "status": "queued"}
+
+
+@pytest.fixture
+def http(monkeypatch):
+    """Use actual httpx encoding, response parsing and client lifecycle."""
+    requests = []
+    handler = Mock(return_value=httpx.Response(200, json={"items": []}))
+    original = httpx.Client
+    clients = []
+
+    def dispatch(request):
+        requests.append(request)
+        return handler(request)
+
+    def factory(**kwargs):
+        client = original(transport=httpx.MockTransport(dispatch), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "Client", factory)
+    yield handler, requests
+    assert all(client.is_closed for client in clients)
+    assert all(request.extensions["timeout"]["connect"] == 3.0 for request in requests)
+
+
+def test_wire_contracts(http):
+    handler, requests = http
+    api = APIClient("http://api:8000/")
+    handler.return_value = httpx.Response(201, json=DOC)
+    assert api.upload("s ?#%", "тест.pdf", b"%PDF", "application/pdf", "rpd").id == "doc-1"
+    request = requests[-1]
+    assert request.method == "POST"
+    assert request.url.raw_path == b"/api/v1/sessions/s%20%3F%23%25/documents"
+    assert b'name="file"' in request.content
+    assert b'name="doc_type"' in request.content and b"rpd" in request.content
+    assert b"%PDF" in request.content
+    assert "multipart/form-data; boundary=" in request.headers["content-type"]
+    handler.return_value = httpx.Response(200, json={"items": [DOC]})
+    assert api.documents("session")[0].filename == "тест.pdf"
+    handler.return_value = httpx.Response(200, content=b"\x00%PDF\xff")
+    assert api.download("session", "doc ?") == b"\x00%PDF\xff"
+    assert requests[-1].url.raw_path.endswith(b"/documents/doc%20%3F")
+    handler.return_value = httpx.Response(204)
+    api.delete("session", "doc-1")
+    assert requests[-1].method == "DELETE"
+    assert requests[-1].url.path == "/api/v1/sessions/session/documents/doc-1"
+    handler.return_value = httpx.Response(202, json=RUN)
+    assert api.process("session").run_id == "run-1"
+    assert requests[-1].content == b""
+    assert "content-type" not in requests[-1].headers
+    handler.return_value = httpx.Response(200, json={**RUN, "status": "running"})
+    assert api.status("session", "run-1").status == "running"
+    assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1"
+    handler.return_value = httpx.Response(200)
+    api.health()
+    assert requests[-1].url.path == "/health"
+
+
+@pytest.mark.parametrize("status", [400, 404, 409, 413, 415, 422, 500, 503])
+@pytest.mark.parametrize("operation", ["upload", "delete", "process"])
+def test_mutations_are_never_retried_and_errors_are_safe(http, status, operation):
+    handler, requests = http
+    handler.return_value = httpx.Response(status, text="secret internal traceback")
+    api = APIClient()
+    with pytest.raises(APIError) as error:
+        if operation == "upload":
+            api.upload("s", "a.pdf", b"pdf", "application/pdf")
+        elif operation == "delete":
+            api.delete("s", "d")
+        else:
+            api.process("s")
+    assert error.value.status == status
+    assert "secret" not in str(error.value)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("operation", ["upload", "delete", "process", "documents", "status"])
+def test_network_failure_is_safe_and_single_attempt(http, operation):
+    handler, requests = http
+    handler.side_effect = httpx.ReadTimeout("secret URL")
+    args = {
+        "upload": ("s", "a.pdf", b"pdf", "application/pdf"),
+        "delete": ("s", "d"),
+        "process": ("s",),
+        "documents": ("s",),
+        "status": ("s", "r"),
+    }
+    with pytest.raises(APIError, match="Не удалось"):
+        getattr(APIClient(), operation)(*args[operation])
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("body", [b"not json", b"{}", b'{"items": [123]}'])
+def test_invalid_list_response(http, body):
+    handler, _ = http
+    handler.return_value = httpx.Response(200, content=body)
+    with pytest.raises(APIError, match="формата"):
+        APIClient().documents("s")
+
+
+@pytest.mark.parametrize("session_id,encoded", [("..", "%2E%2E"), ("s/a", "s%2Fa")])
+def test_identifiers_stay_in_their_segment(http, session_id, encoded):
+    _, requests = http
+    APIClient().documents(session_id)
+    assert requests[-1].url.raw_path == f"/api/v1/sessions/{encoded}/documents".encode()
+
+
+def test_invalid_api_url_is_safe():
+    with pytest.raises(APIError, match="Не удалось"):
+        APIClient("http://api:invalid-port").health()
