@@ -149,6 +149,25 @@ SHA-256 вычисляется от полного идентификатора 
 быть записан или удалён. Повтор по тому же ключу после получения отмены
 начинается после предыдущей операции.
 
+## Управление сессиями (Sessions API)
+
+Эндпоинты управления сессиями (`router.py`, префикс `/api/v1/sessions`) позволяют UI создавать сессии, получать список активных/архивных областей и восстанавливать полное состояние диалога после перезагрузки браузера за один HTTP-запрос. Все запросы чтения выполняются через `SessionRunDAO` в коротких `READ ONLY` транзакциях PostgreSQL.
+
+- **`POST /api/v1/sessions`** (`201 Created`, `SessionResponse`) — создаёт новую сессию со статусом `active`.
+  - Тело запроса (`CreateSessionRequest`) опционально: можно передать `session_id` или оставить тело пустым (тогда `session_id` генерируется сервером как UUID).
+  - Некорректный `session_id` (пустая/пробельная строка, NUL или `/`) → `422 Unprocessable Entity`.
+  - Попытка создать сессию с уже существующим `session_id` → `409 Conflict`.
+- **`GET /api/v1/sessions`** (`200 OK`, `SessionListResponse`) — список сессий, отсортированных по дате последней активности (`DESC`: максимум из `sessions.updated_at`, времени последнего/активного `run` и времени последней загрузки документа).
+  - Query-параметры: `status` (`active` по умолчанию; также допустимы `archived` и `all`), `limit` (1–200, по умолчанию 50), `offset` (≥ 0, по умолчанию 0).
+  - Выполняется одним SQL-запросом без N+1 (подзапросы `DISTINCT ON` для последнего/активного запуска и `GROUP BY` для счётчика доступных документов).
+  - Каждая запись (`SessionSummaryResponse`) содержит `session_id`, `status`, `created_at`, `updated_at`, `last_run_status` (статус активного запуска, либо последнего завершённого, либо `null`) и `documents_count` (число доступных документов без `deletion_pending = true`).
+- **`GET /api/v1/sessions/{session_id}`** (`200 OK`, `SessionSnapshotResponse` / `404 Not Found`) — полный агрегированный снимок сессии из одной консистентной `READ ONLY` транзакции:
+  - метаданные сессии: `session_id`, `status`, `created_at`, `updated_at`;
+  - `active_run` — полный `RunStatusResponse` (включая `question` при `waiting_for_input` и `files`), если в сессии есть активный запуск (`queued`, `running`, `waiting_for_input`), иначе `null`;
+  - `last_run` — полный `RunStatusResponse` последнего запуска (включая `reply` при `completed`, `files`, `error_message` при `failed`), если активного запуска нет, иначе `null`;
+  - `messages` — вся история диалога сессии (`MessageResponse`) в хронологическом порядке;
+  - `documents` — все доступные входные и выходные документы сессии (`DocumentResponse`, без `deletion_pending = true`).
+
 ## Документы сессии (Documents API)
 
 Метаданные загруженных файлов хранятся в таблице `documents` (PostgreSQL), а бинарное содержимое — в `FileStorage`. Связка управляется через `DocumentDAO` (короткоживущие транзакции) и роутер `documents_router.py`.
