@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -11,9 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import func
 
 from edu_doc_agent.dao.database import async_session_maker
-from edu_doc_agent.dao.models import Run, Session
+from edu_doc_agent.dao.models import Message, Run, Session
 
 ACTIVE_RUN_CONSTRAINT = "uq_runs_active_session"
+_ERROR_RECONCILE_EXHAUSTED = "Исчерпан лимит попыток восстановления задачи."
 
 
 @dataclass(frozen=True)
@@ -59,12 +60,17 @@ class SessionRunDAO:
         self,
         session_id: str,
         run_id: UUID | None = None,
+        *,
+        input_message: str = "",
+        action: str | None = None,
     ) -> Run:
         """Конкурентно-безопасно гарантирует существование Session и создаёт Run в 'queued'.
 
+        При непустом input_message в той же транзакции записывает исходное сообщение
+        пользователя (role='user', sequence=0).
         Бросает ActiveRunConflictError, если в сессии уже есть активный Run.
-        Любые другие ошибки целостности БД пробрасываются как есть.
         """
+        actual_run_id = run_id or uuid4()
         async with self._session_factory() as db:
             stmt = (
                 pg_insert(Session)
@@ -73,12 +79,28 @@ class SessionRunDAO:
             )
             await db.execute(stmt)
 
-            run = Run(session_id=session_id, status="queued")
-            if run_id is not None:
-                run.id = run_id
+            run = Run(
+                id=actual_run_id,
+                session_id=session_id,
+                status="queued",
+                input_message=input_message,
+                action=action,
+            )
             db.add(run)
 
             try:
+                # Проверяем uq_runs_active_session и FK до вставки сообщения.
+                await db.flush()
+                if input_message:
+                    db.add(
+                        Message(
+                            session_id=session_id,
+                            run_id=actual_run_id,
+                            role="user",
+                            content=input_message,
+                            sequence=0,
+                        )
+                    )
                 await db.commit()
             except IntegrityError as exc:
                 await db.rollback()
@@ -88,15 +110,24 @@ class SessionRunDAO:
 
             return run
 
-    async def mark_failed_if_queued(self, run_id: UUID) -> bool:
+    async def mark_failed_if_queued(
+        self,
+        run_id: UUID,
+        *,
+        error_message: str | None = None,
+    ) -> bool:
         """Компенсация при сбое постановки в Redis:
         переводит в 'failed' только исходное поколение, ещё находящееся в 'queued'.
         """
+        values: dict[str, object] = {"status": "failed", "updated_at": func.clock_timestamp()}
+        if error_message is not None:
+            values["error_message"] = error_message
+
         async with self._session_factory() as db:
             stmt = (
                 update(Run)
                 .where(Run.id == run_id, Run.status == "queued", Run.reconcile_attempts == 0)
-                .values(status="failed", updated_at=func.clock_timestamp())
+                .values(**values)
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
@@ -186,19 +217,19 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int | None = None,
+        error_message: str | None = None,
     ) -> bool:
         """Переводит активный Run ('queued' или 'running') в 'failed'."""
         conditions = [Run.id == run_id, Run.status.in_(("queued", "running"))]
         if expected_reconcile_attempts is not None:
             conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
 
+        values: dict[str, object] = {"status": "failed", "updated_at": func.clock_timestamp()}
+        if error_message is not None:
+            values["error_message"] = error_message
+
         async with self._session_factory() as db:
-            stmt = (
-                update(Run)
-                .where(*conditions)
-                .values(status="failed", updated_at=func.clock_timestamp())
-                .returning(Run.id)
-            )
+            stmt = update(Run).where(*conditions).values(**values).returning(Run.id)
             result = await db.execute(stmt)
             await db.commit()
             return result.scalar_one_or_none() is not None
@@ -233,6 +264,7 @@ class SessionRunDAO:
         stale_running_seconds: float,
         max_reconcile_attempts: int,
         limit: int = 100,
+        error_message: str = _ERROR_RECONCILE_EXHAUSTED,
     ) -> list[UUID]:
         """Переводит зависшие 'running', достигшие лимита восстановлений, в 'failed'."""
         cutoff = func.clock_timestamp() - timedelta(seconds=stale_running_seconds)
@@ -250,7 +282,9 @@ class SessionRunDAO:
             stmt = (
                 update(Run)
                 .where(Run.id.in_(target_ids), Run.status == "running")
-                .values(status="failed", updated_at=func.clock_timestamp())
+                .values(
+                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                )
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
@@ -340,6 +374,7 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        error_message: str = _ERROR_RECONCILE_EXHAUSTED,
     ) -> bool:
         """Атомарно переводит потерянный 'queued' run в 'failed' (poison pill)."""
         async with self._session_factory() as db:
@@ -351,7 +386,9 @@ class SessionRunDAO:
                     Run.reconcile_attempts == expected_reconcile_attempts,
                     Run.reconcile_pending.is_(False),
                 )
-                .values(status="failed", updated_at=func.clock_timestamp())
+                .values(
+                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                )
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
