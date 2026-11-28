@@ -14,6 +14,7 @@ from edu_doc_agent.dao.database import async_session_maker
 from edu_doc_agent.dao.models import Message, Run, Session
 
 ACTIVE_RUN_CONSTRAINT = "uq_runs_active_session"
+_ERROR_RECONCILE_EXHAUSTED = "Исчерпан лимит попыток восстановления задачи."
 
 
 @dataclass(frozen=True)
@@ -263,6 +264,7 @@ class SessionRunDAO:
         stale_running_seconds: float,
         max_reconcile_attempts: int,
         limit: int = 100,
+        error_message: str = _ERROR_RECONCILE_EXHAUSTED,
     ) -> list[UUID]:
         """Переводит зависшие 'running', достигшие лимита восстановлений, в 'failed'."""
         cutoff = func.clock_timestamp() - timedelta(seconds=stale_running_seconds)
@@ -280,7 +282,9 @@ class SessionRunDAO:
             stmt = (
                 update(Run)
                 .where(Run.id.in_(target_ids), Run.status == "running")
-                .values(status="failed", updated_at=func.clock_timestamp())
+                .values(
+                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                )
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
@@ -370,6 +374,7 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        error_message: str = _ERROR_RECONCILE_EXHAUSTED,
     ) -> bool:
         """Атомарно переводит потерянный 'queued' run в 'failed' (poison pill)."""
         async with self._session_factory() as db:
@@ -381,7 +386,9 @@ class SessionRunDAO:
                     Run.reconcile_attempts == expected_reconcile_attempts,
                     Run.reconcile_pending.is_(False),
                 )
-                .values(status="failed", updated_at=func.clock_timestamp())
+                .values(
+                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                )
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
