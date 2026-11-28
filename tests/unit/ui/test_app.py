@@ -16,6 +16,10 @@ def text_input(app, label):
     return next(item for item in app.text_input if item.label == label)
 
 
+def document_button(app):
+    return next(item for item in app.button if item.key == "open_attachments")
+
+
 def app_with_project():
     """Existing-workspace scenarios start by explicitly creating a project."""
     app = AppTest.from_file(APP_FILE).run()
@@ -69,8 +73,9 @@ def test_url_restore_and_workspace_switch(http):
     app.run()
     assert not app.exception
     assert app.session_state["projects"]["session"].documents[0].id == "doc-1"
-    button(app, "Прикреплённые документы").click().run()
+    document_button(app).click().run()
     assert button(app, "Удалить").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
     text_input(app, "Известный session_id").set_value("other")
     button(app, "Открыть сессию").click().run()
     assert not app.exception
@@ -123,11 +128,13 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     handler.side_effect = respond
     app = app_with_project()
     session_id = app.session_state["selected_session"]
-    button(app, "Прикреплённые документы").click().run()
+    document_button(app).click().run()
     project = app.session_state["projects"][session_id]
     assert project.downloads["doc-1"] == b"%PDF-synthetic\x00"
     assert app.get("download_button")[0].proto.label == "Скачать"
     button(app, "Удалить").click().run()
+    assert delete_count == 0
+    button(app, "Подтвердить удаление").click().run()
     assert not app.exception
     assert project.documents == []
     assert "doc-1" in project.pending_deletes
@@ -200,18 +207,25 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
                 SimpleNamespace(
                     name="b.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-b").getvalue
                 ),
+                SimpleNamespace(
+                    name="c.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-c").getvalue
+                ),
             ],
         )
     )
     app.run()
     assert not app.exception
-    assert len(uploaded) == 2
+    assert len(uploaded) == 3
     assert b"%PDF-a" in uploaded[0] and b"%PDF-b" in uploaded[1]
-    assert any("Загружен" in notice.value for notice in app.success)
-    assert any("мог сохраниться" in notice.value for notice in app.error)
+    assert any("Загружено: 2; не подтверждено: 1" in item.value for item in app.caption)
+    assert any(
+        item.label == "Результаты загрузки" and not item.proto.expanded for item in app.expander
+    )
+    assert any(item.value == "b.pdf — Не подтверждено" for item in app.text)
+    assert any("мог сохраниться" in notice.value for notice in app.warning)
     assert any("Текст не отправлен" in notice.value for notice in app.warning)
     app.run()
-    assert len(uploaded) == 2
+    assert len(uploaded) == 3
     assert not any(request.url.path.endswith("/process") for request in requests)
 
 
@@ -318,7 +332,7 @@ def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http)
     }
     chat = app.chat_input[0]
     assert chat.proto.accept_file == 2
-    assert list(chat.proto.file_type) == [".pdf", ".docx", ".xlsx"]
+    assert list(chat.proto.file_type) == [".pdf", ".docx", ".xlsx", ".zip"]
     assert not app.get("file_uploader")
     assert not any("Демонстрационные" in item.value for item in app.subheader)
 
@@ -361,7 +375,7 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     assert not app.session_state["attachments_open"]
     assert not app.get("download_button")
     assert len(requests) == 1  # Closed panel does not fetch file bytes.
-    button(app, "Прикреплённые документы").click().run()
+    document_button(app).click().run()
     assert app.session_state["attachments_open"]
     assert len(app.get("download_button")) == 3
     assert len(requests) == 4
@@ -372,7 +386,7 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     assert len(requests) == 4  # Cached immutable bytes survive reruns.
     button(app, "Закрыть прикреплённые документы").click().run()
     assert not app.get("download_button") and len(app.chat_input) == 1
-    button(app, "Прикреплённые документы").click().run()
+    document_button(app).click().run()
     assert len(app.get("download_button")) == 3 and len(requests) == 4
 
 
@@ -386,7 +400,7 @@ def test_unavailable_file_has_disabled_download_and_safe_error(http):
 
     handler.side_effect = respond
     app = app_with_project()
-    button(app, "Прикреплённые документы").click().run()
+    document_button(app).click().run()
     assert not app.exception
     assert app.get("download_button")[0].proto.disabled
     assert any("Скачивание недоступно" in caption.value for caption in app.caption)
@@ -409,20 +423,25 @@ def test_local_input_history_is_ordered_and_isolated_by_project(http):
     assert len(app.chat_message) == 2
 
 
-def test_more_menu_opens_documents_and_upload_hint_stays_in_panel(http):
+def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     app = app_with_project()
-    assert app.get("popover")[0].proto.popover.label == "Ещё"
+    assert not app.get("popover")
+    assert document_button(app).label == "Документы · 0"
     assert app.chat_input[0].placeholder == "Сообщение"
     assert not any("через ＋" in caption.value for caption in app.caption)
-    assert button(app, "Прикреплённые документы").proto.type == "tertiary"
-    button(app, "Прикреплённые документы").click().run()
+    assert document_button(app).proto.type == "tertiary"
+    assert not document_button(app).proto.icon
+    document_button(app).click().run()
     assert app.session_state["attachments_open"]
     assert not app.get("popover")
     assert any("через ＋" in caption.value for caption in app.caption)
     assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
     assert button(app, "Обновить список").key != button(app, "Закрыть прикреплённые документы").key
+    assert not button(app, "Обновить список").proto.help
+    assert not button(app, "Закрыть прикреплённые документы").proto.help
     button(app, "Закрыть прикреплённые документы").click().run()
-    assert app.get("popover") and not app.session_state["attachments_open"]
+    assert document_button(app).label == "Документы · 0"
+    assert not app.session_state["attachments_open"]
 
 
 def test_edit_project_retains_identity_and_documents_and_survives_reload(http, browser_index):
@@ -512,3 +531,348 @@ def test_pencil_edits_its_project_without_switching_active_project(http):
     assert app.session_state["projects"][first].name == "Переименован первый"
     assert app.session_state["projects"][selected].name == "Второй проект"
     assert "editing_project" not in app.session_state
+
+
+def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http, monkeypatch):
+    from types import SimpleNamespace
+
+    import streamlit as st
+
+    from .test_archives import make_zip
+
+    handler, requests = http
+    submissions = []
+    monkeypatch.setattr(
+        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
+    )
+    sent = []
+
+    def respond(request):
+        if request.method == "POST":
+            sent.append(request)
+            return httpx.Response(201, json=DOC)
+        return httpx.Response(200, json={"items": [DOC] if sent else []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    content = make_zip(
+        [
+            ("folder/plan.pdf", b"synthetic-plan"),
+            ("rpd.docx", b"synthetic-rpd"),
+            ("Очень-длинное-начало" + "x" * 70 + ".txt", b"ignore"),
+            ("second.png", b"ignore"),
+            ("third.exe", b"ignore"),
+            ("fourth.json", b"ignore"),
+        ]
+    )
+    submissions.append(
+        SimpleNamespace(
+            text="",
+            files=[
+                SimpleNamespace(
+                    name="package.zip",
+                    type="application/zip",
+                    getvalue=lambda: content,
+                )
+            ],
+        )
+    )
+    app.run()
+    assert not app.exception
+    assert len(sent) == 2
+    assert b'filename="plan.pdf"' in sent[0].content and b"synthetic-plan" in sent[0].content
+    assert b'filename="rpd.docx"' in sent[1].content and b"synthetic-rpd" in sent[1].content
+    assert all(b'filename="package.zip"' not in request.content for request in sent)
+    assert len(app.warning) == 1
+    warning = app.warning[0].value
+    assert "….txt" in warning and "и 1 других" in warning and "fourth.json" not in warning
+    app.run()
+    assert len(sent) == 2
+    assert not any(request.url.path.endswith("/process") for request in requests)
+
+
+def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
+    handler, requests = http
+    filename = "Очень длинное имя документа " + "подробное название " * 12 + ".pdf"
+    document = {**DOC, "filename": filename}
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": [document]})
+        return httpx.Response(200, content=b"synthetic file")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    assert document_button(app).label == "Документы · 1"
+    document_button(app).click().run()
+    displayed = next(item for item in app.text if item.proto.help == filename)
+    assert len(displayed.value) <= 48
+    assert displayed.value.startswith("Очень длинное") and displayed.value.endswith("….pdf")
+    button(app, "Удалить").click().run()
+    assert not app.exception
+    assert any(item.value == filename for item in app.text)
+    assert any("документ проекта" in item.value for item in app.markdown)
+    assert not any(request.method == "DELETE" for request in requests)
+    app.run()
+    assert not any(request.method == "DELETE" for request in requests)
+    button(app, "Отмена").click().run()
+    assert "deleting_document" not in app.session_state
+    assert len(app.session_state["projects"][app.session_state["selected_session"]].documents) == 1
+    assert not any(request.method == "DELETE" for request in requests)
+
+
+def test_document_sizes_use_kib_and_mib(http):
+    handler, requests = http
+    documents = [
+        {**DOC, "id": "small", "size_bytes": 512},
+        {**DOC, "id": "large", "size_bytes": 2 * 1024 * 1024},
+    ]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    assert document_button(app).label == "Документы · 2"
+    document_button(app).click().run()
+    assert any(item.value == "0.5 КиБ" for item in app.caption)
+    assert any(item.value == "2.0 МиБ" for item in app.caption)
+
+
+def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
+    from ui.models import Run
+
+    handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": [DOC]})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Удалить").click().run()
+    sid = app.session_state["selected_session"]
+    app.session_state["projects"][sid].run = Run(**{**RUN, "session_id": sid, "status": "running"})
+    app.run()
+    assert not app.exception
+    assert button(app, "Подтвердить удаление").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
+    assert not any(request.method == "DELETE" for request in requests)
+    button(app, "Отмена").click().run()
+
+
+def test_failed_attachment_empty_submit_does_not_create_a_bubble_or_http_request(http, monkeypatch):
+    import streamlit as st
+    from streamlit.elements.widgets.chat import ChatInputValue
+
+    handler, requests = http
+    submissions = []
+    monkeypatch.setattr(
+        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
+    )
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    before = len(requests)
+    epoch = app.session_state["projects"][sid].upload_epoch
+    submissions.append(ChatInputValue(text="", files=[], _include_files=True))
+    app.run()
+    assert not app.exception
+    assert not app.chat_message
+    assert app.session_state["projects"][sid].submissions == []
+    assert app.session_state["projects"][sid].upload_epoch == epoch + 1
+    assert len(requests) == before
+    assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
+    assert any("оно не загрузилось" in item.value for item in app.warning)
+    app.run()
+    assert not app.chat_message and len(requests) == before
+
+
+def test_whitespace_only_submit_is_not_saved_as_a_local_message(http):
+    handler, requests = http
+    app = app_with_project()
+    before = len(requests)
+    app.chat_input[0].set_value("   ").run()
+    assert not app.exception
+    assert not app.chat_message and len(requests) == before
+    assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
+
+
+def test_chat_file_limit_matches_streamlit_upload_server_configuration(http, monkeypatch):
+    from streamlit import config
+
+    original = config.get_option
+    monkeypatch.setattr(
+        config, "get_option", lambda key: 37 if key == "server.maxUploadSize" else original(key)
+    )
+    app = app_with_project()
+    assert not app.exception
+    assert app.chat_input[0].proto.max_upload_size_mb == 37
+
+
+def test_preexisting_empty_local_entry_is_not_rendered(http):
+    from ui.models import UserSubmission
+
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.submissions.append(UserSubmission(text=""))
+    app.run()
+    assert not app.exception and not app.chat_message
+
+
+def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http):
+    handler, requests = http
+    documents = [{**DOC, "id": f"doc-{n}", "filename": f"synthetic-{n}.pdf"} for n in range(3)]
+    visible = {doc["id"] for doc in documents}
+    deleted = []
+
+    def respond(request):
+        if request.method == "DELETE":
+            doc_id = request.url.path.rsplit("/", 1)[-1]
+            deleted.append(doc_id)
+            if doc_id != "doc-2":
+                visible.discard(doc_id)
+            return httpx.Response({"doc-0": 204, "doc-1": 500, "doc-2": 409}[doc_id])
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(
+                200, json={"items": [doc for doc in documents if doc["id"] in visible]}
+            )
+        return httpx.Response(200, content=b"synthetic")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    assert not app.checkbox
+    assert button(app, "Выбрать").proto.help == ""
+    button(app, "Выбрать").click().run()
+    assert len(app.checkbox) == 3
+    app.checkbox[0].check().run()
+    assert any(item.value == "Выбрано: 1" for item in app.caption)
+    button(app, "Выбрать все").click().run()
+    assert all(item.value for item in app.checkbox)
+    button(app, "Удалить выбранные").click().run()
+    assert not deleted
+    assert all(any(item.value == doc["filename"] for item in app.text) for doc in documents)
+    button(app, "Отмена").click().run()
+    assert all(item.value for item in app.checkbox)
+    assert not deleted
+    button(app, "Удалить выбранные").click().run()
+    button(app, "Подтвердить удаление").click().run()
+    assert not app.exception
+    assert deleted == ["doc-0", "doc-1", "doc-2"]
+    assert any(item.value == "Удалено: 1; не подтверждено: 2" for item in app.caption)
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert project.pending_deletes == {"doc-1": "synthetic-1.pdf", "doc-2": "synthetic-2.pdf"}
+    assert project.selected_documents == {"doc-2"}
+    app.run()
+    assert deleted == ["doc-0", "doc-1", "doc-2"]
+    assert len(app.checkbox) == 1 and app.checkbox[0].value
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    assert project.last_deletion is None
+    assert project.pending_deletes == {"doc-1": "synthetic-1.pdf", "doc-2": "synthetic-2.pdf"}
+
+
+def test_selection_is_project_scoped_and_refresh_keeps_only_remaining_documents(http):
+    handler, requests = http
+    documents = [{**DOC, "id": "one"}, {**DOC, "id": "two"}]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    first = app.session_state["selected_session"]
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    text_input(app, "Название ОП").set_value("Other")
+    button(app, "Создать").click().run()
+    second = app.session_state["selected_session"]
+    assert not app.checkbox
+    assert app.session_state["projects"][second].selected_documents == set()
+    button(app, "Тестовый проект").click().run()
+    assert app.session_state["projects"][first].selected_documents == {"one", "two"}
+    documents.pop(0)
+    button(app, "Обновить список").click().run()
+    assert app.session_state["projects"][first].selected_documents == {"two"}
+    assert len(app.checkbox) == 1 and app.checkbox[0].value
+    button(app, "Отменить выбор").click().run()
+    assert not app.checkbox
+    assert not app.session_state["projects"][first].selected_documents
+
+
+def test_bulk_delete_is_disabled_for_known_active_run(http):
+    from ui.models import Run
+
+    handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": [DOC]})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.run = Run(**RUN)
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    assert button(app, "Удалить выбранные").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
+    assert not any(request.method == "DELETE" for request in requests)
+
+
+def test_invert_selection_toggles_only_current_visible_documents(http):
+    handler, requests = http
+    documents = [{**DOC, "id": f"doc-{i}"} for i in range(3)]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    app.checkbox[0].check().run()
+    button(app, "Инвертировать выбор").click().run()
+    assert [item.value for item in app.checkbox] == [False, True, True]
+    button(app, "Инвертировать выбор").click().run()
+    assert [item.value for item in app.checkbox] == [True, False, False]
+    for label in ("Выбрать все", "Инвертировать выбор", "Отменить выбор", "Удалить выбранные"):
+        assert button(app, label).proto.type == "tertiary"
+        assert button(app, label).proto.help == label
+    button(app, "Выбрать").click().run()
+    assert not app.checkbox
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    button(app, "Выбрать").click().run()
+    assert len(app.checkbox) == 3 and all(not item.value for item in app.checkbox)
+
+
+def test_successful_bulk_delete_exits_selection_and_results_hide_when_reopened(http):
+    handler, requests = http
+    documents = [{**DOC, "id": "a"}, {**DOC, "id": "b"}]
+
+    def respond(request):
+        if request.method == "DELETE":
+            doc_id = request.url.path.rsplit("/", 1)[-1]
+            documents[:] = [doc for doc in documents if doc["id"] != doc_id]
+            return httpx.Response(204)
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        return httpx.Response(200, content=b"synthetic")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    button(app, "Удалить выбранные").click().run()
+    button(app, "Подтвердить удаление").click().run()
+    assert not app.exception and not app.checkbox
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    assert any(item.value == "Удалено: 2; не подтверждено: 0" for item in app.caption)
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    assert project.last_deletion is None
+    assert not any(item.label == "Результаты удаления" for item in app.expander)

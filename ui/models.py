@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -39,12 +40,50 @@ class Run(BaseModel):
 
 
 @dataclass
+class UploadOutcome:
+    filename: str
+    status: Literal["confirmed", "unconfirmed", "not_sent"]
+    detail: str = ""
+
+
+@dataclass
+class UploadReport:
+    items: list[UploadOutcome] = field(default_factory=list)
+    notices: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def summary(self) -> str:
+        confirmed = sum(item.status == "confirmed" for item in self.items)
+        unconfirmed = sum(item.status == "unconfirmed" for item in self.items)
+        return f"Загружено: {confirmed}; не подтверждено: {unconfirmed}"
+
+
+@dataclass
+class DeleteOutcome:
+    doc_id: str
+    filename: str
+    confirmed: bool
+    detail: str = ""
+
+
+@dataclass
+class DeleteReport:
+    items: list[DeleteOutcome] = field(default_factory=list)
+
+    @property
+    def summary(self) -> str:
+        confirmed = sum(item.confirmed for item in self.items)
+        return f"Удалено: {confirmed}; не подтверждено: {len(self.items) - confirmed}"
+
+
+@dataclass
 class UserSubmission:
     """Local presentation of an input; never a server conversation record."""
 
     text: str
     filenames: tuple[str, ...] = ()
     notices: tuple[tuple[str, str], ...] = ()
+    upload_report: UploadReport | None = None
 
 
 @dataclass
@@ -64,6 +103,11 @@ class Project:
     notices: list[tuple[str, str]] = field(default_factory=list)
     upload_epoch: int = 0
     submissions: list[UserSubmission] = field(default_factory=list)
+    last_upload: UploadReport | None = None
+    selection_mode: bool = False
+    selected_documents: set[str] = field(default_factory=set)
+    selection_revision: int = 0
+    last_deletion: DeleteReport | None = None
 
     @property
     def active(self) -> bool:

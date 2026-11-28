@@ -44,3 +44,22 @@ def test_real_routes_upload_list_download_delete_process_status(ui_api):
     with pytest.raises(APIError) as error:
         api.status("other", run.run_id)
     assert error.value.status == 404
+
+
+def test_zip_workflow_uses_actual_documents_routes_without_uploading_the_archive(ui_api):
+    from ui.models import Project
+    from ui.workspace import upload_files
+
+    from .test_archives import make_zip
+
+    api, state = ui_api
+    project = Project("synthetic-zip-session", "ZIP test")
+    content = make_zip([("folder/plan.PDF", CONTENT), ("readme.txt", b"skip")])
+    upload_files(project, api, [("package.ZIP", content, "application/zip")])
+    assert len(project.documents) == 1
+    assert project.documents[0].filename == "plan.PDF"
+    assert project.documents[0].content_type == "application/pdf"
+    assert api.download(project.session_id, project.documents[0].id) == CONTENT
+    assert state.dao.create_document.await_count == 1
+    assert sum(level == "warning" for level, _ in project.notices) == 1
+    assert sum(level == "success" for level, _ in project.notices) == 1

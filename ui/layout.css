@@ -258,3 +258,64 @@
         pointer-events: auto;
     }
 }
+/* The document counter is a direct shortcut, with the same neutral states as the menu. */
+.st-key-attachments_menu [data-testid="stButton"] button {
+    color: inherit !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+}
+.st-key-attachments_menu [data-testid="stButton"] button:hover {
+    color: #6b7280 !important;
+    background: rgba(128, 128, 128, 0.12) !important;
+}
+.st-key-attachments_menu [data-testid="stButton"] button:focus-visible {
+    outline: 2px solid #9ca3af;
+    outline-offset: 2px;
+}
+/* Checkboxes have their own narrow column; filenames keep the flexible space. */
+.st-key-attachments_panel [class*="st-key-attachment_row_selected_"] [data-testid="stColumn"]:first-child {
+    flex: 0 0 1.4rem !important;
+    width: 1.4rem !important;
+}
+.st-key-attachments_panel [class*="st-key-attachment_row_selected_"] [data-testid="stColumn"]:nth-child(2) {
+    flex: 1 1 0 !important;
+    width: auto !important;
+}
+.st-key-selection_actions {
+    gap: 0.25rem;
+}
+.st-key-selection_actions button {
+    min-height: 1.9rem;
+    padding: 0.25rem 0.4rem;
+}
+.st-key-selection_actions button p {
+    font-size: 0.8rem;
+}
+/* A fixed drawer must scroll its contents, never shrink their layout wrappers. */
+.st-key-attachments_panel {
+    display: block !important;
+}
+.st-key-attachments_panel > * {
+    flex-shrink: 0 !important;
+}
+.st-key-attachments_panel > * + * {
+    margin-top: 0.55rem;
+}
+.st-key-selection_toolbar {
+    padding: 0.2rem 0;
+}
+/* These tooltips belong only to the compact selection actions. */
+body:has(.st-key-selection_toolbar) [role="tooltip"],
+body:has(.st-key-selection_toolbar) [role="tooltip"] * {
+    font-size: 10px !important;
+}
+/* Native caption negative margins assume Streamlit's larger default vertical gaps. */
+.st-key-attachments_panel [data-testid="stCaptionContainer"] {
+    margin-bottom: 0 !important;
+}
+body:has(.st-key-selection_toolbar) [role="tooltip"] [data-testid="stTooltipContent"] {
+    padding: 2px !important;
+}
+body:has(.st-key-selection_toolbar) [role="tooltip"] p {
+    margin: 0 !important;
+}
