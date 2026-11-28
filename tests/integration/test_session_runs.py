@@ -48,6 +48,7 @@ def run_dao(run_sessions: async_sessionmaker[AsyncSession]) -> SessionRunDAO:
 @pytest.fixture
 def runs_api(
     run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
     redis_pool: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
