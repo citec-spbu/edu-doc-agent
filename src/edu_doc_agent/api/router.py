@@ -13,9 +13,21 @@ from arq.connections import ArqRedis
 from fastapi import APIRouter, Depends, HTTPException, Path, status
 from redis.exceptions import RedisError
 
-from edu_doc_agent.api.dependencies import get_arq_pool, get_session_run_dao
-from edu_doc_agent.api.schemas import ProcessResponse, RunStatusResponse
-from edu_doc_agent.dao import ActiveRunConflictError, SessionRunDAO
+from edu_doc_agent.api.dependencies import (
+    get_arq_pool,
+    get_document_dao,
+    get_message_dao,
+    get_session_run_dao,
+)
+from edu_doc_agent.api.schemas import (
+    DocumentResponse,
+    PendingQuestionResponse,
+    ProcessRequest,
+    ProcessResponse,
+    RunStatusResponse,
+)
+from edu_doc_agent.api.validation import validate_session_id
+from edu_doc_agent.dao import ActiveRunConflictError, DocumentDAO, MessageDAO, SessionRunDAO
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +71,12 @@ async def _compensate_failed_enqueue(
     session_id: str,
     run_id: UUID,
 ) -> None:
-    """Переводит Run в 'failed' после неподтверждённой постановки в Redis, если он ещё 'queued'"""
+    """Переводит Run в 'failed' после неподтверждённой постановки в Redis, если он ещё 'queued'."""
     try:
-        await dao.mark_failed_if_queued(run_id)
+        await dao.mark_failed_if_queued(
+            run_id,
+            error_message="Не удалось поставить задачу в очередь. Повторите попытку позже.",
+        )
     except Exception:
         logger.exception(
             "Failed to compensate queued run after enqueue error. session_id=%s, run_id=%s",
@@ -77,19 +92,26 @@ async def _compensate_failed_enqueue(
 )
 async def process_session(
     session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    body: ProcessRequest,
     redis_pool: Annotated[ArqRedis, Depends(get_arq_pool)],
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
 ) -> ProcessResponse:
     """
     Запускает асинхронную проверку и обработку образовательной программы.
-    Фиксирует Session и Run ('queued') в PostgreSQL до постановки в очередь Redis.
+    Фиксирует Session, Run ('queued') и исходное сообщение пользователя в PostgreSQL
+    до постановки в очередь Redis.
     """
-
+    validate_session_id(session_id)
     run_id = uuid4()
     run_id_str = str(run_id)
 
     try:
-        await dao.create_queued_run(session_id=session_id, run_id=run_id)
+        await dao.create_queued_run(
+            session_id=session_id,
+            run_id=run_id,
+            input_message=body.message,
+            action=body.action,
+        )
     except ActiveRunConflictError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -157,11 +179,14 @@ async def get_run_status(
     session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
     run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
+    document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
 ) -> RunStatusResponse:
     """
-    Возвращает канонический статус запуска и временные метки из PostgreSQL.
+    Возвращает канонический статус запуска, вопрос/ответ и выходные документы из PostgreSQL.
     Не обращается к Redis.
     """
+    validate_session_id(session_id)
 
     run = await dao.get_run(session_id=session_id, run_id=run_id)
     if run is None:
@@ -170,10 +195,30 @@ async def get_run_status(
             detail="Запуск не найден в рамках указанной сессии.",
         )
 
+    question: PendingQuestionResponse | None = None
+    if run.status == "waiting_for_input" and run.pending_question is not None:
+        question = PendingQuestionResponse.model_validate(run.pending_question)
+
+    reply: str | None = None
+    if run.status == "completed":
+        reply = await message_dao.get_latest_assistant_reply(
+            session_id=session_id,
+            run_id=run_id,
+        )
+
+    output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
+    files = [DocumentResponse.model_validate(doc) for doc in output_docs]
+
+    error_message = run.error_message if run.status == "failed" else None
+
     return RunStatusResponse(
         run_id=run.id,
         session_id=run.session_id,
         status=run.status,
+        question=question,
+        reply=reply,
+        files=files,
+        error_message=error_message,
         created_at=run.created_at,
         updated_at=run.updated_at,
     )

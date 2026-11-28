@@ -1,18 +1,6 @@
-"""
-Data Access Layer (DAO).
-
-Единый модуль для доступа ко всем данным системы.
-Изолирует бизнес-логику от деталей реализации инфраструктуры.
-Зоны ответственности:
-- Реляционная БД: модели SQLAlchemy, миграции Alembic, управление сессиями.
-- Векторный поиск: гибридный поиск по нормативам (pgvector).
-- Файловое хранилище: интерфейс FileStorage (Docker Volume /storage, в будущем S3/MinIO).
-- Каталог правил: чтение и парсинг YAML-файлов с правилами валидации.
-- Checkpointer: предоставление пула асинхронных соединений для LangGraph.
-"""
-
-from edu_doc_agent.dao.documents import DocumentDAO
-from edu_doc_agent.dao.models import Base, Document, Run, Session
+from edu_doc_agent.dao.documents import DocumentDAO, DocumentKind, OutputDocumentKind
+from edu_doc_agent.dao.messages import MessageDAO, MessageRole
+from edu_doc_agent.dao.models import Base, Document, Message, Run, Session
 from edu_doc_agent.dao.repositories import ActiveRunConflictError, ReconciledRun, SessionRunDAO
 from edu_doc_agent.dao.storage import (
     FileStorage,
@@ -27,13 +15,18 @@ __all__ = [
     "Base",
     "Document",
     "DocumentDAO",
+    "DocumentKind",
     "FileStorage",
     "FileStorageError",
     "InvalidStoragePathError",
     "LocalFileStorage",
+    "Message",
+    "MessageDAO",
+    "MessageRole",
+    "OutputDocumentKind",
+    "ReconciledRun",
     "Run",
     "Session",
     "SessionRunDAO",
     "StorageFileNotFoundError",
-    "ReconciledRun",
 ]

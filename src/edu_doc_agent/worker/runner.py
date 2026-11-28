@@ -9,6 +9,10 @@ from uuid import UUID
 
 from edu_doc_agent.dao import SessionRunDAO
 
+_ERROR_INTERNAL = "Внутренняя ошибка при обработке задачи."
+_ERROR_TIMEOUT = "Превышено допустимое время выполнения задачи."
+_ERROR_CANCELLED_LAST_TRY = "Обработка задачи прервана, попытки выполнения исчерпаны."
+
 logger = logging.getLogger(__name__)
 
 # Бизнес-функция принимает только session_id (thread_id) и не знает про run_id и ARQ.
@@ -305,6 +309,7 @@ class SessionRunner:
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
+                            error_message=_ERROR_INTERNAL,
                         )
                     )
                 except Exception:
@@ -347,10 +352,14 @@ class SessionRunner:
             )
             try:
                 if is_last_try or deadline_expired:
+                    error_message = (
+                        _ERROR_TIMEOUT if deadline_expired else _ERROR_CANCELLED_LAST_TRY
+                    )
                     await _finish_status_update(
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
+                            error_message=error_message,
                         )
                     )
                 else:

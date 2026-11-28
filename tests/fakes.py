@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from edu_doc_agent.dao import ActiveRunConflictError, ReconciledRun, Run, Session
+from edu_doc_agent.dao import ActiveRunConflictError, Message, ReconciledRun, Run, Session
 
 ACTIVE_STATUSES = {"queued", "running", "waiting_for_input"}
 
@@ -14,8 +14,16 @@ class InMemorySessionRunDAO:
     def __init__(self) -> None:
         self.sessions: dict[str, Session] = {}
         self.runs: dict[UUID, Run] = {}
+        self.messages: list[Message] = []
 
-    async def create_queued_run(self, session_id: str, run_id: UUID | None = None) -> Run:
+    async def create_queued_run(
+        self,
+        session_id: str,
+        run_id: UUID | None = None,
+        *,
+        input_message: str = "",
+        action: str | None = None,
+    ) -> Run:
         now = datetime.now(UTC)
         self.sessions.setdefault(
             session_id,
@@ -30,6 +38,11 @@ class InMemorySessionRunDAO:
             id=run_id or uuid4(),
             session_id=session_id,
             status="queued",
+            input_message=input_message,
+            action=action,
+            pending_question=None,
+            error_message=None,
+            resume_seq=0,
             reconcile_attempts=0,
             reconcile_pending=False,
             last_queue_check_at=None,
@@ -37,6 +50,18 @@ class InMemorySessionRunDAO:
             updated_at=now,
         )
         self.runs[run.id] = run
+        if input_message:
+            self.messages.append(
+                Message(
+                    id=uuid4(),
+                    session_id=session_id,
+                    run_id=run.id,
+                    role="user",
+                    content=input_message,
+                    sequence=0,
+                    created_at=now,
+                )
+            )
         return run
 
     def _transition(
@@ -46,6 +71,7 @@ class InMemorySessionRunDAO:
         new_status: str,
         *,
         expected_reconcile_attempts: int | None = None,
+        error_message: str | None = None,
     ) -> bool:
         run = self.runs.get(run_id)
         if run is None or run.status not in allowed:
@@ -60,12 +86,25 @@ class InMemorySessionRunDAO:
             if new_status == "queued":
                 run.last_queue_check_at = None
         run.status = new_status
+        if error_message is not None:
+            run.error_message = error_message
         if new_status == "running":
             run.last_heartbeat_at = run.updated_at
         return True
 
-    async def mark_failed_if_queued(self, run_id: UUID) -> bool:
-        return self._transition(run_id, ("queued",), "failed", expected_reconcile_attempts=0)
+    async def mark_failed_if_queued(
+        self,
+        run_id: UUID,
+        *,
+        error_message: str | None = None,
+    ) -> bool:
+        return self._transition(
+            run_id,
+            ("queued",),
+            "failed",
+            expected_reconcile_attempts=0,
+            error_message=error_message,
+        )
 
     async def claim_run_for_execution(
         self,
@@ -115,12 +154,14 @@ class InMemorySessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int | None = None,
+        error_message: str | None = None,
     ) -> bool:
         return self._transition(
             run_id,
             ("queued", "running"),
             "failed",
             expected_reconcile_attempts=expected_reconcile_attempts,
+            error_message=error_message,
         )
 
     async def requeue_running_run(

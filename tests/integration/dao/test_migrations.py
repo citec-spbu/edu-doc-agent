@@ -22,19 +22,433 @@ pytestmark = pytest.mark.integration
 COUNTER_CHECK = "ck_runs_reconcile_attempts_nonnegative"
 
 
+def test_registration_origin_migration_backfill_defaults_and_round_trip(database: Database) -> None:
+    previous = "edd8a4ac3a60"
+    database.migrate(previous)
+    source_id, child_id, standalone_id = uuid4(), uuid4(), uuid4()
+    with database.engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (id, status) VALUES ('origin', 'active')"))
+        for identifier, key, source in (
+            (source_id, "synthetic/source", None),
+            (child_id, "synthetic/child", source_id),
+            (standalone_id, "synthetic/standalone", None),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key, derived_from) VALUES "
+                    "(:id, 'origin', 'synthetic.pdf', 'application/pdf', 12, :key, :source)"
+                ),
+                {"id": identifier, "key": key, "source": source},
+            )
+        columns = list(connection.execute(text("SELECT * FROM documents")).keys())
+        before = connection.execute(text("SELECT * FROM documents ORDER BY storage_key")).all()
+
+    for _ in range(2):
+        database.migrate("a9b7ee027110")
+        inspector = inspect(database.engine)
+        origin_column = next(
+            c
+            for c in inspector.get_columns("documents")
+            if c["name"] == "registration_derived_from"
+        )
+        assert origin_column["nullable"] is True
+        assert origin_column["default"] is None
+        assert all(
+            "registration_derived_from" not in fk["constrained_columns"]
+            for fk in inspector.get_foreign_keys("documents")
+        )
+        with database.engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT id, registration_derived_from FROM documents ORDER BY storage_key")
+            ).all() == [(child_id, source_id), (source_id, None), (standalone_id, None)]
+            assert (
+                connection.execute(
+                    text(f"SELECT {', '.join(columns)} FROM documents ORDER BY storage_key")
+                ).all()
+                == before
+            )
+            # PostgreSQL обнуляет только живую FK. Откат сохраняет данные для round-trip.
+            savepoint = connection.begin_nested()
+            connection.execute(text("DELETE FROM documents WHERE id = :id"), {"id": source_id})
+            assert connection.execute(
+                text(
+                    "SELECT derived_from, registration_derived_from FROM documents WHERE id = :id"
+                ),
+                {"id": child_id},
+            ).one() == (None, source_id)
+            savepoint.rollback()
+            # У новой строки без аргумента происхождение NULL; произвольный UUID не требует FK.
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key) VALUES (:id, 'origin', 'new.pdf', 'application/pdf', 12, 'new')"
+                ),
+                {"id": uuid4()},
+            )
+            assert connection.execute(
+                text("SELECT registration_derived_from FROM documents WHERE storage_key = 'new'")
+            ).one() == (None,)
+            unknown_source = uuid4()
+            connection.execute(
+                text(
+                    "UPDATE documents SET registration_derived_from = :source "
+                    "WHERE storage_key = 'new'"
+                ),
+                {"source": unknown_source},
+            )
+            assert (
+                connection.scalar(
+                    text(
+                        "SELECT registration_derived_from FROM documents WHERE storage_key = 'new'"
+                    )
+                )
+                == unknown_source
+            )
+            connection.execute(text("DELETE FROM documents WHERE storage_key = 'new'"))
+        result = database.alembic("downgrade", previous)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "registration_derived_from" not in {
+            c["name"] for c in inspect(database.engine).get_columns("documents")
+        }
+        with database.engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT * FROM documents ORDER BY storage_key")).all()
+                == before
+            )
+    database.migrate("a9b7ee027110")
+    with database.engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT registration_derived_from FROM documents WHERE id = :id"),
+                {"id": child_id},
+            )
+            == source_id
+        )
+
+
+def test_document_deletion_migration_defaults_constraints_and_retention(database: Database) -> None:
+    database.migrate("a9b7ee027110")
+    identifier = uuid4()
+    with database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO document_deletions (storage_key, document_id) "
+                "VALUES ('synthetic/deleted', :id)"
+            ),
+            {"id": identifier},
+        )
+        row = connection.execute(text("SELECT * FROM document_deletions")).mappings().one()
+        assert row["storage_key"] == "synthetic/deleted"
+        assert row["document_id"] == identifier
+        assert row["accepted_at"] is not None and row["accepted_at"].tzinfo is not None
+    invalid = [
+        ("'synthetic/deleted', :new_id, now()", "23505", "document_deletions_pkey"),
+        ("'another', :id, now()", "23505", "document_deletions_document_id_key"),
+        ("NULL, :new_id, now()", "23502", None),
+        ("'another', NULL, now()", "23502", None),
+        ("'another', :new_id, NULL", "23502", None),
+    ]
+    for values, code, constraint in invalid:
+        with pytest.raises(IntegrityError) as error, database.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO document_deletions (storage_key, document_id, accepted_at) "
+                    f"VALUES ({values})"
+                ),
+                {"id": identifier, "new_id": uuid4()},
+            )
+        assert_pg_error(error.value, code, constraint)
+    # Свидетельству не нужна активная строка или живые родители.
+    seed_dialog_rows(database)
+    with database.engine.begin() as connection:
+        connection.execute(text("DELETE FROM sessions"))
+        assert connection.scalar(text("SELECT count(*) FROM documents")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM document_deletions")) == 1
+
+
+def test_document_deletion_migration_backfills_pending_and_round_trips(database: Database) -> None:
+    previous = "edd8a4ac3a60"
+    database.migrate(previous)
+    identifiers = [uuid4(), uuid4()]
+    with database.engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (id, status) VALUES ('legacy', 'active')"))
+        for identifier, key, pending in zip(
+            identifiers, ("synthetic/available", "synthetic/pending"), (False, True), strict=True
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key, deletion_pending) VALUES "
+                    "(:id, 'legacy', 'legacy.pdf', 'application/pdf', 12, :key, :pending)"
+                ),
+                {"id": identifier, "key": key, "pending": pending},
+            )
+        columns = list(connection.execute(text("SELECT * FROM documents")).keys())
+        before = connection.execute(text("SELECT * FROM documents ORDER BY storage_key")).all()
+
+    for _ in range(2):
+        database.migrate("a9b7ee027110")
+        with database.engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT storage_key, document_id FROM document_deletions")
+            ).all() == [("synthetic/pending", identifiers[1])]
+            assert (
+                connection.scalar(text("SELECT accepted_at IS NOT NULL FROM document_deletions"))
+                is True
+            )
+            assert (
+                connection.execute(
+                    text(f"SELECT {', '.join(columns)} FROM documents ORDER BY storage_key")
+                ).all()
+                == before
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO document_deletions (storage_key, document_id) "
+                    "VALUES ('synthetic/already-cleaned', :id)"
+                ),
+                {"id": uuid4()},
+            )
+        result = database.alembic("downgrade", previous)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "document_deletions" not in inspect(database.engine).get_table_names()
+        with database.engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT * FROM documents ORDER BY storage_key")
+            ).all() == (before)
+    database.migrate("a9b7ee027110")
+    with database.engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT storage_key, document_id FROM document_deletions")
+        ).all() == [("synthetic/pending", identifiers[1])]
+
+
+def seed_dialog_rows(database: Database) -> tuple:
+    """SQL намеренно не использует ORM/defaults: проверяется сама миграция."""
+    run_id, doc_id, message_id = uuid4(), uuid4(), uuid4()
+    with database.engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (id, status) VALUES ('dialog', 'active')"))
+        connection.execute(
+            text("INSERT INTO runs (id, session_id, status) VALUES (:id, 'dialog', 'completed')"),
+            {"id": run_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                "storage_key, run_id) VALUES (:id, 'dialog', 'protocol.md', 'text/markdown', "
+                "12, 'synthetic/protocol', :run)"
+            ),
+            {"id": doc_id, "run": run_id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO messages (id, session_id, run_id, role, content, sequence) "
+                "VALUES (:id, 'dialog', :run, 'user', 'Синтетический запрос', 0)"
+            ),
+            {"id": message_id, "run": run_id},
+        )
+    return run_id, doc_id, message_id
+
+
+@pytest.mark.parametrize(
+    ("statement", "code", "constraint"),
+    [
+        ("UPDATE runs SET action = 'resume'", "23514", "ck_runs_action"),
+        ("UPDATE runs SET resume_seq = -1", "23514", "ck_runs_resume_seq_nonnegative"),
+        ("UPDATE documents SET kind = 'report'", "23514", "ck_documents_kind"),
+        ("UPDATE messages SET role = 'system'", "23514", "ck_messages_role"),
+        ("UPDATE messages SET sequence = -1", "23514", "ck_messages_sequence_nonnegative"),
+        ("UPDATE runs SET resume_seq = NULL", "23502", None),
+        ("UPDATE runs SET input_message = NULL", "23502", None),
+        ("UPDATE documents SET kind = NULL", "23502", None),
+        ("UPDATE messages SET created_at = NULL", "23502", None),
+        (
+            "UPDATE messages SET run_id = '00000000-0000-0000-0000-000000000001'",
+            "23503",
+            "messages_run_id_fkey",
+        ),
+        ("UPDATE messages SET session_id = 'missing'", "23503", "messages_session_id_fkey"),
+        (
+            "UPDATE documents SET run_id = '00000000-0000-0000-0000-000000000001'",
+            "23503",
+            "fk_documents_run_id_runs",
+        ),
+    ],
+)
+def test_dialog_migration_enforces_database_guards(database, statement, code, constraint) -> None:
+    database.migrate("a9b7ee027110")
+    seed_dialog_rows(database)
+    with pytest.raises(IntegrityError) as error, database.engine.begin() as connection:
+        connection.execute(text(statement))
+    assert_pg_error(error.value, code, constraint)
+
+
+def test_dialog_migration_defaults_unique_and_valid_values(database: Database) -> None:
+    database.migrate("a9b7ee027110")
+    run_id, _, _ = seed_dialog_rows(database)
+    with database.engine.begin() as connection:
+        assert connection.execute(
+            text(
+                "SELECT input_message, action, pending_question, error_message, resume_seq "
+                "FROM runs"
+            )
+        ).one() == ("", None, None, None, 0)
+        assert connection.execute(text("SELECT kind, derived_from FROM documents")).one() == (
+            "input",
+            None,
+        )
+        assert connection.scalar(text("SELECT created_at IS NOT NULL FROM messages")) is True
+        for action in ("check", "generate", "qa", None):
+            connection.execute(text("UPDATE runs SET action = :action"), {"action": action})
+            assert connection.scalar(text("SELECT action FROM runs")) == action
+        for kind in ("input", "check_protocol", "corrected_document"):
+            connection.execute(text("UPDATE documents SET kind = :kind"), {"kind": kind})
+            assert connection.scalar(text("SELECT kind FROM documents")) == kind
+        for role, sequence in (("assistant", 0), ("user", 1)):
+            connection.execute(
+                text(
+                    "INSERT INTO messages (id, session_id, run_id, role, content, sequence) "
+                    "VALUES (:id, 'dialog', :run, :role, 'synthetic', :seq)"
+                ),
+                {"id": uuid4(), "run": run_id, "role": role, "seq": sequence},
+            )
+        another_run = uuid4()
+        connection.execute(
+            text("INSERT INTO runs (id, session_id, status) VALUES (:id, 'dialog', 'completed')"),
+            {"id": another_run},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO messages (id, session_id, run_id, role, content, sequence) "
+                "VALUES (:id, 'dialog', :run, 'user', 'another run', 0)"
+            ),
+            {"id": uuid4(), "run": another_run},
+        )
+    with pytest.raises(IntegrityError) as error, database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO messages (id, session_id, run_id, role, content, sequence) "
+                "VALUES (:id, 'dialog', :run, 'user', 'duplicate', 0)"
+            ),
+            {"id": uuid4(), "run": run_id},
+        )
+    assert_pg_error(error.value, "23505", "uq_messages_run_role_sequence")
+
+
+@pytest.mark.parametrize("parent", ["runs", "sessions"])
+def test_dialog_migration_foreign_key_delete_behavior(database, parent) -> None:
+    database.migrate("a9b7ee027110")
+    seed_dialog_rows(database)
+    with database.engine.begin() as connection:
+        connection.execute(text(f"DELETE FROM {parent}"))
+        assert connection.scalar(text("SELECT count(*) FROM messages")) == 0
+        assert connection.scalar(text("SELECT count(*) FROM runs")) == 0
+        if parent == "runs":
+            assert connection.execute(text("SELECT run_id FROM documents")).one() == (None,)
+            assert connection.scalar(text("SELECT count(*) FROM sessions")) == 1
+        else:
+            assert connection.scalar(text("SELECT count(*) FROM documents")) == 0
+
+
+def test_dialog_upgrade_preserves_documents_and_round_trips_previous_revision(database) -> None:
+    previous = "edd8a4ac3a60"
+    database.migrate(previous)
+    run_id, source_id, derived_id = uuid4(), uuid4(), uuid4()
+    with database.engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (id, status) VALUES ('legacy', 'active')"))
+        connection.execute(
+            text(
+                "INSERT INTO runs (id, session_id, status, reconcile_attempts, reconcile_pending) "
+                "VALUES (:id, 'legacy', 'completed', 2, true)"
+            ),
+            {"id": run_id},
+        )
+        for identifier, key, derived in (
+            (source_id, "synthetic/source", None),
+            (derived_id, "synthetic/derived", source_id),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key, derived_from, doc_type, deletion_pending) VALUES "
+                    "(:id, 'legacy', 'old.docx', 'application/octet-stream', 42, :key, :derived, "
+                    "'rpd', true)"
+                ),
+                {"id": identifier, "key": key, "derived": derived},
+            )
+    with database.engine.connect() as connection:
+        # Снимки всех прежних полей, независимо от актуальной ORM.
+        run_columns = list(connection.execute(text("SELECT * FROM runs")).keys())
+        doc_columns = list(connection.execute(text("SELECT * FROM documents")).keys())
+
+    def snapshot():
+        with database.engine.connect() as connection:
+            return (
+                connection.execute(text("SELECT * FROM sessions ORDER BY id")).all(),
+                connection.execute(
+                    text(f"SELECT {', '.join(run_columns)} FROM runs ORDER BY id")
+                ).all(),
+                connection.execute(
+                    text(f"SELECT {', '.join(doc_columns)} FROM documents ORDER BY id")
+                ).all(),
+            )
+
+    before = snapshot()
+    for _ in range(2):
+        database.migrate("a9b7ee027110")
+        assert revision(database) == "a9b7ee027110"
+        assert snapshot() == before
+        with database.engine.connect() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT input_message, action, pending_question, error_message, resume_seq "
+                    "FROM runs"
+                )
+            ).one() == ("", None, None, None, 0)
+            assert connection.execute(
+                text("SELECT kind, run_id FROM documents ORDER BY id")
+            ).all() == [("input", None), ("input", None)]
+        # Проверяем также удаление новых объектов/полей, содержащих данные.
+        with database.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO messages (id, session_id, run_id, role, content, sequence) "
+                    "VALUES (:id, 'legacy', :run, 'assistant', 'synthetic reply', 0)"
+                ),
+                {"id": uuid4(), "run": run_id},
+            )
+            connection.execute(text("UPDATE runs SET action = 'check', resume_seq = 1"))
+        result = database.alembic("downgrade", previous)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert revision(database) == previous
+        assert snapshot() == before
+        inspector = inspect(database.engine)
+        assert "messages" not in inspector.get_table_names()
+        assert {c["name"] for c in inspector.get_columns("runs")} == set(run_columns)
+        assert {c["name"] for c in inspector.get_columns("documents")} == set(doc_columns)
+    database.migrate("a9b7ee027110")
+    assert snapshot() == before
+
+
+_INITIAL_RUN_COLUMNS = (
+    "id",
+    "session_id",
+    "status",
+    "last_heartbeat_at",
+    "reconcile_attempts",
+    "created_at",
+    "updated_at",
+)
+
+
 def rows(database: Database) -> tuple[list, list]:
     with database.engine.connect() as connection:
         return (
             connection.execute(select(Session.__table__).order_by(Session.id)).all(),
-            # Сравниваем поля, существующие и до новой миграции, и после downgrade.
+            # Сравниваем поля, существующие и до новых миграций, и после downgrade.
             connection.execute(
-                select(
-                    *(
-                        c
-                        for c in Run.__table__.c
-                        if c.name not in {"reconcile_pending", "last_queue_check_at"}
-                    )
-                ).order_by(Run.id)
+                select(*(Run.__table__.c[name] for name in _INITIAL_RUN_COLUMNS)).order_by(Run.id)
             ).all(),
         )
 

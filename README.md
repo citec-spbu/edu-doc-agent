@@ -57,18 +57,40 @@ make run-ui      # UI: http://localhost:8501
 Проверка постановки задачи:
 
 ```bash
-curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process
+curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Проверь документы"}'
 ```
 
+Поле `message` обязательно: отсутствующее тело/поле, пустая или пробельная строка,
+NUL и недопустимый `action` дают `422` без создания Run/Message и постановки в очередь.
+Краевые пробелы сообщения удаляются. Опциональный `action` принимает `"check"`,
+`"generate"`, `"qa"` или `null`; без поля сохраняется `null`.
+Run и исходное сообщение пользователя фиксируются одной транзакцией до enqueue.
 Ожидается `202 Accepted` с `run_id`, `session_id` и `status: queued`.
 В терминале worker должно появиться сообщение о завершении с тем же `run_id`.
-Сейчас выполняется задача-заглушка; это проверка связки API → Redis → worker.
+Сейчас выполняется задача-заглушка; это проверка
+связки API → Redis → worker.
 
 Пока run активен, повторный POST той же сессии возвращает `409`. Статус доступен
-через `GET /api/v1/sessions/{session_id}/runs/{run_id}`; после терминального
-статуса новый POST получает `202` с другим `run_id`. Heartbeat и Reconciler
-восстанавливают зависшие `running` и потерянные `queued` по настройкам
-`RUN_HEARTBEAT_INTERVAL_SECONDS`, `RUN_STALE_RUNNING_SECONDS`,
+через `GET /api/v1/sessions/{session_id}/runs/{run_id}` из PostgreSQL без Redis.
+`question` заполнен при `waiting_for_input`, `reply` — последний ответ assistant
+при `completed`, `error_message` — безопасная сохранённая ошибка при `failed`;
+в остальных статусах эти поля равны `null`. `files` содержит доступные выходные
+документы этого run независимо от статуса, в том числе после ошибки или отмены.
+Список `/api/v1/sessions/{session_id}/documents` включает `kind`, `run_id` и
+`derived_from`. Выходные Markdown/JSON и исправленные DOCX скачиваются через
+`GET .../documents/{doc_id}`; DELETE разрешён без активного run. Удаляемые
+результаты скрыты и из списка, и из `files`. Граф и resume пока не подключены.
+
+Удаление исходного документа обнуляет публичный `derived_from` у результата.
+Повтор регистрации результата с первоначальным `derived_from` остаётся
+идемпотентным и сохраняет публичную связь равной `null`; подмена исходника
+при повторе не разрешается.
+
+После терминального статуса новый POST получает `202` с другим `run_id`.
+Heartbeat и Reconciler восстанавливают зависшие `running` и потерянные `queued`
+по настройкам `RUN_HEARTBEAT_INTERVAL_SECONDS`, `RUN_STALE_RUNNING_SECONDS`,
 `RUN_STALE_QUEUED_SECONDS` и `RUN_MAX_RECONCILE_ATTEMPTS` из [.env.example](.env.example).
 Контракты владения, доставки и границы восстановления описаны в
 [архитектуре backend](docs/backend-architecture.md#асинхронная-обработка-документов-api-arq).
