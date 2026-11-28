@@ -56,20 +56,25 @@ make run-ui      # UI: http://localhost:8501
 
 Проверка постановки задачи:
 
+Проверка постановки задачи:
+
 ```bash
-curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process
+curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Проверь документы"}'
 ```
 
-Ожидается `202 Accepted` с `run_id`, `session_id` и `status: queued`.
-В терминале worker должно появиться сообщение о завершении с тем же `run_id`.
-Сейчас выполняется задача-заглушка; это проверка связки API → Redis → worker.
+Поле message обязательно; при необходимости можно передать опциональный action
+("check", "generate" или "qa"). Ожидается 202 Accepted с run_id,session_id и status: queued. В терминале worker должно появиться сообщение
+о завершении с тем же run_id. Сейчас выполняется задача-заглушка; это проверка
+связки API → Redis → worker.
 
-Пока run активен, повторный POST той же сессии возвращает `409`. Статус доступен
-через `GET /api/v1/sessions/{session_id}/runs/{run_id}`; после терминального
-статуса новый POST получает `202` с другим `run_id`. Heartbeat и Reconciler
-восстанавливают зависшие `running` и потерянные `queued` по настройкам
-`RUN_HEARTBEAT_INTERVAL_SECONDS`, `RUN_STALE_RUNNING_SECONDS`,
-`RUN_STALE_QUEUED_SECONDS` и `RUN_MAX_RECONCILE_ATTEMPTS` из [.env.example](.env.example).
+Пока run активен, повторный POST той же сессии возвращает 409. Статус
+(включая question, reply, files и error_message) доступен через
+GET /api/v1/sessions/{session_id}/runs/{run_id}; после терминального статуса
+новый POST получает 202 с другим run_id. Heartbeat и Reconciler
+восстанавливают зависшие running и потерянные queued по настройкам
+RUN_HEARTBEAT_INTERVAL_SECONDS, RUN_STALE_RUNNING_SECONDS,RUN_STALE_QUEUED_SECONDS и RUN_MAX_RECONCILE_ATTEMPTS из [.env.example](.env.example).
 Контракты владения, доставки и границы восстановления описаны в
 [архитектуре backend](docs/backend-architecture.md#асинхронная-обработка-документов-api-arq).
 
