@@ -26,6 +26,7 @@ from edu_doc_agent.api.schemas import (
     ProcessResponse,
     RunStatusResponse,
 )
+from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.dao import ActiveRunConflictError, DocumentDAO, MessageDAO, SessionRunDAO
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ async def process_session(
     Фиксирует Session, Run ('queued') и исходное сообщение пользователя в PostgreSQL
     до постановки в очередь Redis.
     """
+    validate_session_id(session_id)
     run_id = uuid4()
     run_id_str = str(run_id)
 
@@ -184,6 +186,8 @@ async def get_run_status(
     Возвращает канонический статус запуска, вопрос/ответ и выходные документы из PostgreSQL.
     Не обращается к Redis.
     """
+    validate_session_id(session_id)
+
     run = await dao.get_run(session_id=session_id, run_id=run_id)
     if run is None:
         raise HTTPException(
