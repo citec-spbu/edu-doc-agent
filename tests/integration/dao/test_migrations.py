@@ -21,20 +21,24 @@ from tests.integration.dao.support import (
 pytestmark = pytest.mark.integration
 COUNTER_CHECK = "ck_runs_reconcile_attempts_nonnegative"
 
+_INITIAL_RUN_COLUMNS = (
+    "id",
+    "session_id",
+    "status",
+    "last_heartbeat_at",
+    "reconcile_attempts",
+    "created_at",
+    "updated_at",
+)
+
 
 def rows(database: Database) -> tuple[list, list]:
     with database.engine.connect() as connection:
         return (
             connection.execute(select(Session.__table__).order_by(Session.id)).all(),
-            # Сравниваем поля, существующие и до новой миграции, и после downgrade.
+            # Сравниваем поля, существующие и до новых миграций, и после downgrade.
             connection.execute(
-                select(
-                    *(
-                        c
-                        for c in Run.__table__.c
-                        if c.name not in {"reconcile_pending", "last_queue_check_at"}
-                    )
-                ).order_by(Run.id)
+                select(*(Run.__table__.c[name] for name in _INITIAL_RUN_COLUMNS)).order_by(Run.id)
             ).all(),
         )
 

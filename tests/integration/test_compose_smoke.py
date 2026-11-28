@@ -238,7 +238,9 @@ def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Pat
             assert time.monotonic() < deadline, "Published API port did not become ready"
             time.sleep(0.05)
         assert client.get("/docs").status_code == 200
-        response = client.post("/api/v1/sessions/compose-synthetic/process")
+        response = client.post(
+            "/api/v1/sessions/compose-synthetic/process", json={"message": "Smoke test"}
+        )
         assert response.status_code == 202
         body = response.json()
         UUID(body["run_id"])

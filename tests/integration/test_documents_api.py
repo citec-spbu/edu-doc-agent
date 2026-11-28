@@ -118,6 +118,8 @@ def test_documents_http_lifecycle(
             assert metadata == {
                 "id": doc_id,
                 "session_id": SESSION_ID,
+                "run_id": None,
+                "kind": "input",
                 "filename": filename,
                 "content_type": content_type,
                 "size_bytes": len(CONTENT),
@@ -126,7 +128,15 @@ def test_documents_http_lifecycle(
                 "created_at": metadata["created_at"],
             }
             assert datetime.fromisoformat(metadata["created_at"]) == row.created_at
-            for field in ("session_id", "filename", "content_type", "size_bytes", "doc_type"):
+            for field in (
+                "session_id",
+                "run_id",
+                "kind",
+                "filename",
+                "content_type",
+                "size_bytes",
+                "doc_type",
+            ):
                 assert metadata[field] == getattr(row, field)
             assert "storage_key" not in metadata
             assert await document_storage.read(row.storage_key) == CONTENT

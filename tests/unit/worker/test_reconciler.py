@@ -130,10 +130,11 @@ def test_exhausted_reconciliation_fails_run_and_releases_session_over_http(
 ) -> None:
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     url = "/api/v1/sessions/exhausted/process"
-    first = client.post(url)
+    payload = {"message": "Проверь документы"}
+    first = client.post(url, json=payload)
     assert first.status_code == 202
     run_id = UUID(first.json()["run_id"])
-    assert client.post(url).status_code == 409
+    assert client.post(url, json=payload).status_code == 409
     redis_pool.enqueue_job.reset_mock()
 
     async def scenario() -> None:
@@ -152,7 +153,7 @@ def test_exhausted_reconciliation_fails_run_and_releases_session_over_http(
     asyncio.run(scenario())
     result = client.get(f"/api/v1/sessions/exhausted/runs/{run_id}")
     assert result.json()["status"] == "failed"
-    accepted = client.post(url)
+    accepted = client.post(url, json=payload)
     assert accepted.status_code == 202
     assert accepted.json()["run_id"] != str(run_id)
 

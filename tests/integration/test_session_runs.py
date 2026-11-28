@@ -23,6 +23,7 @@ from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Da
 
 pytestmark = pytest.mark.integration
 ALL_STATUSES = (*ACTIVE_STATUSES, *TERMINAL_STATUSES)
+_PROCESS_PAYLOAD = {"message": "Проверь документы"}
 
 
 @pytest.fixture
@@ -133,15 +134,17 @@ def test_late_http_compensation_preserves_a_delivered_recovery(
         compensation_started, compensation_release = asyncio.Event(), asyncio.Event()
         compensate = run_dao.mark_failed_if_queued
 
-        async def delayed_compensation(run_id):
+        async def delayed_compensation(run_id, *args, **kwargs):
             compensation_started.set()
             await compensation_release.wait()
-            return await compensate(run_id)
+            return await compensate(run_id, *args, **kwargs)
 
         monkeypatch.setattr(run_dao, "mark_failed_if_queued", delayed_compensation)
         redis_pool.enqueue_job.side_effect = RedisConnectionError("synthetic outage")
         async with runs_api as client:
-            request = asyncio.create_task(client.post("/api/v1/sessions/late-compensation/process"))
+            request = asyncio.create_task(
+                client.post("/api/v1/sessions/late-compensation/process", json=_PROCESS_PAYLOAD)
+            )
             try:
                 await compensation_started.wait()
                 run_id = UUID(redis_pool.enqueue_job.await_args.kwargs["run_id"])
@@ -342,7 +345,9 @@ def test_post_commits_session_and_run_before_enqueue(
 
     async def scenario() -> None:
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/synthetic-session/process")
+            response = await client.post(
+                "/api/v1/sessions/synthetic-session/process", json=_PROCESS_PAYLOAD
+            )
         assert response.status_code == 202
         body = response.json()
         assert set(body) == {"run_id", "session_id", "status"}
@@ -378,8 +383,8 @@ def test_concurrent_posts_create_one_session_one_active_run_and_one_job(
         monkeypatch.setattr(run_dao, "create_queued_run", start_together)
         async with runs_api as client:
             responses = await asyncio.gather(
-                client.post("/api/v1/sessions/new-session/process"),
-                client.post("/api/v1/sessions/new-session/process"),
+                client.post("/api/v1/sessions/new-session/process", json=_PROCESS_PAYLOAD),
+                client.post("/api/v1/sessions/new-session/process", json=_PROCESS_PAYLOAD),
             )
         assert sorted(response.status_code for response in responses) == [202, 409]
         assert await counts(run_sessions) == (1, 1)
@@ -407,7 +412,9 @@ def test_post_respects_active_and_terminal_runs(
     async def scenario() -> None:
         previous = await seed_run(run_sessions, run_dao, status)
         async with runs_api as client:
-            response = await client.post(f"/api/v1/sessions/{previous.session_id}/process")
+            response = await client.post(
+                f"/api/v1/sessions/{previous.session_id}/process", json=_PROCESS_PAYLOAD
+            )
         unchanged = await read_run(run_sessions, previous.id)
         assert (unchanged.status, unchanged.updated_at) == (status, previous.updated_at)
         if status in ACTIVE_STATUSES:
@@ -435,7 +442,9 @@ def test_unrelated_integrity_error_is_not_a_409(
         previous = await seed_run(run_sessions, run_dao, "completed")
         monkeypatch.setattr(router, "uuid4", lambda: previous.id)
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/another-session/process")
+            response = await client.post(
+                "/api/v1/sessions/another-session/process", json=_PROCESS_PAYLOAD
+            )
         assert response.status_code == 500
         assert await counts(run_sessions) == (1, 1)  # Upsert Session тоже откатился.
         assert (await read_run(run_sessions, previous.id)).status == "completed"
@@ -477,13 +486,17 @@ def test_enqueue_failure_is_compensated_and_allows_a_new_run(
             monkeypatch.setattr(router, "ENQUEUE_DEADLINE_SECONDS", 0.05)
         redis_pool.enqueue_job.side_effect = enqueue
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/failed-enqueue/process")
+            response = await client.post(
+                "/api/v1/sessions/failed-enqueue/process", json=_PROCESS_PAYLOAD
+            )
             assert response.status_code == expected_http
             redis_pool.enqueue_job.assert_awaited_once()
             run = await read_run(run_sessions, run_ids[0])
             assert run.status == "failed" and run.updated_at >= run.created_at
             redis_pool.enqueue_job.side_effect = None
-            retry = await client.post("/api/v1/sessions/failed-enqueue/process")
+            retry = await client.post(
+                "/api/v1/sessions/failed-enqueue/process", json=_PROCESS_PAYLOAD
+            )
         assert retry.status_code == 202
         assert UUID(retry.json()["run_id"]) != run.id
         assert await counts(run_sessions) == (1, 2)
@@ -528,7 +541,9 @@ def test_compensation_and_worker_preserve_the_winning_transition(
         redis_pool.enqueue_job.side_effect = lost_ack
         try:
             async with runs_api as client:
-                response = await client.post("/api/v1/sessions/race-session/process")
+                response = await client.post(
+                    "/api/v1/sessions/race-session/process", json=_PROCESS_PAYLOAD
+                )
             assert response.status_code == 503
             assert run_id is not None
             expected_status = "failed" if winner == "compensation" else winner
@@ -678,7 +693,17 @@ def test_get_returns_database_status_identifiers_and_timestamps_without_redis(
             response = await client.get(f"/api/v1/sessions/{run.session_id}/runs/{run.id}")
         assert response.status_code == 200
         body = response.json()
-        assert set(body) == {"run_id", "session_id", "status", "created_at", "updated_at"}
+        assert set(body) == {
+            "run_id",
+            "session_id",
+            "status",
+            "created_at",
+            "updated_at",
+            "question",
+            "reply",
+            "files",
+            "error_message",
+        }
         assert (UUID(body["run_id"]), body["session_id"], body["status"]) == (
             run.id,
             run.session_id,

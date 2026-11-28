@@ -80,11 +80,11 @@ class Run(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     session_id: Mapped[str] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
     status: Mapped[str] = mapped_column(String)
-    input_message: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    input_message: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     action: Mapped[str | None] = mapped_column(String, nullable=True)
     pending_question: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -159,9 +159,7 @@ class Document(Base):
         ForeignKey("runs.id", name="fk_documents_run_id_runs", ondelete="SET NULL"),
         nullable=True,
     )
-    kind: Mapped[str] = mapped_column(
-        String, nullable=False, default="input", server_default="input"
-    )
+    kind: Mapped[str] = mapped_column(String, nullable=False, server_default="input")
     filename: Mapped[str] = mapped_column(String, nullable=False)
     content_type: Mapped[str] = mapped_column(String, nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
