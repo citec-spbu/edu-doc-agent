@@ -16,6 +16,17 @@ SessionStatus = Literal["active", "archived"]
 MessageRole = Literal["user", "assistant"]
 
 
+def _normalize_optional_text(value: str | None, *, max_length: int | None = None) -> str | None:
+    if value is None:
+        return None
+    if "\x00" in value:
+        raise ValueError("Строка не должна содержать NUL-символы.")
+    stripped = value.strip()
+    if max_length is not None and len(stripped) > max_length:
+        raise ValueError(f"Длина поля не должна превышать {max_length} символов.")
+    return stripped or None
+
+
 class ProcessRequest(BaseModel):
     """Тело запроса на запуск обработки сессии."""
 
@@ -126,21 +137,48 @@ class CreateSessionRequest(BaseModel):
         default=None,
         description="Опциональный ID сессии (если не указан, генерируется сервером)",
     )
+    title: str | None = Field(default=None, max_length=255, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
 
-    @field_validator("session_id")
+    @field_validator("title")
     @classmethod
-    def _validate_session_id(cls, value: str | None) -> str | None:
+    def _validate_title(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value, max_length=255)
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value)
+
+
+class UpdateSessionRequest(BaseModel):
+    """Тело запроса на обновление названия и описания сессии."""
+
+    title: str | None = Field(default=None, max_length=255, description="Новое название проекта")
+    description: str | None = Field(default=None, description="Новое описание проекта")
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        if not value or not value.strip() or "\x00" in value or "/" in value:
-            raise ValueError("Некорректный идентификатор сессии.")
-        return value
+        normalized = _normalize_optional_text(value, max_length=255)
+        if normalized is None:
+            raise ValueError("Название проекта не должно быть пустым.")
+        return normalized
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value)
 
 
 class SessionResponse(BaseModel):
     """Метаданные созданной сессии."""
 
     session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
@@ -150,6 +188,8 @@ class SessionSummaryResponse(BaseModel):
     """Краткая карточка сессии для списка."""
 
     session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
@@ -187,6 +227,8 @@ class SessionSnapshotResponse(BaseModel):
     """Полный агрегированный снимок состояния сессии."""
 
     session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")

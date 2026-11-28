@@ -31,6 +31,7 @@ from edu_doc_agent.api.schemas import (
     SessionResponse,
     SessionSnapshotResponse,
     SessionSummaryResponse,
+    UpdateSessionRequest,
 )
 from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.dao import (
@@ -270,8 +271,14 @@ async def create_session(
 ) -> SessionResponse:
     """Создаёт новую сессию (с серверным или опциональным session_id) в статусе active."""
     requested_id = body.session_id if body is not None else None
+    title = body.title if body is not None else None
+    description = body.description if body is not None else None
     try:
-        session = await dao.create_session(session_id=requested_id)
+        session = await dao.create_session(
+            session_id=requested_id,
+            title=title,
+            description=description,
+        )
     except SessionAlreadyExistsError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -281,6 +288,44 @@ async def create_session(
     return SessionResponse(
         session_id=session.id,
         status=session.status,
+        title=session.title,
+        description=session.description,
+        created_at=session.created_at,
+        updated_at=session.updated_at,
+    )
+
+
+@router.patch(
+    "/{session_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=SessionResponse,
+)
+async def update_session(
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    body: UpdateSessionRequest,
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+) -> SessionResponse:
+    """Обновляет название и/или описание существующей сессии."""
+    validate_session_id(session_id)
+    fields = body.model_fields_set
+    kwargs: dict[str, object] = {}
+    if "title" in fields:
+        kwargs["title"] = body.title
+    if "description" in fields:
+        kwargs["description"] = body.description
+
+    session = await dao.update_session(session_id, **kwargs)
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Сессия не найдена.",
+        )
+
+    return SessionResponse(
+        session_id=session.id,
+        status=session.status,
+        title=session.title,
+        description=session.description,
         created_at=session.created_at,
         updated_at=session.updated_at,
     )

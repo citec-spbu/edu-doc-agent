@@ -16,6 +16,7 @@ from edu_doc_agent.dao.models import Document, Message, Run, Session
 ACTIVE_RUN_CONSTRAINT = "uq_runs_active_session"
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
 _ERROR_RECONCILE_EXHAUSTED = "Исчерпан лимит попыток восстановления задачи."
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,8 @@ class SessionSummary:
 
     session_id: str
     status: str
+    title: str | None
+    description: str | None
     created_at: datetime
     updated_at: datetime
     last_run_status: str | None
@@ -512,17 +515,24 @@ class SessionRunDAO:
             result = await db.execute(stmt)
             return result.scalar_one_or_none()
 
-    async def create_session(self, session_id: str | None = None) -> Session:
-        """Создаёт новую сессию со статусом 'active'.
-
-        Если session_id не передан, генерирует UUID на сервере.
-        Если сессия с таким ID уже существует, бросает SessionAlreadyExistsError.
-        """
+    async def create_session(
+        self,
+        session_id: str | None = None,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+    ) -> Session:
+        """Создаёт новую сессию со статусом 'active'."""
         actual_session_id = session_id if session_id is not None else str(uuid4())
         async with self._session_factory() as db:
             stmt = (
                 pg_insert(Session)
-                .values(id=actual_session_id, status="active")
+                .values(
+                    id=actual_session_id,
+                    status="active",
+                    title=title,
+                    description=description,
+                )
                 .on_conflict_do_nothing(index_elements=[Session.id])
                 .returning(Session)
             )
@@ -532,6 +542,31 @@ class SessionRunDAO:
                 raise SessionAlreadyExistsError(actual_session_id)
             await db.commit()
             return created
+
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None | object = _UNSET,
+        description: str | None | object = _UNSET,
+    ) -> Session | None:
+        """Обновляет метаданные (title/description) существующей сессии."""
+        values: dict[str, object] = {"updated_at": func.clock_timestamp()}
+        if title is not _UNSET:
+            values["title"] = title
+        if description is not _UNSET:
+            values["description"] = description
+
+        async with self._session_factory() as db:
+            stmt = (
+                update(Session).where(Session.id == session_id).values(**values).returning(Session)
+            )
+            updated = (await db.execute(stmt)).scalar_one_or_none()
+            if updated is None:
+                await db.rollback()
+                return None
+            await db.commit()
+            return updated
 
     async def list_sessions(
         self,
