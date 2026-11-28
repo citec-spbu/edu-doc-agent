@@ -17,9 +17,23 @@ from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from edu_doc_agent.api.dependencies import get_document_dao, get_file_storage
+from edu_doc_agent.api.dependencies import (
+    get_document_dao,
+    get_file_storage,
+    get_message_dao,
+    get_session_run_dao,
+)
 from edu_doc_agent.api.documents_router import router
-from edu_doc_agent.dao import Document, DocumentDAO, LocalFileStorage, Run, Session, SessionRunDAO
+from edu_doc_agent.api.router import router as sessions_router
+from edu_doc_agent.dao import (
+    Document,
+    DocumentDAO,
+    LocalFileStorage,
+    MessageDAO,
+    Run,
+    Session,
+    SessionRunDAO,
+)
 from edu_doc_agent.dao import storage as storage_module
 from tests.integration.dao.support import Database
 
@@ -27,6 +41,118 @@ pytestmark = pytest.mark.integration
 SESSION_ID = "synthetic-documents-session"
 URL = f"/api/v1/sessions/{SESSION_ID}/documents"
 CONTENT = b"%PDF-1.4\n% synthetic document bytes\n\x00\xff\r\n%%EOF\n"
+
+
+@pytest.mark.parametrize(
+    ("filename", "kind", "content_type", "expected_type", "content"),
+    [
+        (
+            "protocol.md",
+            "check_protocol",
+            "text/markdown",
+            "text/markdown; charset=utf-8",
+            b"# Synthetic protocol\nTwo findings.\n",
+        ),
+        (
+            "protocol.json",
+            "check_protocol",
+            "application/json",
+            "application/json",
+            b'{"findings": ["synthetic"]}\n',
+        ),
+        (
+            "corrected.docx",
+            "corrected_document",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            b"PK\x03\x04synthetic corrected DOCX\x00\xff",
+        ),
+        ("protocol.bin", "check_protocol", "", "application/octet-stream", b"synthetic\x00"),
+    ],
+)
+def test_output_documents_http_contract(
+    document_sessions, document_storage, filename, kind, content_type, expected_type, content
+) -> None:
+    async def scenario() -> None:
+        dao = DocumentDAO(document_sessions)
+        run_dao = SessionRunDAO(document_sessions)
+        application = FastAPI()
+        application.include_router(router)
+        application.include_router(sessions_router)
+        application.dependency_overrides[get_document_dao] = lambda: dao
+        application.dependency_overrides[get_file_storage] = lambda: document_storage
+        application.dependency_overrides[get_session_run_dao] = lambda: run_dao
+        messages = MessageDAO(document_sessions)
+        application.dependency_overrides[get_message_dao] = lambda: messages
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://test"
+        ) as api:
+            source = await upload(api)
+            run = await run_dao.create_queued_run(SESSION_ID)
+            identifier = uuid4()
+            key = await document_storage.save(
+                session_id=SESSION_ID, doc_id=str(identifier), filename=filename, content=content
+            )
+            output = await dao.register_output_document(
+                session_id=SESSION_ID,
+                run_id=run.id,
+                doc_id=identifier,
+                filename=filename,
+                content_type=content_type,
+                size_bytes=len(content),
+                storage_key=key,
+                kind=kind,
+                derived_from=UUID(source["id"]),
+            )
+            listing = await api.get(URL)
+            assert listing.status_code == 200
+            items = listing.json()["items"]
+            assert [item["id"] for item in items] == [source["id"], str(output.id)]
+            expected = {
+                "id": str(identifier),
+                "session_id": SESSION_ID,
+                "run_id": str(run.id),
+                "kind": kind,
+                "filename": filename,
+                "content_type": content_type,
+                "size_bytes": len(content),
+                "doc_type": None,
+                "derived_from": source["id"],
+            }
+            # JSON datetime может использовать Z вместо +00:00.
+            assert datetime.fromisoformat(items[1].pop("created_at")) == output.created_at
+            assert items[1] == expected
+            downloaded = await api.get(f"{URL}/{identifier}")
+            assert downloaded.status_code == 200
+            assert downloaded.content == content
+            assert downloaded.headers["content-type"] == expected_type
+            assert downloaded.headers["content-length"] == str(len(content))
+            assert downloaded.headers["x-content-type-options"] == "nosniff"
+            assert downloaded.headers["content-disposition"] == (
+                f"attachment; filename=\"{filename}\"; filename*=UTF-8''{filename}"
+            )
+            # Политика активного запуска одинакова для входных и выходных документов.
+            for status in ("queued", "running", "waiting_for_input"):
+                async with document_sessions() as db:
+                    await db.execute(update(Run).where(Run.id == run.id).values(status=status))
+                    await db.commit()
+                assert (await api.delete(f"{URL}/{identifier}")).status_code == 409
+                assert await document_storage.read(key) == content
+            async with document_sessions() as db:
+                await db.execute(update(Run).where(Run.id == run.id).values(status="completed"))
+                await db.commit()
+            run_url = f"/api/v1/sessions/{SESSION_ID}/runs/{run.id}"
+            before = await api.get(run_url)
+            assert before.status_code == 200, before.text
+            assert [item["id"] for item in before.json()["files"]] == [str(identifier)]
+            assert (await api.delete(f"{URL}/{identifier}")).status_code == 204
+            assert (await api.get(run_url)).json()["files"] == []
+            assert (await api.get(f"{URL}/{identifier}")).status_code == 404
+            assert (await api.get(URL)).json() == {"items": [source]}
+            assert await read_document(document_sessions, str(identifier)) is None
+            assert not await document_storage.exists(key)
+
+    asyncio.run(scenario())
 
 
 @pytest.fixture

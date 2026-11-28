@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from edu_doc_agent.dao.database import async_session_maker
-from edu_doc_agent.dao.models import Message
+from edu_doc_agent.dao.models import Message, Run
 
 MessageRole = Literal["user", "assistant"]
 _VALID_ROLES = frozenset({"user", "assistant"})
@@ -36,7 +36,7 @@ class MessageDAO:
         """Идемпотентно сохраняет сообщение по уникальному ключу (run_id, role, sequence).
 
         Повторный вызов с тем же ключом не создаёт дубль и возвращает существующую запись.
-        Если ключ принадлежит другой сессии, бросает ValueError.
+        Если run отсутствует или принадлежит другой сессии, бросает ValueError.
         """
         if role not in _VALID_ROLES:
             raise ValueError(f"Unsupported message role: {role!r}")
@@ -45,6 +45,11 @@ class MessageDAO:
 
         msg_id = message_id or uuid4()
         async with self._session_factory() as db:
+            owner = await db.scalar(
+                select(Run.session_id).where(Run.id == run_id).with_for_update(read=True)
+            )
+            if owner != session_id:
+                raise ValueError(f"Run {run_id} does not belong to session {session_id!r}")
             stmt = (
                 pg_insert(Message)
                 .values(
@@ -94,11 +99,6 @@ class MessageDAO:
         )
 
         async with self._session_factory() as db:
-            stmt = (
-                select(Message)
-                .where(Message.session_id == session_id)
-                .order_by(Message.created_at.asc(), Message.sequence.asc(), Message.id.asc())
-            )
             result = await db.execute(stmt)
             return list(result.scalars().all())
 

@@ -318,6 +318,17 @@ def test_openapi_exposes_process_contract(client: TestClient) -> None:
     assert {"run_id", "session_id"} <= set(response_schema["required"])
     assert operation["parameters"][0]["name"] == "session_id"
     assert operation["parameters"][0]["required"] is True
+    assert operation["requestBody"]["required"] is True
+    assert operation["requestBody"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/ProcessRequest"
+    }
+    request_schema = schema["components"]["schemas"]["ProcessRequest"]
+    assert request_schema["required"] == ["message"]
+    assert request_schema["properties"]["message"]["type"] == "string"
+    assert request_schema["properties"]["action"]["anyOf"] == [
+        {"type": "string", "enum": ["check", "generate", "qa"]},
+        {"type": "null"},
+    ]
 
 
 def test_pool_dependency_returns_the_application_pool(redis_pool: AsyncMock) -> None:

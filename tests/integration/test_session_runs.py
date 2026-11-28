@@ -22,13 +22,192 @@ from edu_doc_agent.api.dependencies import (
     get_session_run_dao,
 )
 from edu_doc_agent.config import MAX_RUN_STALE_SECONDS, Settings
-from edu_doc_agent.dao import DocumentDAO, MessageDAO, Run, Session, SessionRunDAO
+from edu_doc_agent.dao import (
+    Document,
+    DocumentDAO,
+    Message,
+    MessageDAO,
+    Run,
+    Session,
+    SessionRunDAO,
+)
 from edu_doc_agent.main import app
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
 
 pytestmark = pytest.mark.integration
 ALL_STATUSES = (*ACTIVE_STATUSES, *TERMINAL_STATUSES)
 _PROCESS_PAYLOAD = {"message": "Проверь документы"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"action": "check"},
+        {"message": ""},
+        {"message": " \t\n"},
+        {"message": "a\x00b"},
+        {"message": "Проверить", "action": "resume"},
+    ],
+)
+def test_invalid_process_has_no_persistent_or_queue_effects(
+    runs_api, run_sessions, redis_pool, payload
+) -> None:
+    async def scenario() -> None:
+        async with runs_api as client:
+            response = await client.post("/api/v1/sessions/invalid/process", json=payload)
+        assert response.status_code == 422
+        assert await counts(run_sessions) == (0, 0)
+        async with run_sessions() as db:
+            assert await db.scalar(select(func.count()).select_from(Message)) == 0
+        redis_pool.enqueue_job.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_process_transaction_failure_rolls_back_initial_message(
+    runs_api, run_sessions, redis_pool, monkeypatch
+) -> None:
+    flushed = []
+
+    class FailAfterMessageFlush(AsyncSession):
+        async def commit(self):
+            await self.flush()
+            # Все три INSERT выполнены в PostgreSQL, но ещё не зафиксированы.
+            assert await self.scalar(select(func.count()).select_from(Message)) == 1
+            assert await self.scalar(select(func.count()).select_from(Run)) == 1
+            flushed.append(True)
+            raise RuntimeError("synthetic failure before COMMIT")
+
+    failing_sessions = async_sessionmaker(
+        run_sessions.kw["bind"], class_=FailAfterMessageFlush, expire_on_commit=False
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides, get_session_run_dao, lambda: SessionRunDAO(failing_sessions)
+    )
+
+    async def scenario() -> None:
+        with pytest.raises(RuntimeError, match="synthetic failure before COMMIT"):
+            async with runs_api as client:
+                await client.post("/api/v1/sessions/rollback/process", json=_PROCESS_PAYLOAD)
+        assert flushed == [True]
+        assert await counts(run_sessions) == (0, 0)
+        async with run_sessions() as db:
+            assert await db.scalar(select(func.count()).select_from(Message)) == 0
+        redis_pool.enqueue_job.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", ALL_STATUSES)
+def test_get_run_returns_concrete_status_scoped_results(
+    runs_api, run_dao, run_sessions, redis_pool, status
+) -> None:
+    question = {
+        "type": "confirmation",
+        "question": "Применить исправление?",
+        "options": ["Применить", "Отклонить"],
+        "change_id": "synthetic-change-1",
+    }
+    safe_error = "Не удалось обработать документы. Повторите попытку позже."
+
+    async def scenario() -> None:
+        previous = await seed_run(run_sessions, run_dao, "completed", "results")
+        foreign = await seed_run(run_sessions, run_dao, "completed", "foreign")
+        run = await seed_run(run_sessions, run_dao, status, "results")
+        output_id = uuid4()
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(pending_question=question, error_message=safe_error)
+            )
+            db.add_all(
+                [
+                    Message(
+                        session_id="results",
+                        run_id=run.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Предварительный ответ",
+                    ),
+                    Message(
+                        session_id="results",
+                        run_id=run.id,
+                        role="assistant",
+                        sequence=1,
+                        content="Проверка завершена: найдено два замечания.",
+                    ),
+                    Message(
+                        session_id="results",
+                        run_id=previous.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Ответ другого запуска",
+                    ),
+                    Message(
+                        session_id="foreign",
+                        run_id=foreign.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Ответ другой сессии",
+                    ),
+                ]
+            )
+            for doc_id, session_id, run_id, kind, pending in [
+                (output_id, "results", run.id, "check_protocol", False),
+                (uuid4(), "results", run.id, "corrected_document", True),
+                # Тот же run: исключение входного файла проверяет именно фильтр kind.
+                (uuid4(), "results", run.id, "input", False),
+                (uuid4(), "results", previous.id, "check_protocol", False),
+                (uuid4(), "foreign", foreign.id, "check_protocol", False),
+            ]:
+                db.add(
+                    Document(
+                        id=doc_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        kind=kind,
+                        deletion_pending=pending,
+                        filename="protocol.md",
+                        content_type="text/markdown",
+                        size_bytes=12,
+                        storage_key=f"synthetic/{doc_id}",
+                    )
+                )
+            await db.commit()
+            stored_output = await db.get(Document, output_id)
+            output_created_at = stored_output.created_at
+        async with runs_api as client:
+            response = await client.get(f"/api/v1/sessions/results/runs/{run.id}")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["question"] == (question if status == "waiting_for_input" else None)
+        assert body["reply"] == (
+            "Проверка завершена: найдено два замечания." if status == "completed" else None
+        )
+        assert body["error_message"] == (safe_error if status == "failed" else None)
+        if status in ("waiting_for_input", "completed"):
+            assert len(body["files"]) == 1
+            item = body["files"][0]
+            assert datetime.fromisoformat(item.pop("created_at")) == output_created_at
+            assert item == {
+                "id": str(output_id),
+                "session_id": "results",
+                "run_id": str(run.id),
+                "kind": "check_protocol",
+                "filename": "protocol.md",
+                "content_type": "text/markdown",
+                "size_bytes": 12,
+                "doc_type": None,
+                "derived_from": None,
+            }
+        else:
+            assert body["files"] == []
+        assert not redis_pool.mock_calls
+
+    asyncio.run(scenario())
 
 
 @pytest.fixture
@@ -336,10 +515,12 @@ def test_reconcile_maximum_stale_threshold_is_safe_in_postgres(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("action", [None, "check", "generate", "qa"])
 def test_post_commits_session_and_run_before_enqueue(
     runs_api: httpx.AsyncClient,
     run_sessions: async_sessionmaker[AsyncSession],
     redis_pool: AsyncMock,
+    action: str | None,
 ) -> None:
     async def enqueue(function: str, **kwargs):
         assert function == "process_session_task"
@@ -349,6 +530,11 @@ def test_post_commits_session_and_run_before_enqueue(
             run = await db.get(Run, UUID(kwargs["run_id"]))
             assert session is not None and session.status == "active"
             assert run is not None and run.session_id == session.id and run.status == "queued"
+            assert (run.input_message, run.action) == ("Проверь документы", action)
+            messages = (await db.scalars(select(Message))).all()
+            assert [(m.session_id, m.run_id, m.role, m.sequence, m.content) for m in messages] == [
+                (session.id, run.id, "user", 0, "Проверь документы")
+            ]
         return object()
 
     redis_pool.enqueue_job.side_effect = enqueue
@@ -356,7 +542,8 @@ def test_post_commits_session_and_run_before_enqueue(
     async def scenario() -> None:
         async with runs_api as client:
             response = await client.post(
-                "/api/v1/sessions/synthetic-session/process", json=_PROCESS_PAYLOAD
+                "/api/v1/sessions/synthetic-session/process",
+                json={"message": "  Проверь документы\n", "action": action},
             )
         assert response.status_code == 202
         body = response.json()
@@ -484,9 +671,9 @@ def test_enqueue_failure_is_compensated_and_allows_a_new_run(
             if failure == "deadline":
                 await asyncio.Event().wait()
             errors = {
-                "timeout": TimeoutError("synthetic timeout"),
-                "redis": RedisConnectionError("synthetic redis failure"),
-                "internal": RuntimeError("synthetic internal failure"),
+                "timeout": TimeoutError("synthetic-private-provider-reply"),
+                "redis": RedisConnectionError("synthetic-private-provider-reply"),
+                "internal": RuntimeError("synthetic-private-provider-reply"),
             }
             if failure in errors:
                 raise errors[failure]
@@ -503,6 +690,14 @@ def test_enqueue_failure_is_compensated_and_allows_a_new_run(
             redis_pool.enqueue_job.assert_awaited_once()
             run = await read_run(run_sessions, run_ids[0])
             assert run.status == "failed" and run.updated_at >= run.created_at
+            redis_calls = list(redis_pool.mock_calls)
+            status_response = await client.get(f"/api/v1/sessions/failed-enqueue/runs/{run.id}")
+            assert status_response.status_code == 200
+            assert status_response.json()["error_message"] == (
+                "Не удалось поставить задачу в очередь. Повторите попытку позже."
+            )
+            assert "synthetic-private-provider-reply" not in status_response.text
+            assert redis_pool.mock_calls == redis_calls
             redis_pool.enqueue_job.side_effect = None
             retry = await client.post(
                 "/api/v1/sessions/failed-enqueue/process", json=_PROCESS_PAYLOAD

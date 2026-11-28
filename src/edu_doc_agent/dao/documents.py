@@ -3,12 +3,12 @@
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from edu_doc_agent.dao.database import async_session_maker
-from edu_doc_agent.dao.models import Document, Run, Session
+from edu_doc_agent.dao.models import Document, DocumentDeletion, Run, Session
 from edu_doc_agent.dao.repositories import ActiveRunConflictError
 
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
@@ -93,9 +93,9 @@ class DocumentDAO:
     ) -> Document:
         """Идемпотентно регистрирует выходной артефакт графа, сохранённый в FileStorage.
 
-        Повторный вызов с тем же (run_id, storage_key) не создаёт дубль и возвращает
-        существующую запись. Попытка переиспользовать storage_key в другой сессии или
-        в другом run завершается ValueError.
+        Одинаковый повтор возвращает прежнюю запись; автоматически выбранный id
+        не сравнивается. Чужой/отсутствующий run, конфликт метаданных или принятое
+        удаление дают ValueError. Успех не запрещает последующий DELETE.
         """
         if kind not in _OUTPUT_DOCUMENT_KINDS:
             raise ValueError(f"Unsupported output document kind: {kind!r}")
@@ -104,6 +104,32 @@ class DocumentDAO:
 
         actual_doc_id = doc_id or uuid4()
         async with self._session_factory() as db:
+            # Тот же порядок, что у DELETE: сначала Session, затем Document.
+            # Удерживаем блокировку до COMMIT, включая проверку повтора.
+            session = await db.scalar(
+                select(Session.id).where(Session.id == session_id).with_for_update()
+            )
+            if session is None:
+                raise ValueError("Output document session does not exist")
+            run = await db.scalar(
+                select(Run.id)
+                .where(Run.id == run_id, Run.session_id == session_id)
+                .with_for_update(read=True)
+            )
+            if run is None:
+                raise ValueError("Output document run does not belong to the session")
+            deletion_stmt = (
+                select(DocumentDeletion.storage_key)
+                .where(
+                    or_(
+                        DocumentDeletion.storage_key == storage_key,
+                        DocumentDeletion.document_id == actual_doc_id,
+                    )
+                )
+                .limit(1)
+            )
+            if await db.scalar(deletion_stmt) is not None:
+                raise ValueError("Output document deletion is pending or completed")
             stmt = (
                 pg_insert(Document)
                 .values(
@@ -121,7 +147,9 @@ class DocumentDAO:
                 .on_conflict_do_nothing(index_elements=[Document.storage_key])
             )
             await db.execute(stmt)
-            existing = await db.scalar(select(Document).where(Document.storage_key == storage_key))
+            existing = await db.scalar(
+                select(Document).where(Document.storage_key == storage_key).with_for_update()
+            )
             if existing is None:
                 await db.rollback()
                 raise RuntimeError(f"Failed to register output document: storage_key={storage_key}")
@@ -131,6 +159,24 @@ class DocumentDAO:
                     "Storage key is already registered for another session or run: "
                     f"storage_key={storage_key}"
                 )
+            if existing.deletion_pending:
+                raise ValueError("Output document deletion is pending")
+            # Другую Session мы не блокируем: её DELETE мог завершиться,
+            # пока INSERT ожидал освобождения глобального storage_key.
+            if await db.scalar(deletion_stmt) is not None:
+                raise ValueError("Output document deletion is pending or completed")
+            metadata = {
+                "filename": filename,
+                "content_type": content_type,
+                "size_bytes": size_bytes,
+                "kind": kind,
+                "doc_type": doc_type,
+                "derived_from": derived_from,
+            }
+            if doc_id is not None:
+                metadata["id"] = doc_id
+            if any(getattr(existing, field) != value for field, value in metadata.items()):
+                raise ValueError("Output document registration metadata conflict")
             await db.commit()
             return existing
 
@@ -225,18 +271,17 @@ class DocumentDAO:
             )
             if doc is None:
                 return None
-            if doc.deletion_pending:
-                return doc.storage_key
-
-            active_run_stmt = (
-                select(Run.id)
-                .where(Run.session_id == session_id, Run.status.in_(ACTIVE_RUN_STATUSES))
-                .limit(1)
-            )
-            if (await db.execute(active_run_stmt)).scalar_one_or_none() is not None:
-                raise ActiveRunConflictError(session_id)
+            if not doc.deletion_pending:
+                active_run_stmt = (
+                    select(Run.id)
+                    .where(Run.session_id == session_id, Run.status.in_(ACTIVE_RUN_STATUSES))
+                    .limit(1)
+                )
+                if (await db.execute(active_run_stmt)).scalar_one_or_none() is not None:
+                    raise ActiveRunConflictError(session_id)
 
             doc.deletion_pending = True
+            await self._record_deletion(db, doc)
             storage_key = doc.storage_key
             await db.commit()
             return storage_key
@@ -250,6 +295,16 @@ class DocumentDAO:
         Если другой DELETE завершил очистку, подтверждение ничего не делает.
         """
         async with self._session_factory() as db:
+            # Регистрация не должна пройти между проверкой запрета и очисткой.
+            await db.execute(select(Session.id).where(Session.id == session_id).with_for_update())
+            doc = await db.scalar(
+                select(Document).where(Document.id == doc_id, Document.session_id == session_id)
+            )
+            if doc is not None:
+                if not doc.deletion_pending or doc.storage_key != storage_key:
+                    raise RuntimeError("Document deletion was not prepared for this storage key")
+                # Поддерживаем и служебно созданные pending-строки без маркера.
+                await self._record_deletion(db, doc)
             delete_stmt = delete(Document).where(
                 Document.id == doc_id,
                 Document.session_id == session_id,
@@ -263,3 +318,11 @@ class DocumentDAO:
             if remaining is not None:
                 raise RuntimeError("Document deletion was not prepared for this storage key")
             await db.commit()
+
+    @staticmethod
+    async def _record_deletion(db: AsyncSession, doc: Document) -> None:
+        await db.execute(
+            pg_insert(DocumentDeletion)
+            .values(storage_key=doc.storage_key, document_id=doc.id)
+            .on_conflict_do_nothing(index_elements=[DocumentDeletion.storage_key])
+        )

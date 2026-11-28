@@ -138,6 +138,21 @@ class Message(Base):
     run: Mapped["Run"] = relationship(back_populates="messages")
 
 
+class DocumentDeletion(Base):
+    """Устойчивый запрет повторной регистрации удалённого артефакта.
+
+    Нет FK на Document/Run/Session: очистка родителей не отменяет удаление.
+    """
+
+    __tablename__ = "document_deletions"
+
+    storage_key: Mapped[str] = mapped_column(String, primary_key=True)
+    document_id: Mapped[uuid.UUID] = mapped_column(nullable=False, unique=True)
+    accepted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (

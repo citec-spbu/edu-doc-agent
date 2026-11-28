@@ -172,7 +172,7 @@ SHA-256 вычисляется от полного идентификатора 
   - Для `LocalFileStorage` ключ вычисляется заранее и служебный `upload-reconciliation.json` с исходными идентификаторами и ключом сохраняется **до исходных байтов**. Аварийная остановка до записи маркера не оставляет исходного файла; остановка после записи байтов оставляет маркер для сверки. Даже если процесс не дошёл до DAO, обычный маркер с пустым SELECT остаётся `unresolved`: байты сохраняются, CLI возвращает `1`. Для других реализаций FileStorage маркер сохраняется после получения ключа от `save()`, до обращения к БД; он не виден как документ в API. При потере подтверждения COMMIT POST выполняет служебное чтение `get_document_for_reconciliation`, включая `deletion_pending = true`. Совпадение `session_id`, `doc_id` и `storage_key` подтверждает успех: POST возвращает `201 Created` с исходным `doc_id`, даже если конкурентный DELETE уже принят и публичное скачивание возвращает `404`. Пустой SELECT или недоступная БД не доказывают rollback: файл и маркер сохраняются, ответ → `503 Service Unavailable` с `doc_id` для сверки. После подтверждённого успеха API пытается удалить маркер; оставшийся после сбоя очистки маркер можно обработать локальной командой ниже.
   - POST разрешён при любом статусе `Run`, включая `queued`, `running` и `waiting_for_input`; в частности, пользователь может загрузить документ, запрошенный во время `waiting_for_input`.
 - **`GET /{session_id}/documents`** (`200 OK`, `DocumentListResponse`) — список метаданных доступных документов сессии в порядке загрузки, без строк с `deletion_pending = true` (`storage_key` в публичный ответ не попадает). В `DocumentResponse` (для `POST` и `GET`) входят поля `run_id` (`null` для загрузок пользователя) и `kind` (`"input"` для загрузок пользователя; `"check_protocol"` / `"corrected_document"` для выходных файлов запуска).
-- **`GET /{session_id}/documents/{doc_id}`** (`200 OK` / `404 Not Found`) — скачивание исходных байтов с каноническим `Content-Type`, `Content-Disposition: attachment` (ASCII-вариант `filename` и исходное UTF-8-имя в `filename*`) и `X-Content-Type-Options: nosniff`. OpenAPI объявляет ответ `200` для всех трёх MIME-типов с бинарной схемой (`type: string`, `format: binary`). Если запись есть в БД, а файл отсутствует в `FileStorage`, возвращает `500 Internal Server Error`.
+- **`GET /{session_id}/documents/{doc_id}`** (`200 OK` / `404 Not Found`) — скачивание сохранённых байтов входного или выходного документа с `Content-Disposition: attachment` (ASCII-вариант `filename` и исходное UTF-8-имя в `filename*`) и `X-Content-Type-Options: nosniff`. Для DOCX/XLSX/PDF `Content-Type` канонический по расширению; для остальных расширений используется `content_type` из БД, а при пустом значении — `application/octet-stream`. OpenAPI объявляет DOCX, XLSX, PDF, `text/markdown`, `application/json` и `application/octet-stream` с бинарной схемой (`type: string`, `format: binary`). Если запись есть в БД, а файл отсутствует в `FileStorage`, возвращает `500 Internal Server Error`.
 - **`DELETE /{session_id}/documents/{doc_id}`** (`204 No Content` / `404 Not Found` / `409 Conflict`) — принимает логическое удаление под блокировкой строки `Session` (`FOR UPDATE`): COMMIT `deletion_pending = true` — момент удаления документа из доступного пакета. После него новые запросы списка не включают документ, а скачивание возвращает `404 Not Found`, даже если исходный файл ещё физически существует. Файловые операции выполняются после завершения транзакции, без удержания блокировки `Session`.
   - Если конкурентное создание активного `Run` (`queued`, `running`, `waiting_for_input`) принято первым, новый DELETE существующего, ещё не удаляемого документа получает `409 Conflict`: `deletion_pending` не меняется, документ остаётся в списке и доступен для скачивания. Вставка Run и логическое удаление сериализуются конфликтующими блокировками одной строки `Session`.
   - Если DELETE принят первым, создание Run дожидается COMMIT логического удаления и затем может продолжиться. Документ уже исключён из доступного пакета; новый Run не отменяет принятого удаления. Завершение очистки и повтор DELETE для строки с `deletion_pending = true` разрешены независимо от последующего активного Run, включая `waiting_for_input`; повторной проверки Run перед физическим удалением метаданных нет. Отсутствующий в сессии документ даёт `404 Not Found`.
@@ -204,6 +204,33 @@ uv run --no-sync python -m edu_doc_agent.reconcile_uploads
 | DOCX | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` |
 | XLSX | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` |
 | PDF | `application/pdf` |
+
+Выходные протоколы Markdown и JSON регистрируются через `DocumentDAO` с
+`kind=check_protocol` и MIME-типом `text/markdown` или `application/json`.
+При скачивании Markdown ответ содержит `charset=utf-8`. Исправленный DOCX
+имеет `kind=corrected_document`; `derived_from` указывает на исходный документ.
+Список `/documents` возвращает `kind`, `run_id` и `derived_from` для обоих видов
+документов. Правила DELETE, включая запрет первого удаления при активном run,
+применяются и к выходным документам. Логически удалённые результаты сразу
+исчезают из `files` ответа соответствующего run.
+
+Регистрация доступного выходного документа идемпотентна по `(run_id, storage_key)`
+при совпадении метаданных; явный конфликт даёт `ValueError`. DELETE после успешной
+регистрации допустим. Принятое удаление запрещает повторную регистрацию навсегда:
+в той же транзакции с `deletion_pending` сохраняется свидетельство в
+`document_deletions` (`storage_key` — PK, исходный `document_id` — UNIQUE,
+`accepted_at` — время принятия, по умолчанию `now()`). Запрет проверяется и по ключу,
+и по ID, поэтому новый автоматически выбранный ID не позволяет восстановить старый
+ключ. Он сохраняется после удаления файла и активной строки `documents`, после
+перезапуска и очистки Run/Session; FK на эти объекты отсутствуют. Повтор даёт
+`ValueError`, публичные список/`files` и скачивание документ не возвращают.
+Логическое удаление, завершение очистки и регистрация соблюдают порядок блокировок
+Session → Document; файловый I/O остаётся вне транзакций. Завершённый DELETE
+возвращает `204`, удаляет активные метаданные, но не свидетельство запрета.
+Свидетельства не очищаются автоматически и не содержат содержимого документов.
+Миграция заполняет их для уже существующих `deletion_pending`-строк; ранее полностью
+удалённые строки восстановить из БД невозможно. Downgrade удаляет таблицу запретов
+и теряет эту защиту; повторный upgrade восстанавливает только текущие pending-строки.
 
 ## С4, уровень 3: Компоненты воркера
 
@@ -290,7 +317,7 @@ flowchart TB
 
 Запуск обработки: `POST /api/v1/sessions/{session_id}/process`.
 
-Запрос принимает JSON-тело `ProcessRequest`: `message` (обязательная непустая строка) и опциональный `action` (`"check" | "generate" | "qa" | null`).
+Запрос принимает JSON-тело `ProcessRequest`: `message` (обязательная непустая строка) и опциональный `action` (`"check" | "generate" | "qa" | null`). Краевые пробелы `message` удаляются перед сохранением в Run и Message. Отсутствующее поле, пустая/пробельная строка, NUL в сообщении и недопустимый action дают `422` без записи Run/Message и без enqueue. Отсутствующий action сохраняется как `null`.
 
 1. API в одной короткой транзакции гарантирует существование `Session` (идемпотентный upsert, два параллельных запроса не падают на первичном ключе), создаёт `Run` со статусом `queued` (сохраняя `input_message` и `action`) и записывает исходное сообщение пользователя в таблицу `messages` (`role='user'`, `sequence=0`).
 2. Только после commit API вызывает `ArqRedis.enqueue_job()` с `session_id`, `run_id` и `_job_id=str(run_id)`.
@@ -301,7 +328,7 @@ flowchart TB
 Ответы `POST /api/v1/sessions/{session_id}/process`:
 
 - **`202 Accepted`** — ARQ подтвердил постановку. Тело: `run_id`, `session_id`, `status=queued`. API не ждёт выполнения.
-- **`422 Unprocessable Entity`** — отсутствует тело запроса, пустое `message` или недопустимое значение `action`.
+- **`422 Unprocessable Entity`** — отсутствует тело/поле `message`, строка пуста после удаления краевых пробелов, содержит NUL или передан недопустимый `action`.
 - **`409 Conflict`** — в сессии уже есть активный run. Новый run не создаётся, в очередь ничего не ставится.
 - **`503 Service Unavailable`** — Redis недоступен, подтверждение не получено за 2 секунды либо `enqueue_job()` вернул `None`. ARQ возвращает `None` в том числе при `WatchError` после обрыва соединения, поэтому это не доказывает конфликт идентификатора. Исход записи в Redis неизвестен: задание могло сохраниться. API делает одну попытку на запрос и не повторяет её. Созданный run компенсируется в `failed` (с заполнением `error_message`), если ещё находится в `queued` исходного поколения 0.
 - **`500 Internal Server Error`** — непредвиденная ошибка при постановке. Run компенсируется так же.
@@ -310,10 +337,10 @@ flowchart TB
 
 - Читает данные из PostgreSQL через `SessionRunDAO`, `MessageDAO` и `DocumentDAO` строго по паре `(session_id, run_id)`, Redis не используется. Эндпоинт предназначен для поллинга со стороны UI.
 - **`200 OK`** — тело `RunStatusResponse`: `run_id`, `session_id`, `status` (`queued`, `running`, `waiting_for_input`, `completed`, `failed`, `cancelled`), `created_at`, `updated_at`, `question`, `reply`, `files`, `error_message`.
-  - `question` — структурированный вопрос из `runs.pending_question` при `status=waiting_for_input` (в остальных статусах `null`).
+  - `question` — структурированный вопрос из `runs.pending_question` при `status=waiting_for_input` (в остальных статусах `null`): `type` (`clarification`, `missing_data`, `confirmation`), `question`, `options` (по умолчанию `[]`), `change_id` (по умолчанию `null`). При отсутствии сохранённого вопроса — `null`.
   - `reply` — финальный ответ `assistant` данного `run_id` из `messages` при `status=completed` (иначе `null`).
-  - `files` — список выходных `DocumentResponse`, привязанных к `run_id`, при `status` в `{"waiting_for_input", "completed"}` (в остальных статусах `[]`).
-  - `error_message` — диагностическое сообщение из `runs.error_message` при `status=failed` (иначе `null`).
+  - `files` — список выходных `DocumentResponse` данной сессии и `run_id`, без `kind=input` и `deletion_pending=true`, при `status` в `{"waiting_for_input", "completed"}` (в остальных статусах `[]`).
+  - `error_message` — безопасное сообщение из `runs.error_message` при `status=failed` (иначе `null`). Обработчики ошибок сохраняют фиксированный публичный текст, без стектрейса, DSN, токенов или сырого ответа LLM; GET возвращает сохранённое значение, поэтому вызывающий DAO код обязан соблюдать этот контракт.
 - `updated_at` — время последнего перехода в статус. Heartbeat, подтверждение доставки и обход очереди сохраняют его. Служебные поля восстановления (`reconcile_*`, `last_queue_check_at`) и `resume_seq` не входят в HTTP-ответ.
 - **`404 Not Found`** — run не существует либо принадлежит другой сессии.
 
