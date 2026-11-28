@@ -353,6 +353,8 @@ async def list_sessions(
             SessionSummaryResponse(
                 session_id=item.session_id,
                 status=item.status,
+                title=item.title,
+                description=item.description,
                 created_at=item.created_at,
                 updated_at=item.updated_at,
                 last_run_status=item.last_run_status,
@@ -393,8 +395,10 @@ async def get_session_snapshot(
     return SessionSnapshotResponse(
         session_id=snapshot.session.id,
         status=snapshot.session.status,
+        title=snapshot.session.title,
+        description=snapshot.session.description,
         created_at=snapshot.session.created_at,
-        updated_at=snapshot.session.updated_at,
+        updated_at=snapshot.updated_at,
         active_run=_to_run_response(snapshot.active_run),
         last_run=_to_run_response(snapshot.last_run),
         messages=[MessageResponse.model_validate(msg) for msg in snapshot.messages],

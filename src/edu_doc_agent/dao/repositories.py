@@ -45,9 +45,10 @@ class SessionSummary:
 
 @dataclass(frozen=True)
 class SessionSnapshot:
-    """Полный консистентный снимок сессии из одной read-only транзакции."""
+    """Полный консистентный снимок сессии из одной REPEATABLE READ транзакции."""
 
     session: Session
+    updated_at: datetime
     active_run: Run | None
     last_run: Run | None
     messages: list[Message]
@@ -613,8 +614,10 @@ class SessionRunDAO:
             select(
                 Session.id,
                 Session.status,
+                Session.title,
+                Session.description,
                 Session.created_at,
-                Session.updated_at,
+                last_activity.label("last_activity"),
                 latest_run_sq.c.run_status,
                 func.coalesce(doc_stats_sq.c.documents_count, 0).label("documents_count"),
             )
@@ -636,8 +639,10 @@ class SessionRunDAO:
                 SessionSummary(
                     session_id=row.id,
                     status=row.status,
+                    title=row.title,
+                    description=row.description,
                     created_at=row.created_at,
-                    updated_at=row.updated_at,
+                    updated_at=row.last_activity,
                     last_run_status=row.run_status,
                     documents_count=int(row.documents_count),
                 )
@@ -650,7 +655,7 @@ class SessionRunDAO:
         role_order = case((Message.role == "user", 0), else_=1)
 
         async with self._session_factory() as db:
-            await db.execute(text("SET TRANSACTION READ ONLY"))
+            await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
 
             session = await db.scalar(select(Session).where(Session.id == session_id))
             if session is None:
@@ -693,8 +698,17 @@ class SessionRunDAO:
             )
             documents = list(documents_result.scalars().all())
 
+            activity_timestamps = [session.updated_at]
+            if target_run is not None:
+                activity_timestamps.append(target_run.updated_at)
+            if documents:
+                activity_timestamps.append(max(doc.created_at for doc in documents))
+            if messages:
+                activity_timestamps.append(max(msg.created_at for msg in messages))
+
             return SessionSnapshot(
                 session=session,
+                updated_at=max(activity_timestamps),
                 active_run=active_run,
                 last_run=last_run,
                 messages=messages,
