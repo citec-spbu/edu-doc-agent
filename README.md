@@ -63,7 +63,7 @@ curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process \
 ```
 
 Поле message обязательно; при необходимости можно передать опциональный action
-("check", "generate" или "qa"). Ожидается 202 Accepted с run_id,session_id и status: queued. В терминале worker должно появиться сообщение
+("check", "generate" или "qa"). Ожидается 202 Accepted с run_id, session_id и status: queued. В терминале worker должно появиться сообщение
 о завершении с тем же run_id. Сейчас выполняется задача-заглушка; это проверка
 связки API → Redis → worker.
 
