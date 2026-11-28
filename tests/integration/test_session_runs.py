@@ -15,9 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from edu_doc_agent.api import router
-from edu_doc_agent.api.dependencies import get_arq_pool, get_session_run_dao
+from edu_doc_agent.api.dependencies import (
+    get_arq_pool,
+    get_document_dao,
+    get_message_dao,
+    get_session_run_dao,
+)
 from edu_doc_agent.config import MAX_RUN_STALE_SECONDS, Settings
-from edu_doc_agent.dao import Run, Session, SessionRunDAO
+from edu_doc_agent.dao import DocumentDAO, MessageDAO, Run, Session, SessionRunDAO
 from edu_doc_agent.main import app
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
 
@@ -47,6 +52,10 @@ def runs_api(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> httpx.AsyncClient:
+    message_dao = MessageDAO(run_sessions)
+    document_dao = DocumentDAO(run_sessions)
+    monkeypatch.setitem(app.dependency_overrides, get_message_dao, lambda: message_dao)
+    monkeypatch.setitem(app.dependency_overrides, get_document_dao, lambda: document_dao)
     monkeypatch.setitem(app.dependency_overrides, get_session_run_dao, lambda: run_dao)
     app.state.redis_pool = redis_pool
     return httpx.AsyncClient(
