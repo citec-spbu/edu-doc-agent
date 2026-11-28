@@ -105,7 +105,9 @@ def plan(*entries: PlanEntry, gia: float = 9) -> CurriculumPlan:
     )
 
 
-def entry(name: str, code: str, credits: float, competences: list[str], **kw: Any) -> PlanEntry:
+def entry(
+    name: str, code: str, credits: float | None, competences: list[str], **kw: Any
+) -> PlanEntry:
     return PlanEntry(
         block=kw.pop("block", "Блок.1.дисц"),
         code=code,

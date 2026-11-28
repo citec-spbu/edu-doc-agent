@@ -140,3 +140,35 @@ def test_multiline_text_and_already_applied_value() -> None:
     ]
     assert fixed.tables[0].rows[0].cells[0].text == "УК-1 способен"
     assert result.manual == []
+
+
+def profiles_docx() -> bytes:
+    """Одинаковые строки трудоёмкости в двух профилях."""
+    doc = Document()
+    table = doc.add_table(rows=0, cols=3)
+    for profile in ("СТАНДАРТ", "ТОП"):
+        table.add_row().cells[0].text = profile
+        cells = table.add_row().cells
+        cells[0].text, cells[1].text, cells[2].text = "Лекции", "34", "45"
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+def test_same_row_in_two_profiles_is_patched_by_its_position() -> None:
+    quote = "| Лекции | 34 | 45 |"
+    second = Patch("workload_table/3/lectures", "set", 34, 33, quote, occurrence=(1, 2))
+
+    result = patch_docx(profiles_docx(), [second])
+
+    rows = [[c.text for c in r.cells] for r in Document(io.BytesIO(result.content)).tables[0].rows]
+    assert [r[1] for r in rows if r[0] == "Лекции"] == ["34", "33"]  # изменён ТОП
+    # место строки неизвестно или не совпадает с документом — правка вручную, а не первая строка
+    for occurrence in (None, (1, 3)):
+        unknown = Patch("workload_table/3/lectures", "set", 34, 33, quote, occurrence=occurrence)
+        result = patch_docx(profiles_docx(), [unknown])
+        assert result.applied == []
+        assert result.manual == [
+            "workload_table/3/lectures: место значения неоднозначно: одинаковых строк в "
+            "документе — 2"
+        ]

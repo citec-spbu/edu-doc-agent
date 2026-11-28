@@ -141,7 +141,7 @@ def test_repository_rules_load_and_use_known_checks() -> None:
 SRC = SourceRef(file="plan.md", line=1)
 
 
-def entry(code: str, credits: float, competences: list[str], **kw) -> PlanEntry:
+def entry(code: str, credits: float | None, competences: list[str], **kw) -> PlanEntry:
     return PlanEntry(
         name=kw.pop("name", "Физика"),
         code=code,
@@ -171,6 +171,40 @@ def test_credits_match_plan_per_profile() -> None:
     outcome = credits_match_plan(course_docs(rpd(credits=5), entry("1", 4, [])))
     assert outcome.message == "в РПД 5 з.е., в учебном плане 4 з.е."
     assert credits_match_plan(CourseDocuments(course, None, ())).message == "нет учебного плана"
+
+
+def test_alternative_trajectories_are_not_summed() -> None:
+    course = rpd(credits=1, competences=["УК-4"])
+    unit = course_docs(
+        course,
+        entry("700000", 1, ["УК-4"], semester=1, trajectory="Траектория 1 (0-B2)"),
+        entry("700000", 1, ["УК-4"], semester=1, trajectory="Траектория 2 (B2-C1)"),
+    )
+
+    assert credits_match_plan(unit).status == "passed"
+    assert competences_match_plan(unit).status == "passed"
+    # общая строка без траектории входит в каждую траекторию
+    shared = course_docs(
+        rpd(credits=2),
+        entry("700000", 1, [], semester=1),
+        entry("700000", 1, [], semester=2, trajectory="Траектория 1"),
+        entry("700000", 2, [], semester=2, trajectory="Траектория 2"),
+    )
+    assert credits_match_plan(shared).status == "passed"
+    outcome = credits_match_plan(course_docs(rpd(credits=4), *shared.plan_entries))
+    assert outcome.message == (
+        "в РПД 4 з.е., в учебном плане Траектория 1: 2 з.е.; Траектория 2: 3 з.е."
+    )
+
+
+def test_unknown_plan_credits_are_not_zero() -> None:
+    unit = course_docs(rpd(credits=2), entry("1", None, [], semester=3))
+
+    outcome = credits_match_plan(unit)
+
+    assert outcome.status == "not_checked"
+    assert outcome.message == "в учебном плане не прочитаны з.е. дисциплины (семестр 3)"
+    assert credits_match_plan(course_docs(rpd(credits=0), entry("1", 0, []))).status == "passed"
 
 
 def test_competences_match_closest_profile() -> None:

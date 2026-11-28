@@ -32,6 +32,10 @@ class Patch:
     new: Any
     quote: str | None  # фрагмент документа со значением
     reason: str | None = None  # правка не переносится: почему её вносить вручную
+    # какая по счёту из одинаковых строк текста документа (с 0) и сколько их: одинаковые
+    # строки бывают в разных профилях, первое совпадение — не обязательно нужное
+    occurrence: tuple[int, int] | None = None
+    line: int | None = None  # строка цитаты в тексте документа (`SourceRef.line`)
 
 
 @dataclass
@@ -101,21 +105,36 @@ def _row_cells(quote: str) -> list[str] | None:
     return [normalize(c) for c in quote.strip().strip("|").split("|")]
 
 
-def _find_row(doc, cells: list[str]) -> _Row | None:
+def _find_rows(doc, cells: list[str]) -> list[_Row]:
     want = [c for c in cells if c]
-    for table in _tables(doc):
-        for row in table.rows:
-            have = [normalize(c.text) for c in _cells(row)]
-            if [c for c in have if c] == want:
-                return row
-    return None
+    return [
+        row
+        for table in _tables(doc)
+        for row in table.rows
+        if [c for c in (normalize(c.text) for c in _cells(row)) if c] == want
+    ]
 
 
-def _find_paragraph(doc, quote: str) -> Paragraph | None:
+def _find_paragraphs(doc, quote: str) -> list[Paragraph]:
+    """Абзацы с цитатой: совпадающие целиком, а если таких нет — содержащие её."""
     needle = normalize(quote.strip().strip("|"))
     if not needle:
-        return None
-    return next((p for p in _paragraphs(doc) if needle in normalize(p.text)), None)
+        return []
+    paragraphs = list(_paragraphs(doc))
+    exact = [p for p in paragraphs if normalize(p.text) == needle]
+    return exact or [p for p in paragraphs if needle in normalize(p.text)]
+
+
+def _choose[T](places: list[T], occurrence: tuple[int, int] | None) -> T | str:
+    """Место правки среди совпадений цитаты: единственное или то, что по счёту совпадает с
+    местом строки в тексте документа. Иначе — причина внести вручную, а не первое попавшееся."""
+    if len(places) == 1:
+        return places[0]
+    if not places:
+        return "место значения в документе не найдено"
+    if occurrence is not None and occurrence[1] == len(places):
+        return places[occurrence[0]]
+    return f"место значения неоднозначно: одинаковых строк в документе — {len(places)}"
 
 
 def _replace(paragraph: Paragraph, old: str, new: str) -> bool:
@@ -156,14 +175,15 @@ def _lines(text: str) -> list[str]:
     return [normalize(line) for line in text.splitlines() if line.strip()]
 
 
-def _find_block(doc, text: str) -> list[Paragraph] | None:
+def _find_blocks(doc, text: str) -> list[list[Paragraph]]:
     """Подряд идущие абзацы, которые в точности составляют многострочный текст (раздел целей)."""
     lines = _lines(text)
     body = [p for p in doc.paragraphs if p.text.strip()]
-    for i in range(len(body) - len(lines) + 1):
-        if [normalize(p.text) for p in body[i : i + len(lines)]] == lines:
-            return body[i : i + len(lines)]
-    return None
+    return [
+        body[i : i + len(lines)]
+        for i in range(len(body) - len(lines) + 1)
+        if [normalize(p.text) for p in body[i : i + len(lines)]] == lines
+    ]
 
 
 def _locate(doc, patch: Patch) -> _Row | Paragraph | list[Paragraph] | str:
@@ -171,15 +191,19 @@ def _locate(doc, patch: Patch) -> _Row | Paragraph | list[Paragraph] | str:
     if patch.reason:
         return patch.reason
     if patch.op == "set" and isinstance(patch.old, str) and len(_lines(patch.old)) > 1:
-        block = _find_block(doc, patch.old)
-        return block or "многострочный текст в документе не совпадает с данными: замените вручную"
+        blocks = _find_blocks(doc, patch.old)
+        if not blocks:
+            return "многострочный текст в документе не совпадает с данными: замените вручную"
+        return blocks[0] if len(blocks) == 1 else "многострочный текст встречается несколько раз"
     if patch.op == "append":
         return "новый элемент добавляется вручную: место в документе не определено"
     if not patch.quote:
         return "в данных нет места значения в документе"
     cells = _row_cells(patch.quote)
-    place = (_find_row(doc, cells) if cells else None) or _find_paragraph(doc, patch.quote)
-    return place if place is not None else "место значения в документе не найдено"
+    rows = _find_rows(doc, cells) if cells else []
+    if rows:
+        return _choose(rows, patch.occurrence)
+    return _choose(_find_paragraphs(doc, patch.quote), patch.occurrence)
 
 
 def _write_block(block: list[Paragraph], text: str) -> None:

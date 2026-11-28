@@ -15,6 +15,7 @@ from typing import Any
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel
 
+from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.curriculum import CurriculumPlan, PlanEntry
 from edu_doc_agent.extraction.llm_extract import normalize
 from edu_doc_agent.extraction.matrix import CompetenceMatrix, MatrixRow
@@ -33,7 +34,16 @@ MAX_PLAN_ENTRIES = 80
 MAX_COURSE_DATA = 9_000
 
 
-_PLAN_ROW = ("name", "block", "credits", "semester", "profile", "control", "competences")
+_PLAN_ROW = (
+    "name",
+    "block",
+    "credits",
+    "semester",
+    "profile",
+    "trajectory",
+    "control",
+    "competences",
+)
 _MATRIX_ROW = ("discipline", "semester", "credits", "profile", "competences")
 
 
@@ -341,7 +351,10 @@ class SessionTools:
         return {
             "course_id": plan_id,
             "found": len(rows),
-            "credits_total": sum(e.credits or 0 for e in rows),
+            # None — у части строк з.е. не прочитаны; траектории — альтернативы, не сумма
+            "credits_total": None
+            if any(e.credits is None for e in rows)
+            else sum(e.credits or 0 for e in rows),
             "entries": [_row(e, _PLAN_ROW) for e in rows[:MAX_PLAN_ENTRIES]],
             **(
                 {"note": f"показаны первые {MAX_PLAN_ENTRIES}: уточните фильтр"}
@@ -357,15 +370,15 @@ class SessionTools:
         profile: str | None = None,
     ) -> dict[str, Any]:
         """Строки матрицы компетенций: дисциплина, семестр, з.е., профиль и формируемые
-        компетенции. Фильтры — часть названия дисциплины, код компетенции (полностью, точно),
+        компетенции. Фильтры — часть названия дисциплины, код компетенции (полностью),
         часть названия профиля. Без фильтров — число дисциплин по каждой компетенции."""
         matrix_id, matrix = await self._latest(CompetenceMatrix, "матрица компетенций не загружена")
-        code = competence and normalize(competence).replace(" ", "")
+        code = competence and canonical_code(competence)  # «ПКП-2-ППК-Р2» = «ПКП-ППК-Р2»
         rows = [
             r
             for r in matrix.rows
             if (discipline is None or normalize(discipline) in normalize(r.discipline))
-            and (code is None or code in {normalize(c).replace(" ", "") for c in r.competences})
+            and (code is None or code in {canonical_code(c) for c in r.competences})
             and (profile is None or normalize(profile) in normalize(r.profile or ""))
         ]
         result: dict[str, Any] = {"course_id": matrix_id, "found": len(rows)}

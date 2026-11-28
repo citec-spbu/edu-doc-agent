@@ -1,9 +1,9 @@
 """Парсер + извлечение (ADR-0003, шаг 2): файл сессии → данные документа в хранилище.
 
 Файл читается из FileStorage по `storage_key` из Documents API. Тип документа определяется по
-титулу, затем данные извлекает модуль `extraction/` (ADR-0002): РПД и РПП, учебный план,
-общая характеристика, ЦКМВ, матрица компетенций. Парсинг и извлечение синхронные и тяжёлые,
-поэтому идут в отдельном потоке.
+титулу, затем данные извлекает модуль `extraction/` (ADR-0002): РПД и РПП, учебный план (DOCX
+или XLSX), общая характеристика, ЦКМВ, матрица компетенций (XLSX). Парсинг и извлечение
+синхронные и тяжёлые, поэтому идут в отдельном потоке.
 """
 
 import asyncio
@@ -82,13 +82,17 @@ class ExtractionIngestor:
         )
 
     def _extract(self, path: Path, file: str, suffix: str):
-        if suffix == ".xlsx":
+        if suffix == ".xlsx":  # матрица компетенций или учебный план
             matrix = extract_matrix(path, file=file)
-            if not matrix.rows:
+            if matrix.rows:
+                return "matrix", matrix, ""
+            parsed = parse_document(path)
+            plan = extract_plan(parsed, file=file)  # геометрия и координаты ячеек XLSX
+            if not plan.entries:
                 raise UnknownDocumentError(
-                    f"{file}: из XLSX поддерживается только матрица компетенций"
+                    f"{file}: из XLSX поддерживаются матрица компетенций и учебный план"
                 )
-            return "matrix", matrix, ""
+            return "plan", plan, parsed.to_markdown()
         # Markdown — уже разобранный документ (так хранятся тестовые документы)
         parsed = None if suffix == ".md" else parse_document(path)
         text = parsed.to_markdown() if parsed else path.read_text(encoding="utf-8")

@@ -113,9 +113,11 @@ def program_context(unit: Unit, program: ProgramDocuments | None) -> str:
     if not entries:
         return "\n".join([*lines, "Дисциплины нет в учебном плане (по коду и названию)."])
     for e in entries:
+        credits = "з.е. не указаны" if e.credits is None else f"{e.credits:g} з.е."
         lines.append(
-            f"Учебный план: {e.name}, семестр {e.semester}, {e.credits:g} з.е., "
+            f"Учебный план: {e.name}, семестр {e.semester}, {credits}, "
             f"профиль {e.profile or 'общий'}"
+            + (f", траектория {e.trajectory}" if e.trajectory else "")
         )
     names = {canonical_code(c.code): c.name for c in plan.competences}
     ckmv = {canonical_code(c.code): c for c in program.ckmv.competences} if program.ckmv else {}

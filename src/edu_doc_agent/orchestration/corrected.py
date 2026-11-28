@@ -122,13 +122,22 @@ def _patches(document: StoredDocument, edit: ChangeEdit) -> list[Patch]:
     изменившихся полей элемента: в документе меняется код, а не вся строка."""
     source = source_for(document.data, edit.path)
     quote = source.quote if source else None
+    place = {"occurrence": _occurrence(document.text, source), "line": source and source.line}
     if edit.op == "set" and isinstance(edit.old, dict) and isinstance(edit.new, dict):
         return [
-            Patch(f"{edit.path}/{key}", "set", edit.old.get(key), value, quote)
+            Patch(f"{edit.path}/{key}", "set", edit.old.get(key), value, quote, **place)
             for key, value in edit.new.items()
             if key != "source" and edit.old.get(key) != value and not isinstance(value, dict | list)
         ]
-    return [Patch(edit.path, edit.op, edit.old, edit.new, quote)]
+    return [Patch(edit.path, edit.op, edit.old, edit.new, quote, **place)]
+
+
+def _occurrence(text: str, source: SourceRef | None) -> tuple[int, int] | None:
+    """Какая по счёту строка с цитатой источника в тексте документа и сколько таких строк."""
+    if source is None or source.line is None or not source.quote:
+        return None
+    same = [i for i, line in enumerate(text.splitlines(), start=1) if line == source.quote]
+    return (same.index(source.line), len(same)) if source.line in same else None
 
 
 def _synced(document: StoredDocument, patches: list[Patch], applied: list[str]) -> StoredDocument:
@@ -141,29 +150,36 @@ def _synced(document: StoredDocument, patches: list[Patch], applied: list[str]) 
             continue
         if not patch.quote:
             continue
-        new = patched_quote(patch)
-        if patch.op == "remove":
-            text = text.replace(patch.quote + "\n", "", 1).replace(patch.quote, "", 1)
-        elif new is not None:
-            text = text.replace(patch.quote, new, 1)
-            _requote(document.data, patch.quote, new)
+        new = "" if patch.op == "remove" else patched_quote(patch)
+        if new is not None:  # удалённая строка остаётся пустой: номера строк не сдвигаются
+            text = _replace_line(text, patch.quote, new, patch.line)
+            _requote(document.data, patch.quote, new, patch.line)
     return replace(document, text=text)
 
 
-def _requote(value: object, old: str, new: str) -> None:
-    """Цитата `old` во всех ссылках на источник данных документа → `new`."""
+def _replace_line(text: str, old: str, new: str, line: int | None) -> str:
+    lines = text.split("\n")
+    if line is not None and 0 < line <= len(lines) and lines[line - 1] == old:
+        lines[line - 1] = new
+        return "\n".join(lines)
+    return text.replace(old, new, 1)
+
+
+def _requote(value: object, old: str, new: str, line: int | None) -> None:
+    """Цитата `old` в ссылках на источник с той же строкой текста → `new`: у одинаковой
+    строки другого профиля цитата остаётся."""
     if isinstance(value, SourceRef):
-        if value.quote == old:
+        if value.quote == old and (line is None or value.line in (None, line)):
             value.quote = new
     elif isinstance(value, BaseModel):
         for name in type(value).model_fields:
-            _requote(getattr(value, name), old, new)
+            _requote(getattr(value, name), old, new, line)
     elif isinstance(value, dict):
         for item in value.values():
-            _requote(item, old, new)
+            _requote(item, old, new, line)
     elif isinstance(value, list | tuple):
         for item in value:
-            _requote(item, old, new)
+            _requote(item, old, new, line)
 
 
 async def _current_file(deps: GraphDeps, document: StoredDocument) -> bytes | None:

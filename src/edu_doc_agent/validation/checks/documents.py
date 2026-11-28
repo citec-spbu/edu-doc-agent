@@ -1,7 +1,5 @@
 """Сверка РПД с учебным планом (`applies_to: documents`)."""
 
-from collections import defaultdict
-
 from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.curriculum import PlanEntry
 from edu_doc_agent.validation.checks import (
@@ -28,30 +26,35 @@ def _entries(unit: CourseDocuments) -> tuple[PlanEntry, ...] | CheckOutcome:
     return unit.plan_entries
 
 
-def _by_profile(entries: tuple[PlanEntry, ...]) -> dict[str, list[PlanEntry]]:
-    """Строки плана по профилю: общие строки (без профиля) входят в каждый профиль."""
-    common = [e for e in entries if e.profile is None]
-    profiles: dict[str, list[PlanEntry]] = defaultdict(list)
-    for e in entries:
-        if e.profile is not None:
-            profiles[e.profile].append(e)
-    if not profiles:
-        return {"": common}
-    return {p: common + rows for p, rows in profiles.items()}
+def _variants(entries: tuple[PlanEntry, ...]) -> dict[str, list[PlanEntry]]:
+    """Строки плана по вариантам освоения: профиль и альтернативная траектория. Строки без
+    профиля входят в каждый профиль, строки без траектории — в каждую траекторию профиля."""
+    profiles = list(dict.fromkeys(e.profile for e in entries if e.profile is not None))
+    variants: dict[str, list[PlanEntry]] = {}
+    for profile in profiles or [None]:
+        rows = [e for e in entries if e.profile in (None, profile)]
+        trajectories = list(dict.fromkeys(e.trajectory for e in rows if e.trajectory is not None))
+        for trajectory in trajectories or [None]:
+            key = ", ".join(x for x in (profile, trajectory) if x)
+            variants[key] = [e for e in rows if e.trajectory in (None, trajectory)]
+    return variants
 
 
 @register("credits_match_plan", fields=("credits",))
 def credits_match_plan(unit: CourseDocuments) -> CheckOutcome:
-    """З.е. дисциплины в РПД равны сумме з.е. по семестрам в учебном плане (хотя бы для одного
-    профиля, если дисциплина есть в нескольких)."""
+    """З.е. дисциплины в РПД равны сумме з.е. по семестрам в учебном плане хотя бы для одного
+    варианта освоения (профиля, траектории), если их несколько."""
     entries = _entries(unit)
     if isinstance(entries, CheckOutcome):
         return entries
     if unit.course.credits is None:
         return not_checked("не удалось прочитать трудоёмкость дисциплины в з.е.")
-    sums = {
-        profile: sum(e.credits or 0 for e in rows) for profile, rows in _by_profile(entries).items()
-    }
+    variants = _variants(entries)
+    if unknown := [e for rows in variants.values() for e in rows if e.credits is None]:
+        semesters = ", ".join(str(e.semester) for e in unknown if e.semester is not None)
+        where = f" (семестр {semesters})" if semesters else ""
+        return not_checked(f"в учебном плане не прочитаны з.е. дисциплины{where}")
+    sums = {profile: sum(e.credits or 0 for e in rows) for profile, rows in variants.items()}
     if any(abs(total - unit.course.credits) <= _EPS for total in sums.values()):
         return passed()
     in_plan = "; ".join(
@@ -68,7 +71,8 @@ def credits_match_plan(unit: CourseDocuments) -> CheckOutcome:
 def competences_match_plan(unit: CourseDocuments) -> CheckOutcome:
     """Компетенции дисциплины в РПД совпадают с компетенциями её строк в учебном плане.
 
-    Если дисциплина есть в нескольких профилях, РПД сравнивается с ближайшим профилем."""
+    Если у дисциплины несколько вариантов освоения (профилей, траекторий), РПД сравнивается
+    с ближайшим."""
     entries = _entries(unit)
     if isinstance(entries, CheckOutcome):
         return entries
@@ -76,7 +80,7 @@ def competences_match_plan(unit: CourseDocuments) -> CheckOutcome:
         return not_checked("не удалось прочитать компетенции дисциплины")
     in_rpd = {canonical_code(c.code): c for c in unit.course.competences}
     candidates = []
-    for profile, rows in _by_profile(entries).items():
+    for profile, rows in _variants(entries).items():
         in_plan = {canonical_code(code) for e in rows for code in e.competences}
         if in_plan:
             only_rpd = sorted(set(in_rpd) - in_plan)

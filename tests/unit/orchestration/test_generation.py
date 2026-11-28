@@ -17,6 +17,7 @@ from graph_helpers import (
     inputs,
     make_graph,
     plan,
+    row,
     rpd,
     run,
 )
@@ -802,3 +803,27 @@ def test_whole_list_edit_is_checked_per_element() -> None:
     # текст элемента — из ответа пользователя
     answered = [{**outcomes[0], "text": "Цель — изучить физику."}]
     assert _problems("learning_outcomes", answered, old=outcomes, answer="q3") == []
+
+
+def test_same_quote_in_two_profiles_edits_only_its_row() -> None:
+    from edu_doc_agent.orchestration.corrected import _synced
+
+    text = "| СТАНДАРТ |\n| 1 | 34 | 45 |\n| ТОП |\n| 1 | 34 | 45 |"
+    course = rpd(workload_table=[row(1, 2, 34, 45), row(1, 2, 34, 45)])
+    for item, line in zip(course.workload_table, (2, 4), strict=True):
+        item.source = SourceRef(file="a.docx", line=line, quote="| 1 | 34 | 45 |")
+    doc = StoredDocument("d1", "s1", "rpd", course, "a.docx", text=text)
+    edit = ChangeEdit(
+        document_id="d1",
+        path="workload_table/1/contact_hours/лекции",
+        old=34,
+        new=33,
+    )
+
+    (patch,) = _patches(doc, edit)
+    synced = _synced(doc, [patch], [patch.label])
+
+    assert (patch.occurrence, patch.line) == ((1, 2), 4)
+    assert synced.text == "| СТАНДАРТ |\n| 1 | 34 | 45 |\n| ТОП |\n| 1 | 33 | 45 |"
+    quotes = [r.source.quote for r in synced.data.workload_table]
+    assert quotes == ["| 1 | 34 | 45 |", "| 1 | 33 | 45 |"]

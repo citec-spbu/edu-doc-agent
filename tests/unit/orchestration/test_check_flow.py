@@ -252,6 +252,20 @@ def test_checker_gets_program_context(llm_rules: Path) -> None:
     assert "Компетенции, закреплённые за дисциплиной в учебном плане:\n- УК-1" in request
 
 
+def test_unknown_plan_credits_do_not_block_llm_rules(llm_rules: Path) -> None:
+    course = rpd(title="Физика", goals=GOALS, discipline_code="001863")
+    curriculum = plan(entry("Физика", "001863", None, ["УК-1"], semester=3), gia=6)
+    models = Models(checker=[answer(True)])
+    graph, _ = make_graph(
+        models, {"a.md": ("rpd", course), "plan.md": ("plan", curriculum)}, rules_dir=llm_rules
+    )
+
+    check(graph, "r1", ["a.md", "plan.md"])
+
+    request = models.calls("checker")[0][1].content
+    assert "Учебный план: Физика, семестр 3, з.е. не указаны" in request
+
+
 def test_checker_without_valid_quotes_is_not_checked(llm_rules: Path) -> None:
     models = Models(checker=[answer(False, "выдумка") for _ in range(5)])
 

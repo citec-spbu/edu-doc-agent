@@ -147,6 +147,11 @@ def test_matrix_rows_filtered(stores: SessionStores) -> None:
     assert physics["rows"][0]["competences"] == ["УК-1", "УНК-03"]
     totals = asyncio.run(t.get_matrix_rows())
     assert totals["disciplines_per_competence"] == {"ТОП": {"УК-1": 1, "УК-8": 1}}
+    # код в записи учебного плана находит строку матрицы с другой записью того же кода
+    matrix.rows.append(matrix_row(3, "Нейросети", ["ПКП-2-ППК-Р2"]))
+    asyncio.run(stores.save_document(StoredDocument("m1", "s1", "matrix", matrix, "m.xlsx")))
+    found = asyncio.run(tools(stores).get_matrix_rows(competence="ПКП-ППК-Р2"))
+    assert [r["competences"] for r in found["rows"]] == [["ПКП-2-ППК-Р2"]]
 
 
 def test_course_lists_filtered_and_paged(
@@ -205,3 +210,33 @@ def test_ingest_reads_document_from_storage(tmp_path) -> None:
     assert document.filename == name
     assert document.data.title == "Синтетическая дисциплина"
     assert document.text.startswith("### Университет")
+
+
+def test_ingest_routes_xlsx_plan_and_matrix(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    from edu_doc_agent.extraction.md_utils import parse_tables
+    from tests.fixtures.curriculum_plan import PLAN
+
+    wb = Workbook()
+    sheet = wb.active
+    sheet.append(["Учебный план"])
+    for table in parse_tables(PLAN):
+        sheet.append([])
+        if table.section:
+            sheet.append([table.section])
+        for row in table.rows:
+            sheet.append(row)
+    path = tmp_path / "plan.xlsx"
+    wb.save(path)
+    storage = LocalFileStorage(tmp_path / "storage")
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="p1", filename="План.xlsx", content=path.read_bytes())
+    )
+    file = {"document_id": "p1", "storage_key": key, "filename": "План.xlsx"}
+
+    document = asyncio.run(ExtractionIngestor(storage).ingest("s1", file))
+
+    assert document.doc_type == "plan"
+    assert document.data.entries
+    assert document.text.startswith("# ")  # текст для цитат и поиска — Markdown листа
