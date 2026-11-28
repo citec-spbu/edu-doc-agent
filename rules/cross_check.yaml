@@ -78,7 +78,7 @@
   fixable: false  # смысловое замечание: исправляет человек, автоправка не нужна
 
 - id: cross-check-competences-covered
-  title: Каждую компетенцию программы формирует хотя бы одна строка учебного плана
+  title: Каждую компетенцию программы формирует хотя бы одна строка плана в каждом профиле
   rule_set: cross_check
   applies_to: program
   doc_kinds: [curriculum]
@@ -86,6 +86,56 @@
   check: competences_covered
   severity: error
   fixable: true
+
+- id: cross-check-rpd-covers-plan
+  title: Для каждой дисциплины и практики учебного плана загружена РПД или РПП
+  rule_set: cross_check
+  applies_to: program
+  doc_kinds: [curriculum, discipline, practice]
+  method: code
+  check: rpd_covers_plan
+  severity: error
+  fixable: false
+
+- id: cross-check-assessment-links
+  title: Оценочные средства заполнены и связаны с существующими компетенциями и индикаторами
+  rule_set: cross_check
+  applies_to: course
+  doc_kinds: [discipline, practice]
+  method: code
+  check: assessment_links_valid
+  severity: error
+  fixable: false
+
+- id: cross-check-assessment-coverage
+  title: Все компетенции и индикаторы РПД обеспечены оценочными средствами
+  rule_set: cross_check
+  applies_to: course
+  doc_kinds: [discipline, practice]
+  method: code
+  check: assessment_coverage
+  severity: error
+  fixable: false
+
+- id: cross-check-assessments-vs-outcomes
+  title: Оценочные материалы соответствуют связанным с ними результатам обучения
+  rule_set: cross_check
+  applies_to: course
+  doc_kinds: [discipline, practice]
+  method: llm
+  criterion: >-
+    По таблице оценочных средств (assessments) установи, какие вопросы, задания и примеры
+    из control_materials проверяют каждую связанную компетенцию или индикатор и относящиеся
+    к ним learning_outcomes. Проверяй только связи, для которых в переданных данных можно
+    однозначно найти соответствующие материалы. Нарушение — связанное задание явно
+    проверяет другую область знаний или требует действие, не относящееся ни к одному
+    связанному результату обучения. Не считай отсутствие извлечённого текста отдельного
+    задания доказательством нарушения и не требуй уникальных заданий для разных компетенций.
+    Коды ссылок, пустые строки и структурное покрытие проверяют правила code, их замечания
+    не дублируй. При нарушении приведи цитаты результата обучения и несоответствующего задания.
+  fields: [competences, learning_outcomes, assessments, control_materials]
+  severity: warning
+  fixable: false
 
 - id: cross-check-matrix-vs-plan
   title: Компетенции дисциплин совпадают в матрице компетенций и учебном плане
@@ -96,6 +146,16 @@
   check: matrix_matches_plan
   severity: error
   fixable: true
+
+- id: cross-check-matrix-covers-plan
+  title: Все строки учебного плана представлены в матрице компетенций
+  rule_set: cross_check
+  applies_to: program
+  doc_kinds: [curriculum, matrix]
+  method: code
+  check: matrix_covers_plan
+  severity: error
+  fixable: false
 
 - id: cross-check-duplicate-codes
   title: Коды компетенций в перечнях документов не повторяются

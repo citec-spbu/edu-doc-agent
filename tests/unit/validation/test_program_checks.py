@@ -20,8 +20,10 @@ from edu_doc_agent.validation.checks.competences import (
 )
 from edu_doc_agent.validation.checks.coverage import (
     competences_covered,
+    matrix_covers_plan,
     matrix_matches_plan,
     no_duplicate_codes,
+    rpd_covers_plan,
     single_document_per_kind,
 )
 from edu_doc_agent.validation.checks.structure import (
@@ -164,6 +166,105 @@ def test_competences_covered() -> None:
     result = competences_covered(ProgramDocuments(plan=curriculum))
 
     assert result.message == "не формируются ни одной строкой учебного плана: ОПК-4"
+
+
+def test_coverage_is_required_in_each_profile() -> None:
+    curriculum = plan(
+        entry("Общая дисциплина", ["УК-1"]),
+        entry("Курс А", ["ОПК-2"], profile="Профиль А"),
+        entry("Курс Б", ["УК-1"], profile="Профиль Б"),
+        competences={"УК-1": "", "ОПК-2": ""},
+    )
+    result = competences_covered(ProgramDocuments(plan=curriculum))
+    assert result.status == "violation"
+    assert result.message == "Профиль Б: не формируются ни одной строкой учебного плана: ОПК-2"
+
+
+def test_rpd_covers_plan_by_code_and_name_across_semesters() -> None:
+    curriculum = plan(
+        entry("Физика", ["УК-1"], code="123", semester=1),
+        entry("Физика", ["УК-1"], code="123", semester=2),
+        entry("Практика", ["УК-1"], block="Блок.2"),
+        entry("Химия", ["УК-1"], semester=3),
+    )
+    program = ProgramDocuments(
+        plan=curriculum,
+        courses=(
+            CourseDoc("d1", rpd(title="Иное название", discipline_code="123"), "a.md"),
+            CourseDoc("d2", rpd(title="Практика", doc_kind="practice"), "b.md"),
+        ),
+    )
+    result = rpd_covers_plan(program)
+    assert result.status == "violation"
+    assert result.message == "не загружены РПД/РПП для строк плана: «Химия» (семестр 3)"
+    assert result.sources == (SRC,)
+    curriculum.entries.pop()
+    assert rpd_covers_plan(program).status == "passed"
+
+
+def test_plan_without_any_rpd_reports_missing_documents() -> None:
+    result = rpd_covers_plan(ProgramDocuments(plan=plan(entry("Физика", ["УК-1"]))))
+    assert result.status == "violation"
+    assert "«Физика»" in result.message
+
+
+@pytest.mark.parametrize("check", [rpd_covers_plan, competences_covered, matrix_covers_plan])
+def test_program_coverage_without_readable_plan_is_not_checked(check) -> None:
+    assert check(ProgramDocuments()).status == "not_checked"
+    assert check(ProgramDocuments(plan=plan(competences={"УК-1": ""}))).status == "not_checked"
+
+
+def test_reverse_matrix_check_detects_missing_semester_profile_and_gia() -> None:
+    curriculum = plan(
+        entry("Физика", ["УК-1"], semester=1, profile="Профиль А"),
+        entry("Физика", ["УК-1"], semester=2, profile="Профиль А"),
+        entry("Физика", ["УК-1"], semester=1, profile="Профиль Б"),
+        final_attestation=[FinalAttestation(name="ВКР", source=SRC)],
+    )
+    matrix = CompetenceMatrix(
+        file="m.xlsx",
+        rows=[
+            MatrixRow(
+                number=1,
+                discipline="Физика",
+                semester=1,
+                profile="А",
+                competences=["УК-1"],
+                source=SRC,
+            )
+        ],
+    )
+    program = ProgramDocuments(plan=curriculum, matrix=matrix)
+    result = matrix_covers_plan(program)
+    assert result.status == "violation"
+    assert "семестр 2, Профиль А" in result.message
+    assert "семестр 1, Профиль Б" in result.message
+    assert "государственная итоговая аттестация" in result.message
+    matrix.rows[0].semester = None
+    matrix.rows[0].profile = None
+    matrix.rows.append(
+        MatrixRow(number=2, discipline="Государственная итоговая аттестация", source=SRC)
+    )
+    assert matrix_covers_plan(program).status == "passed"
+
+
+def test_empty_matrix_does_not_pass_either_direction_of_comparison() -> None:
+    program = ProgramDocuments(
+        plan=plan(entry("Физика", ["УК-1"])), matrix=CompetenceMatrix(file="m.xlsx")
+    )
+    assert matrix_matches_plan(program).status == "not_checked"
+    assert matrix_covers_plan(program).status == "not_checked"
+
+
+def test_unnamed_matrix_row_does_not_cover_all_plan_entries() -> None:
+    program = ProgramDocuments(
+        plan=plan(entry("Физика", ["УК-1"])),
+        matrix=CompetenceMatrix(
+            file="m.xlsx", rows=[MatrixRow(number=1, discipline=" ", source=SRC)]
+        ),
+    )
+    assert matrix_covers_plan(program).status == "violation"
+    assert matrix_matches_plan(program).status == "not_checked"
 
 
 def test_matrix_matches_plan_in_canonical_codes() -> None:

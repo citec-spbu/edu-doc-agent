@@ -308,6 +308,115 @@ def test_missing_field_is_not_checked_without_llm(llm_rules: Path) -> None:
     assert models.calls("checker") == []
 
 
+def test_checker_can_report_insufficient_data(llm_rules: Path) -> None:
+    reason = "Нельзя однозначно сопоставить ссылку на КИМ с текстом задания."
+    models = Models(
+        checker=[
+            call("CheckerAnswer", satisfied=False, explanation=reason, not_checked_reason=reason)
+        ]
+    )
+
+    found, _ = run_checker(llm_rules, models)
+
+    (finding,) = [f for f in found if f.rule_id == "cross-check-goals"]
+    assert finding.status == "not_checked"
+    assert finding.message == reason
+    assert models.calls("reviewer") == []
+
+
+def test_assessment_rule_sends_tasks_and_outcomes_and_verifies_both_quotes() -> None:
+    from edu_doc_agent.extraction.models import AssessmentLink, ControlMaterial, LearningOutcome
+    from edu_doc_agent.extraction.source import SourceRef
+    from edu_doc_agent.orchestration.checker import check_rule
+    from edu_doc_agent.validation.catalog import load_rules
+    from edu_doc_agent.validation.units import Unit
+
+    source = SourceRef(file="rpd.md", line=1)
+    outcome, task = "Вычисляет производные функций.", "Назовите столицу Франции."
+    course = rpd(
+        competences=["УК-1"],
+        learning_outcomes=[LearningOutcome(competence_codes=["УК-1"], text=outcome, source=source)],
+        assessments=[
+            AssessmentLink(
+                competence_code="УК-1", materials_raw="Вопросы к экзамену", source=source
+            )
+        ],
+        control_materials=[
+            ControlMaterial(
+                kind="вопросы к экзамену", title="Вопросы к экзамену", items=[task], source=source
+            )
+        ],
+    )
+    rule = next(
+        r
+        for r in load_rules(Path(__file__).parents[3] / "rules")
+        if r.id == "cross-check-assessments-vs-outcomes"
+    )
+    quotes = [{"document": "rpd.md", "quote": text} for text in (outcome, task)]
+    models = Models(
+        checker=[
+            call(
+                "CheckerAnswer", satisfied=False, explanation="Другая область знаний", quotes=quotes
+            )
+        ],
+        reviewer=[call("ReviewerVerdict", confirm=True, reason="Задание не об анализе")],
+    )
+    unit = Unit("d1", course.title, course, ("rpd.md",))
+
+    verdict = asyncio.run(
+        check_rule(
+            models("checker"), models("reviewer"), rule, unit, {"rpd.md": f"{outcome}\n{task}"}
+        )
+    )
+
+    assert verdict.outcome.status == "violation"
+    assert [e.quote for e in verdict.evidence] == [outcome, task]
+    request = models.calls("checker")[0][1].content
+    assert "control_materials" in request and task in request and outcome in request
+
+    course.control_materials.clear()
+    without_tasks = asyncio.run(check_rule(None, None, rule, unit, {}))
+    assert without_tasks.outcome.status == "not_checked"
+    assert "тексты оценочных материалов" in without_tasks.outcome.message
+
+
+def test_assessment_coverage_finding_is_removed_after_corrected_upload(tmp_path: Path) -> None:
+    import yaml
+
+    from edu_doc_agent.extraction.models import AssessmentLink
+    from edu_doc_agent.extraction.source import SourceRef
+    from edu_doc_agent.validation.catalog import load_rules
+
+    selected = {"cross-check-assessment-links", "cross-check-assessment-coverage"}
+    rules = [
+        r.model_dump(mode="json")
+        for r in load_rules(Path(__file__).parents[3] / "rules")
+        if r.id in selected
+    ]
+    (tmp_path / "cross_check.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
+    link = AssessmentLink(
+        competence_code="УК-1", materials_raw="Тест", source=SourceRef(file="a.md", line=1)
+    )
+    course = rpd(assessments=[link])
+    documents = {"a.md": ("rpd", course)}
+    graph, deps = make_graph(Models(), documents, rules_dir=tmp_path)
+
+    values = check(graph, "r1", ["a.md"])
+
+    (finding,) = findings(deps, values["finding_ids"])
+    assert finding.rule_id == "cross-check-assessment-coverage"
+    assert finding.status == "violation"
+    assert "ОПК-2" in finding.message
+    fixed = course.model_copy(deep=True)
+    fixed.assessments.append(link.model_copy(update={"competence_code": "ОПК-2"}))
+    documents["v2/a.md"] = ("rpd", fixed)
+
+    values = check(graph, "r2", ["v2/a.md"])
+
+    assert findings(deps, values["finding_ids"]) == []
+    assert findings(deps, [finding.id]) == []
+
+
 def test_hanging_llm_rule_is_not_checked(llm_rules: Path, monkeypatch) -> None:
     async def hang(*args, **kwargs):
         await asyncio.sleep(10)
@@ -384,7 +493,7 @@ def test_protocol_file_is_saved_and_returned(tmp_path: Path) -> None:
         p.text
         for p in Document(io.BytesIO(asyncio.run(storage.read(file["storage_key"])))).paragraphs
     ]
-    assert "Итог: есть нарушения. Без замечаний: 9, нарушений: 5, не проверено: 34." in text
+    assert "Итог: есть нарушения. Без замечаний: 9, нарушений: 5, не проверено: 42." in text
     assert "Физика (ошибок: 5)" in text  # нарушения по документам
     assert "коды не из перечня: УК-12" in text
 
