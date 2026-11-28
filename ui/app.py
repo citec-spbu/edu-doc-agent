@@ -8,7 +8,7 @@ import streamlit as st
 
 if __package__:
     from .api_client import APIClient, APIError
-    from .archives import short_filename
+    from .archives import pack_documents, selected_download, short_filename
     from .browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
     from .models import Project, RunStatus, UploadReport, UserSubmission
     from .workspace import (
@@ -22,7 +22,7 @@ if __package__:
     )
 else:
     from api_client import APIClient, APIError
-    from archives import short_filename
+    from archives import pack_documents, selected_download, short_filename
     from browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
     from models import Project, RunStatus, UploadReport, UserSubmission
     from workspace import (
@@ -191,10 +191,11 @@ def update_document_selection(session_id: str, doc_id: str, key: str) -> None:
 
 
 def render_documents() -> None:
-    heading, select, refresh, close = st.columns(
-        [6, 1, 1, 1], vertical_alignment="center", gap="small"
+    heading, download_all, select, refresh, close = st.columns(
+        [6, 1, 1, 1, 1], vertical_alignment="center", gap="small"
     )
     heading.markdown("#### Прикреплённые документы")
+    all_download_placeholder = download_all.empty()
     select.button(
         "Выбрать",
         icon=":material/checklist:",
@@ -223,8 +224,8 @@ def render_documents() -> None:
     st.caption("Прикрепляйте документы через ＋ в поле ввода.")
     if project.selection_mode:
         with st.container(key="selection_toolbar"):
-            counter, all_items, invert, clear, trash = st.columns(
-                [6, 1, 1, 1, 1], vertical_alignment="center", gap="small"
+            counter, all_items, invert, clear, download_selected, trash = st.columns(
+                [6, 1, 1, 1, 1, 1], vertical_alignment="center", gap="small"
             )
             counter.caption(f"Выбрано: {len(project.selected_documents)}")
             all_items.button(
@@ -250,6 +251,7 @@ def render_documents() -> None:
                 help="Отменить выбор",
                 on_click=cancel_document_selection,
             )
+            selected_download_placeholder = download_selected.empty()
             if trash.button(
                 "Удалить выбранные",
                 icon=":material/delete:",
@@ -355,6 +357,45 @@ def render_documents() -> None:
                 st.caption("Дождитесь завершения запуска")
             if download_error:
                 st.caption(f"Скачивание недоступно: {download_error}")
+    selected = [doc for doc in project.documents if doc.id in project.selected_documents]
+    all_ready = bool(project.documents) and all(
+        doc.id in project.downloads for doc in project.documents
+    )
+    selected_ready = bool(selected) and all(doc.id in project.downloads for doc in selected)
+    all_download_placeholder.download_button(
+        "Скачать все",
+        pack_documents([(doc.filename, project.downloads[doc.id]) for doc in project.documents])
+        if all_ready
+        else b"",
+        file_name="documents.zip",
+        mime="application/zip",
+        icon=":material/download:",
+        type="tertiary",
+        help="Скачать все",
+        disabled=not all_ready,
+        on_click="ignore",
+    )
+    if project.selection_mode:
+        content, filename, mime = (
+            selected_download(
+                [(doc.filename, project.downloads[doc.id], doc.content_type) for doc in selected]
+            )
+            if selected_ready
+            else (b"", "selected-documents.zip", "application/zip")
+        )
+        selected_download_placeholder.download_button(
+            "Скачать выбранные",
+            content,
+            file_name=filename,
+            mime=mime,
+            icon=":material/download:",
+            type="tertiary",
+            help="Скачать выбранные",
+            disabled=not selected_ready,
+            on_click="ignore",
+        )
+    if project.documents and not all_ready:
+        st.caption("ZIP доступен, когда прочитаны все документы, которые в него входят.")
     for doc_id, filename in list(project.pending_deletes.items()):
         st.warning(f"Неподтверждённое удаление: {filename}")
         if st.button("Повторить удаление", key=f"retry_{project.session_id}_{doc_id}"):
@@ -569,6 +610,8 @@ if bulk_target:
 def toggle_attachments() -> None:
     if not st.session_state.attachments_open:
         project.last_deletion = None
+    else:
+        cancel_document_selection()
     st.session_state.attachments_open = not st.session_state.attachments_open
 
 

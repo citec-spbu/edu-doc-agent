@@ -131,7 +131,7 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     document_button(app).click().run()
     project = app.session_state["projects"][session_id]
     assert project.downloads["doc-1"] == b"%PDF-synthetic\x00"
-    assert app.get("download_button")[0].proto.label == "Скачать"
+    assert any(item.proto.label == "Скачать" for item in app.get("download_button"))
     button(app, "Удалить").click().run()
     assert delete_count == 0
     app.button(key="confirm_single_delete").click().run()
@@ -377,7 +377,7 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     assert len(requests) == 1  # Closed panel does not fetch file bytes.
     document_button(app).click().run()
     assert app.session_state["attachments_open"]
-    assert len(app.get("download_button")) == 3
+    assert len(app.get("download_button")) == 4
     assert len(requests) == 4
     assert all(not item.proto.disabled for item in app.get("download_button"))
     assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
@@ -387,7 +387,7 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     button(app, "Закрыть прикреплённые документы").click().run()
     assert not app.get("download_button") and len(app.chat_input) == 1
     document_button(app).click().run()
-    assert len(app.get("download_button")) == 3 and len(requests) == 4
+    assert len(app.get("download_button")) == 4 and len(requests) == 4
 
 
 def test_unavailable_file_has_disabled_download_and_safe_error(http):
@@ -402,9 +402,47 @@ def test_unavailable_file_has_disabled_download_and_safe_error(http):
     app = app_with_project()
     document_button(app).click().run()
     assert not app.exception
-    assert app.get("download_button")[0].proto.disabled
+    assert next(
+        item for item in app.get("download_button") if item.proto.label == "Скачать"
+    ).proto.disabled
+    all_button = next(
+        item for item in app.get("download_button") if item.proto.label == "Скачать все"
+    )
+    assert all_button.proto.disabled
     assert any("Скачивание недоступно" in caption.value for caption in app.caption)
     assert not any("private" in caption.value for caption in app.caption)
+
+
+def test_bulk_download_selection_and_unavailable_file(http):
+    handler, _ = http
+    documents = [{**DOC, "id": f"doc-{i}", "filename": f"file-{i}.pdf"} for i in range(2)]
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("doc-1"):
+            return httpx.Response(500)
+        return httpx.Response(200, content=b"data")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+
+    def bulk(label):
+        return next(item for item in app.get("download_button") if item.proto.label == label)
+
+    assert bulk("Скачать все").proto.disabled
+    assert bulk("Скачать выбранные").proto.disabled
+    app.checkbox[0].check().run()
+    assert not bulk("Скачать выбранные").proto.disabled
+    app.checkbox[1].check().run()
+    assert bulk("Скачать выбранные").proto.disabled
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    assert not app.checkbox
 
 
 def test_local_input_history_is_ordered_and_isolated_by_project(http):

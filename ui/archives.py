@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from lzma import LZMAError
 from pathlib import PurePosixPath
-from zipfile import BadZipFile, LargeZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, LargeZipFile, ZipFile
 from zlib import error as ZlibError
 
 CONTENT_TYPES = {
@@ -30,6 +30,36 @@ class ArchiveError(ValueError):
 class ZipContents:
     files: list[tuple[str, bytes, str]]
     unsupported: list[str]
+
+
+def pack_documents(files: list[tuple[str, bytes]]) -> bytes:
+    """Create an archive with unique, flat filenames for every document."""
+    output = BytesIO()
+    used: set[str] = set()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
+        for filename, content in files:
+            name = PurePosixPath(filename.replace("\\", "/")).name or "document"
+            path = PurePosixPath(name)
+            candidate = name
+            number = 2
+            while candidate in used:
+                candidate = f"{path.stem} ({number}){path.suffix}"
+                number += 1
+            used.add(candidate)
+            archive.writestr(candidate, content)
+    return output.getvalue()
+
+
+def selected_download(files: list[tuple[str, bytes, str]]) -> tuple[bytes, str, str]:
+    """Return original content for one document, or a ZIP for several."""
+    if len(files) == 1:
+        filename, content, mime = files[0]
+        return content, filename, mime
+    return (
+        pack_documents([(filename, content) for filename, content, _ in files]),
+        "selected-documents.zip",
+        "application/zip",
+    )
 
 
 def short_filename(filename: str) -> str:
