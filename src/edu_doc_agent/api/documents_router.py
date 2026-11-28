@@ -50,6 +50,16 @@ _CANONICAL_CONTENT_TYPES: dict[str, str] = {
     ".pdf": "application/pdf",
 }
 
+_DOWNLOAD_OPENAPI_CONTENT = {
+    **{
+        mime: {"schema": {"type": "string", "format": "binary"}}
+        for mime in _CANONICAL_CONTENT_TYPES.values()
+    },
+    "text/markdown": {"schema": {"type": "string", "format": "binary"}},
+    "application/json": {"schema": {"type": "string", "format": "binary"}},
+    _DEFAULT_CONTENT_TYPE: {"schema": {"type": "string", "format": "binary"}},
+}
+
 
 def _has_ascii_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ch == "\x7f" for ch in value)
@@ -349,13 +359,7 @@ async def list_documents(
     status_code=status.HTTP_200_OK,
     response_class=Response,
     responses={
-        200: {
-            "description": "Исходное бинарное содержимое документа (DOCX, XLSX или PDF).",
-            "content": {
-                media_type: {"schema": {"type": "string", "format": "binary"}}
-                for media_type in _CANONICAL_CONTENT_TYPES.values()
-            },
-        },
+        200: _DOWNLOAD_OPENAPI_CONTENT,
     },
 )
 async def download_document(
@@ -388,7 +392,7 @@ async def download_document(
         ) from exc
 
     suffix = FilePath(doc.filename).suffix.lower()
-    media_type = _CANONICAL_CONTENT_TYPES.get(suffix, _DEFAULT_CONTENT_TYPE)
+    media_type = _CANONICAL_CONTENT_TYPES.get(suffix) or doc.content_type or _DEFAULT_CONTENT_TYPE
     fallback_name = _ascii_fallback_filename(doc.filename)
     encoded_name = quote(doc.filename, safe="")
     headers = {
