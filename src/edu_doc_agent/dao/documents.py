@@ -96,6 +96,8 @@ class DocumentDAO:
         Одинаковый повтор возвращает прежнюю запись; автоматически выбранный id
         не сравнивается. Чужой/отсутствующий run, конфликт метаданных или принятое
         удаление дают ValueError. Успех не запрещает последующий DELETE.
+        derived_from сравнивается с первоначальным registration_derived_from:
+        удаление исходника обнуляет только публичную FK, но не аргумент повтора.
         """
         if kind not in _OUTPUT_DOCUMENT_KINDS:
             raise ValueError(f"Unsupported output document kind: {kind!r}")
@@ -130,26 +132,32 @@ class DocumentDAO:
             )
             if await db.scalar(deletion_stmt) is not None:
                 raise ValueError("Output document deletion is pending or completed")
-            stmt = (
-                pg_insert(Document)
-                .values(
-                    id=actual_doc_id,
-                    session_id=session_id,
-                    run_id=run_id,
-                    kind=kind,
-                    filename=filename,
-                    content_type=content_type,
-                    size_bytes=size_bytes,
-                    storage_key=storage_key,
-                    doc_type=doc_type,
-                    derived_from=derived_from,
-                )
-                .on_conflict_do_nothing(index_elements=[Document.storage_key])
-            )
-            await db.execute(stmt)
-            existing = await db.scalar(
+            existing_stmt = (
                 select(Document).where(Document.storage_key == storage_key).with_for_update()
             )
+            # Сначала читаем повтор: его исходник уже может отсутствовать.
+            # Не пытаемся вставлять/восстанавливать FK до сравнения аргументов.
+            existing = await db.scalar(existing_stmt)
+            if existing is None:
+                stmt = (
+                    pg_insert(Document)
+                    .values(
+                        id=actual_doc_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        kind=kind,
+                        filename=filename,
+                        content_type=content_type,
+                        size_bytes=size_bytes,
+                        storage_key=storage_key,
+                        doc_type=doc_type,
+                        derived_from=derived_from,
+                        registration_derived_from=derived_from,
+                    )
+                    .on_conflict_do_nothing(index_elements=[Document.storage_key])
+                )
+                await db.execute(stmt)
+                existing = await db.scalar(existing_stmt)
             if existing is None:
                 await db.rollback()
                 raise RuntimeError(f"Failed to register output document: storage_key={storage_key}")
@@ -171,7 +179,7 @@ class DocumentDAO:
                 "size_bytes": size_bytes,
                 "kind": kind,
                 "doc_type": doc_type,
-                "derived_from": derived_from,
+                "registration_derived_from": derived_from,
             }
             if doc_id is not None:
                 metadata["id"] = doc_id

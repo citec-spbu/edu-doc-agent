@@ -187,6 +187,9 @@ class Document(Base):
     derived_from: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
     )
+    # Первоначальный аргумент регистрации выхода, независимо от жизни исходника.
+    # Не FK: используется для строгого сравнения повторов после ON DELETE SET NULL.
+    registration_derived_from: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     session: Mapped["Session"] = relationship(back_populates="documents")

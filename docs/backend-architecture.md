@@ -215,7 +215,10 @@ uv run --no-sync python -m edu_doc_agent.reconcile_uploads
 исчезают из `files` ответа соответствующего run.
 
 Регистрация доступного выходного документа идемпотентна по `(run_id, storage_key)`
-при совпадении метаданных; явный конфликт даёт `ValueError`. DELETE после успешной
+при совпадении метаданных; явный конфликт даёт `ValueError`. После удаления
+исходника публичная FK `derived_from` остаётся `NULL`, а повтор регистрации
+с первоначальным `derived_from` остаётся идемпотентным: связь не восстанавливается.
+Подмена исходника при повторе не разрешается. DELETE после успешной
 регистрации допустим. Принятое удаление запрещает повторную регистрацию навсегда:
 в той же транзакции с `deletion_pending` сохраняется свидетельство в
 `document_deletions` (`storage_key` — PK, исходный `document_id` — UNIQUE,
@@ -339,7 +342,7 @@ flowchart TB
 - **`200 OK`** — тело `RunStatusResponse`: `run_id`, `session_id`, `status` (`queued`, `running`, `waiting_for_input`, `completed`, `failed`, `cancelled`), `created_at`, `updated_at`, `question`, `reply`, `files`, `error_message`.
   - `question` — структурированный вопрос из `runs.pending_question` при `status=waiting_for_input` (в остальных статусах `null`): `type` (`clarification`, `missing_data`, `confirmation`), `question`, `options` (по умолчанию `[]`), `change_id` (по умолчанию `null`). При отсутствии сохранённого вопроса — `null`.
   - `reply` — финальный ответ `assistant` данного `run_id` из `messages` при `status=completed` (иначе `null`).
-  - `files` — список выходных `DocumentResponse` данной сессии и `run_id`, без `kind=input` и `deletion_pending=true`, при `status` в `{"waiting_for_input", "completed"}` (в остальных статусах `[]`).
+  - `files` — список доступных выходных `DocumentResponse` данной сессии и `run_id` независимо от статуса запуска, без `kind=input` и `deletion_pending=true`. Сохранённые артефакты остаются видны при `failed` и `cancelled`, а также при `queued` и `running`; пустой список означает отсутствие доступных выходных документов. Ошибка чтения DAO не подменяется пустым списком.
   - `error_message` — безопасное сообщение из `runs.error_message` при `status=failed` (иначе `null`). Обработчики ошибок сохраняют фиксированный публичный текст, без стектрейса, DSN, токенов или сырого ответа LLM; GET возвращает сохранённое значение, поэтому вызывающий DAO код обязан соблюдать этот контракт.
 - `updated_at` — время последнего перехода в статус. Heartbeat, подтверждение доставки и обход очереди сохраняют его. Служебные поля восстановления (`reconcile_*`, `last_queue_check_at`) и `resume_seq` не входят в HTTP-ответ.
 - **`404 Not Found`** — run не существует либо принадлежит другой сессии.

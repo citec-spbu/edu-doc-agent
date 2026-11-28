@@ -188,23 +188,80 @@ def test_get_run_returns_concrete_status_scoped_results(
             "Проверка завершена: найдено два замечания." if status == "completed" else None
         )
         assert body["error_message"] == (safe_error if status == "failed" else None)
-        if status in ("waiting_for_input", "completed"):
-            assert len(body["files"]) == 1
-            item = body["files"][0]
-            assert datetime.fromisoformat(item.pop("created_at")) == output_created_at
-            assert item == {
-                "id": str(output_id),
-                "session_id": "results",
-                "run_id": str(run.id),
-                "kind": "check_protocol",
-                "filename": "protocol.md",
-                "content_type": "text/markdown",
-                "size_bytes": 12,
-                "doc_type": None,
-                "derived_from": None,
-            }
-        else:
-            assert body["files"] == []
+        assert len(body["files"]) == 1
+        item = body["files"][0]
+        assert datetime.fromisoformat(item.pop("created_at")) == output_created_at
+        assert item == {
+            "id": str(output_id),
+            "session_id": "results",
+            "run_id": str(run.id),
+            "kind": "check_protocol",
+            "filename": "protocol.md",
+            "content_type": "text/markdown",
+            "size_bytes": 12,
+            "doc_type": None,
+            "derived_from": None,
+        }
+        assert not redis_pool.mock_calls
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+def test_get_keeps_existing_artifacts_after_failure_or_cancellation(
+    runs_api, run_dao, run_sessions, redis_pool, terminal_status
+) -> None:
+    async def scenario() -> None:
+        run = await seed_run(run_sessions, run_dao, "waiting_for_input", "retained-artifact")
+        output_id = uuid4()
+        safe_error = "Не удалось обработать документы. Повторите попытку позже."
+        async with run_sessions() as db:
+            document = Document(
+                id=output_id,
+                session_id=run.session_id,
+                run_id=run.id,
+                kind="check_protocol",
+                filename="retained-protocol.md",
+                content_type="text/markdown",
+                size_bytes=32,
+                storage_key=f"synthetic/{output_id}",
+            )
+            db.add(document)
+            await db.commit()
+            created_at = document.created_at
+        url = f"/api/v1/sessions/{run.session_id}/runs/{run.id}"
+        async with runs_api as client:
+            before = await client.get(url)
+            assert before.status_code == 200
+            assert before.json()["status"] == "waiting_for_input"
+            async with run_sessions() as db:
+                await db.execute(
+                    update(Run)
+                    .where(Run.id == run.id)
+                    .values(status=terminal_status, error_message=safe_error)
+                )
+                await db.commit()
+            after = await client.get(url)
+        assert after.status_code == 200
+        body = after.json()
+        assert body["status"] == terminal_status
+        assert body["question"] is None and body["reply"] is None
+        assert body["error_message"] == (safe_error if terminal_status == "failed" else None)
+        assert body["files"] == before.json()["files"]
+        assert len(body["files"]) == 1
+        item = body["files"][0]
+        assert datetime.fromisoformat(item.pop("created_at")) == created_at
+        assert item == {
+            "id": str(output_id),
+            "session_id": "retained-artifact",
+            "run_id": str(run.id),
+            "kind": "check_protocol",
+            "filename": "retained-protocol.md",
+            "content_type": "text/markdown",
+            "size_bytes": 32,
+            "doc_type": None,
+            "derived_from": None,
+        }
         assert not redis_pool.mock_calls
 
     asyncio.run(scenario())

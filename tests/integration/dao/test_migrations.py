@@ -22,6 +22,111 @@ pytestmark = pytest.mark.integration
 COUNTER_CHECK = "ck_runs_reconcile_attempts_nonnegative"
 
 
+def test_registration_origin_migration_backfill_defaults_and_round_trip(database: Database) -> None:
+    previous = "edd8a4ac3a60"
+    database.migrate(previous)
+    source_id, child_id, standalone_id = uuid4(), uuid4(), uuid4()
+    with database.engine.begin() as connection:
+        connection.execute(text("INSERT INTO sessions (id, status) VALUES ('origin', 'active')"))
+        for identifier, key, source in (
+            (source_id, "synthetic/source", None),
+            (child_id, "synthetic/child", source_id),
+            (standalone_id, "synthetic/standalone", None),
+        ):
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key, derived_from) VALUES "
+                    "(:id, 'origin', 'synthetic.pdf', 'application/pdf', 12, :key, :source)"
+                ),
+                {"id": identifier, "key": key, "source": source},
+            )
+        columns = list(connection.execute(text("SELECT * FROM documents")).keys())
+        before = connection.execute(text("SELECT * FROM documents ORDER BY storage_key")).all()
+
+    for _ in range(2):
+        database.migrate("a9b7ee027110")
+        inspector = inspect(database.engine)
+        origin_column = next(
+            c
+            for c in inspector.get_columns("documents")
+            if c["name"] == "registration_derived_from"
+        )
+        assert origin_column["nullable"] is True
+        assert origin_column["default"] is None
+        assert all(
+            "registration_derived_from" not in fk["constrained_columns"]
+            for fk in inspector.get_foreign_keys("documents")
+        )
+        with database.engine.begin() as connection:
+            assert connection.execute(
+                text("SELECT id, registration_derived_from FROM documents ORDER BY storage_key")
+            ).all() == [(child_id, source_id), (source_id, None), (standalone_id, None)]
+            assert (
+                connection.execute(
+                    text(f"SELECT {', '.join(columns)} FROM documents ORDER BY storage_key")
+                ).all()
+                == before
+            )
+            # PostgreSQL обнуляет только живую FK. Откат сохраняет данные для round-trip.
+            savepoint = connection.begin_nested()
+            connection.execute(text("DELETE FROM documents WHERE id = :id"), {"id": source_id})
+            assert connection.execute(
+                text(
+                    "SELECT derived_from, registration_derived_from FROM documents WHERE id = :id"
+                ),
+                {"id": child_id},
+            ).one() == (None, source_id)
+            savepoint.rollback()
+            # У новой строки без аргумента происхождение NULL; произвольный UUID не требует FK.
+            connection.execute(
+                text(
+                    "INSERT INTO documents (id, session_id, filename, content_type, size_bytes, "
+                    "storage_key) VALUES (:id, 'origin', 'new.pdf', 'application/pdf', 12, 'new')"
+                ),
+                {"id": uuid4()},
+            )
+            assert connection.execute(
+                text("SELECT registration_derived_from FROM documents WHERE storage_key = 'new'")
+            ).one() == (None,)
+            unknown_source = uuid4()
+            connection.execute(
+                text(
+                    "UPDATE documents SET registration_derived_from = :source "
+                    "WHERE storage_key = 'new'"
+                ),
+                {"source": unknown_source},
+            )
+            assert (
+                connection.scalar(
+                    text(
+                        "SELECT registration_derived_from FROM documents WHERE storage_key = 'new'"
+                    )
+                )
+                == unknown_source
+            )
+            connection.execute(text("DELETE FROM documents WHERE storage_key = 'new'"))
+        result = database.alembic("downgrade", previous)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "registration_derived_from" not in {
+            c["name"] for c in inspect(database.engine).get_columns("documents")
+        }
+        with database.engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT * FROM documents ORDER BY storage_key")).all()
+                == before
+            )
+    database.migrate("a9b7ee027110")
+    with database.engine.connect() as connection:
+        assert (
+            connection.scalar(
+                text("SELECT registration_derived_from FROM documents WHERE id = :id"),
+                {"id": child_id},
+            )
+            == source_id
+        )
+
+
 def test_document_deletion_migration_defaults_constraints_and_retention(database: Database) -> None:
     database.migrate("a9b7ee027110")
     identifier = uuid4()

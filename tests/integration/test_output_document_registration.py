@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -300,6 +300,127 @@ async def stored_output(sessions, storage):
     args["size_bytes"] = len(content)
     doc = await DocumentDAO(sessions).register_output_document(**args, doc_id=identifier)
     return args, doc
+
+
+async def store_original_source(sessions, storage, args):
+    content = b"%PDF synthetic source"
+    key = await storage.save(
+        session_id=args["session_id"],
+        doc_id=str(args["derived_from"]),
+        filename="source.pdf",
+        content=content,
+    )
+    async with sessions() as db:
+        await db.execute(
+            update(Document)
+            .where(Document.id == args["derived_from"])
+            .values(storage_key=key, size_bytes=len(content))
+        )
+        await db.commit()
+    return key
+
+
+async def additional_source(sessions, storage, session_id):
+    identifier = uuid4()
+    content = b"%PDF another synthetic source"
+    key = await storage.save(
+        session_id=session_id, doc_id=str(identifier), filename="another.pdf", content=content
+    )
+    await DocumentDAO(sessions).create_document(
+        session_id=session_id,
+        doc_id=identifier,
+        filename="another.pdf",
+        content_type="application/pdf",
+        size_bytes=len(content),
+        storage_key=key,
+    )
+    return identifier
+
+
+@pytest.mark.parametrize("explicit_id", [False, True])
+def test_same_registration_survives_physical_source_deletion(
+    output_sessions, output_storage, explicit_id
+):
+    async def scenario():
+        args, original = await stored_output(output_sessions, output_storage)
+        source_key = await store_original_source(output_sessions, output_storage, args)
+        async with output_client(output_sessions, output_storage) as client:
+            base = f"/api/v1/sessions/{args['session_id']}"
+            response = await client.delete(f"{base}/documents/{args['derived_from']}")
+            assert response.status_code == 204, response.text
+            assert not await output_storage.exists(source_key)
+            async with output_sessions() as db:
+                assert await db.get(Document, args["derived_from"]) is None
+            listing = await client.get(f"{base}/documents")
+            assert listing.status_code == 200
+            assert len(listing.json()["items"]) == 1
+            assert listing.json()["items"][0]["id"] == str(original.id)
+            assert listing.json()["items"][0]["derived_from"] is None
+            assert (await client.get(f"{base}/documents/{original.id}")).status_code == 200
+            before = await snapshot(output_sessions, args["storage_key"])
+            assert before[0]["registration_derived_from"] == args["derived_from"]
+            identity = {"doc_id": original.id} if explicit_id else {}
+            repeated = await DocumentDAO(output_sessions).register_output_document(
+                **args, **identity
+            )
+            assert repeated.id == original.id
+            assert repeated.derived_from is None
+            assert await snapshot(output_sessions, args["storage_key"]) == before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replacement", ["live", "deleted", "none"])
+def test_source_substitution_after_source_deletion_is_rejected(
+    output_sessions, output_storage, replacement
+):
+    async def scenario():
+        args, _ = await stored_output(output_sessions, output_storage)
+        await store_original_source(output_sessions, output_storage, args)
+        other = await additional_source(output_sessions, output_storage, args["session_id"])
+        async with output_client(output_sessions, output_storage) as client:
+            base = f"/api/v1/sessions/{args['session_id']}/documents"
+            assert (await client.delete(f"{base}/{args['derived_from']}")).status_code == 204
+            if replacement == "deleted":
+                assert (await client.delete(f"{base}/{other}")).status_code == 204
+            changed_source = None if replacement == "none" else other
+            before = await snapshot(output_sessions, args["storage_key"])
+            with pytest.raises(ValueError, match="metadata conflict"):
+                await DocumentDAO(output_sessions).register_output_document(
+                    **{**args, "derived_from": changed_source}
+                )
+            assert await snapshot(output_sessions, args["storage_key"]) == before
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("source_deleted", [False, True])
+def test_registration_without_source_rejects_added_source(
+    output_sessions, output_storage, source_deleted
+):
+    async def scenario():
+        args = {**await seed(output_sessions), "derived_from": None}
+        dao = DocumentDAO(output_sessions)
+        original = await dao.register_output_document(**args)
+        source = await additional_source(output_sessions, output_storage, args["session_id"])
+        if source_deleted:
+            async with output_client(output_sessions, output_storage) as client:
+                response = await client.delete(
+                    f"/api/v1/sessions/{args['session_id']}/documents/{source}"
+                )
+                assert response.status_code == 204, response.text
+        before = await snapshot(output_sessions, args["storage_key"])
+        assert before[0]["registration_derived_from"] is None
+        with pytest.raises(ValueError, match="metadata conflict"):
+            await DocumentDAO(output_sessions).register_output_document(
+                **{**args, "derived_from": source}
+            )
+        assert await snapshot(output_sessions, args["storage_key"]) == before
+        assert (
+            await DocumentDAO(output_sessions).register_output_document(**args)
+        ).id == original.id
+
+    asyncio.run(scenario())
 
 
 async def assert_deleted_output(client, sessions, storage, args, identifier):

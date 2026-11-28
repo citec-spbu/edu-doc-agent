@@ -3,10 +3,11 @@
 import asyncio
 import logging
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 from urllib.parse import quote
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -17,11 +18,67 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from edu_doc_agent.api import router as api_router
 from edu_doc_agent.api.schemas import ProcessRequest
-from edu_doc_agent.dao import LocalFileStorage
+from edu_doc_agent.dao import Document, LocalFileStorage
 from edu_doc_agent.main import app
 from tests.fakes import InMemorySessionRunDAO
 
 _PROCESS_PAYLOAD = {"message": "Проверь документы"}
+
+
+@pytest.mark.parametrize("status", ["queued", "failed", "cancelled"])
+def test_get_reads_run_documents_without_redis(
+    client, dao, run_document_dao, redis_pool, status
+) -> None:
+    run = asyncio.run(dao.create_queued_run("unit-results"))
+    run.status = status
+    output_id = uuid4()
+    run_document_dao.list_by_run.return_value = [
+        Document(
+            id=output_id,
+            session_id="unit-results",
+            run_id=run.id,
+            kind="check_protocol",
+            filename="protocol.md",
+            content_type="text/markdown",
+            size_bytes=12,
+            created_at=datetime(2026, 11, 29, tzinfo=UTC),
+        )
+    ]
+    # GET не должен даже зависеть от наличия пула Redis в приложении.
+    del app.state.redis_pool
+    response = client.get(f"/api/v1/sessions/unit-results/runs/{run.id}")
+    assert response.status_code == 200
+    assert response.json()["files"] == [
+        {
+            "id": str(output_id),
+            "session_id": "unit-results",
+            "run_id": str(run.id),
+            "kind": "check_protocol",
+            "filename": "protocol.md",
+            "content_type": "text/markdown",
+            "size_bytes": 12,
+            "doc_type": None,
+            "derived_from": None,
+            "created_at": "2026-11-29T00:00:00Z",
+        }
+    ]
+    run_document_dao.list_by_run.assert_awaited_once_with(session_id="unit-results", run_id=run.id)
+    assert not redis_pool.mock_calls
+
+
+@pytest.mark.parametrize("status", ["queued", "failed", "cancelled"])
+def test_get_does_not_mask_document_dao_errors(dao, run_document_dao, redis_pool, status) -> None:
+    run = asyncio.run(dao.create_queued_run("unavailable-documents"))
+    run.status = status
+    run_document_dao.list_by_run.side_effect = RuntimeError("synthetic document lookup failure")
+    app.state.redis_pool = redis_pool
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(f"/api/v1/sessions/unavailable-documents/runs/{run.id}")
+    assert response.status_code == 500
+    run_document_dao.list_by_run.assert_awaited_once_with(
+        session_id="unavailable-documents", run_id=run.id
+    )
+    assert not redis_pool.mock_calls
 
 
 @pytest.fixture

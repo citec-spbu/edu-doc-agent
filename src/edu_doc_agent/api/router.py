@@ -206,10 +206,8 @@ async def get_run_status(
             run_id=run_id,
         )
 
-    files: list[DocumentResponse] = []
-    if run.status in ("waiting_for_input", "completed"):
-        output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
-        files = [DocumentResponse.model_validate(doc) for doc in output_docs]
+    output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
+    files = [DocumentResponse.model_validate(doc) for doc in output_docs]
 
     error_message = run.error_message if run.status == "failed" else None
 
