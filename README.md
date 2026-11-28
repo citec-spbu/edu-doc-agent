@@ -56,8 +56,6 @@ make run-ui      # UI: http://localhost:8501
 
 Проверка постановки задачи:
 
-Проверка постановки задачи:
-
 ```bash
 curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process \
   -H "Content-Type: application/json" \
