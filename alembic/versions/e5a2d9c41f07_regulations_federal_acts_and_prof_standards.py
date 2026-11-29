@@ -1,7 +1,7 @@
 """Regulations: federal acts and professional standard functions (#50)
 
 Revision ID: e5a2d9c41f07
-Revises: c4e8a1f37b20
+Revises: 9f1d2a7c6e30
 
 """
 
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "e5a2d9c41f07"
-down_revision: str | Sequence[str] | None = "c4e8a1f37b20"
+down_revision: str | Sequence[str] | None = "9f1d2a7c6e30"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
