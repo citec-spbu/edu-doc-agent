@@ -81,7 +81,8 @@ Run и исходное сообщение пользователя фиксир
 Список `/api/v1/sessions/{session_id}/documents` включает `kind`, `run_id` и
 `derived_from`. Выходные Markdown/JSON и исправленные DOCX скачиваются через
 `GET .../documents/{doc_id}`; DELETE разрешён без активного run. Удаляемые
-результаты скрыты и из списка, и из `files`. Граф и resume пока не подключены.
+результаты скрыты и из списка, и из `files`. Возобновление после паузы
+(`waiting_for_input`) доступно через `POST /api/v1/sessions/{session_id}/runs/{run_id}/reply`, а отмена ожидающего или стоящего в очереди запуска — через `POST /api/v1/sessions/{session_id}/runs/{run_id}/cancel`. Сам граф LangGraph пока остаётся заглушкой.
 
 Удаление исходного документа обнуляет публичный `derived_from` у результата.
 Повтор регистрации результата с первоначальным `derived_from` остаётся
