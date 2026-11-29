@@ -5,11 +5,11 @@ from collections.abc import Callable, Iterable, Sequence
 if __package__:
     from .api_client import APIClient, APIError
     from .archives import ArchiveError, short_filename, unpack_zip, unsupported_warning
-    from .models import DeleteOutcome, DeleteReport, Project, UploadOutcome, UploadReport
+    from .models import DeleteOutcome, DeleteReport, Project, RunStatus, UploadOutcome, UploadReport
 else:
     from api_client import APIClient, APIError
     from archives import ArchiveError, short_filename, unpack_zip, unsupported_warning
-    from models import DeleteOutcome, DeleteReport, Project, UploadOutcome, UploadReport
+    from models import DeleteOutcome, DeleteReport, Project, RunStatus, UploadOutcome, UploadReport
 
 UNKNOWN_UPLOAD = (
     "Исход загрузки не подтверждён: файл мог сохраниться. Обновите список перед "
@@ -22,14 +22,14 @@ UNKNOWN_RUN = (
 
 
 def refresh_documents(project: Project, api: APIClient) -> None:
-    project.documents = api.documents(project.session_id)
+    # в панели — загруженные пользователем; протоколы и исправленные документы — в диалоге
+    project.documents = [doc for doc in api.documents(project.session_id) if doc.kind == "input"]
     project.documents_loaded = True
     visible_ids = {doc.id for doc in project.documents}
     project.selected_documents.intersection_update(visible_ids)
     project.selection_revision += 1
-    project.downloads = {
-        key: value for key, value in project.downloads.items() if key in visible_ids
-    }
+    kept = visible_ids | {doc.id for doc in project.outputs}
+    project.downloads = {key: value for key, value in project.downloads.items() if key in kept}
 
 
 def upload_files(
@@ -161,11 +161,12 @@ def delete_documents(
     return report
 
 
-def start_run(project: Project, api: APIClient) -> None:
+def start_run(project: Project, api: APIClient, message: str, action: str | None = None) -> None:
+    """Новый запрос пользователя; `action` — вид запроса, None — определяет система."""
     if project.active:
         return
     try:
-        run = api.process(project.session_id)
+        run = api.process(project.session_id, message, action)
     except APIError as exc:
         project.run_uncertain = True
         project.notices = [("error", f"{exc} {UNKNOWN_RUN}")]
@@ -174,8 +175,51 @@ def start_run(project: Project, api: APIClient) -> None:
         project.run_id = run.run_id
         project.run_uncertain = False
         project.notices.clear()
+        load_conversation(project, api)
+
+
+def answer_question(project: Project, api: APIClient, answer: str) -> None:
+    """Ответ на вопрос графа: текст кнопки или свой текст пользователя."""
+    run = project.run
+    if run is None or run.status != RunStatus.WAITING_FOR_INPUT or run.question is None:
+        return
+    try:
+        project.run = api.reply(project.session_id, run.run_id, run.question.question_id, answer)
+    except APIError as exc:
+        project.notices = [("error", f"Ответ не отправлен: {exc}")]
+    else:
+        project.notices.clear()
+        load_conversation(project, api)
+
+
+def cancel_run(project: Project, api: APIClient) -> None:
+    if not project.active or project.run_id is None:
+        return
+    try:
+        project.run = api.cancel(project.session_id, project.run_id)
+    except APIError as exc:
+        project.notices = [("error", f"Запуск не отменён: {exc}")]
+    else:
+        load_conversation(project, api)
 
 
 def refresh_run(project: Project, api: APIClient) -> None:
     if project.run_id:
         project.run = api.status(project.session_id, project.run_id)
+
+
+def load_conversation(project: Project, api: APIClient) -> None:
+    """Диалог, результаты запусков и текущий запуск с сервера. При ошибке чтения остаётся
+    последнее известное состояние."""
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        project.notices.append(("error", f"Диалог не обновлён: {exc}"))
+        return
+    if snapshot is None:  # сессии на сервере ещё нет
+        return
+    project.messages = snapshot.messages
+    project.outputs = [doc for doc in snapshot.documents if doc.kind != "input"]
+    run = snapshot.active_run or snapshot.last_run
+    if run is not None:
+        project.run, project.run_id = run, run.run_id

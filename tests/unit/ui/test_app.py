@@ -1,9 +1,36 @@
+import json
+import re
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
+import pytest
 from streamlit.testing.v1 import AppTest
 
-from .test_api_client import DOC, RUN
+from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
+
+SESSION_PATH = re.compile(r"^/api/v1/sessions/[^/]+$")
+
+
+@pytest.fixture
+def http(http):
+    """Снимок сессии по умолчанию — 404 (сессии на сервере ещё нет), если тест не задал
+    `snapshot`; запросы снимка не входят в `requests`, чтобы счётчики проверяли остальное."""
+    handler, all_requests = http
+    outer = Mock(return_value=httpx.Response(200, json={"items": []}))
+    outer.snapshot = None
+    requests = []
+
+    def route(request):
+        if request.method == "GET" and SESSION_PATH.match(request.url.path):
+            snapshot = outer.snapshot(request) if callable(outer.snapshot) else outer.snapshot
+            return httpx.Response(200, json=snapshot) if snapshot else httpx.Response(404)
+        requests.append(request)
+        return outer(request)
+
+    handler.side_effect = route
+    return outer, requests
+
 
 APP_FILE = Path(__file__).parents[3] / "ui" / "app.py"
 
@@ -42,18 +69,18 @@ def test_start_poll_and_rerun_never_posts_again(http):
 
     handler.side_effect = respond
     app = app_with_project()
-    button(app, "Запустить обработчик").click().run()
+    app.chat_input[0].set_value("Сверь документы с ФГОС").run()
     assert not app.exception
-    assert button(app, "Запустить обработчик").disabled
+    assert app.chat_input[0].proto.disabled  # ждём ответа
     assert app.query_params["run_id"] == "run-1"
     status = "completed"
     app.run()
     app.run()
     assert not app.exception
-    assert not button(app, "Запустить обработчик").disabled
-    assert sum(request.method == "POST" for request in requests) == 1
-    assert len(app.chat_message) == 0 and len(app.chat_input) == 1
-    assert any("не проверяется" in caption.value for caption in app.caption)
+    assert not app.chat_input[0].proto.disabled
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 1
+    assert json.loads(posts[0].content) == {"message": "Сверь документы с ФГОС"}
     get_count = len(requests)
     app.run()
     assert len(requests) == get_count  # terminal run no longer polled
@@ -76,37 +103,31 @@ def test_url_restore_and_workspace_switch(http):
     document_button(app).click().run()
     assert button(app, "Удалить").disabled
     assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
-    text_input(app, "Известный session_id").set_value("other")
-    button(app, "Открыть сессию").click().run()
+    text_input(app, "Название ОП").set_value("Другой проект")
+    button(app, "Создать").click().run()
     assert not app.exception
-    assert app.session_state["selected_session"] == "other"
+    assert app.session_state["selected_session"] != "session"
     assert "run_id" not in app.query_params
-    assert app.session_state["projects"]["other"].documents == []
     button(app, "Проект session").click().run()
     assert app.query_params["run_id"] == "run-1"
     assert all(request.method == "GET" for request in requests)
 
 
-def test_failed_process_and_open_known_run(http):
+def test_failed_process_reports_unknown_run_without_retry(http):
     handler, requests = http
 
     def respond(request):
         if request.method == "POST":
             return httpx.Response(409)
-        if "/runs/" in request.url.path:
-            return httpx.Response(200, json={**RUN, "status": "completed"})
         return httpx.Response(200, json={"items": []})
 
     handler.side_effect = respond
     app = app_with_project()
-    button(app, "Запустить обработчик").click().run()
+    app.chat_input[0].set_value("Сверь документы").run()
     app.run()
-    assert "run_id" not in app.query_params
-    assert any("неизвестен" in warning.value for warning in app.warning)
-    text_input(app, "Известный run_id").set_value("run-1")
-    button(app, "Открыть запуск").click().run()
     assert not app.exception
-    assert app.query_params["run_id"] == "run-1"
+    assert "run_id" not in app.query_params
+    assert any("неизвестен" in item.value for item in app.error)
     assert sum(request.method == "POST" for request in requests) == 1
 
 
@@ -164,7 +185,7 @@ def test_poll_error_keeps_running_state_and_no_extra_process(http):
     fail = True
     app.run()
     assert not app.exception
-    assert button(app, "Запустить обработчик").disabled
+    assert app.chat_input[0].proto.disabled
     assert app.session_state["projects"]["session"].run.status == "running"
     assert any("последнее известное" in error.value for error in app.error)
     assert not any("private" in error.value for error in app.error)
@@ -187,11 +208,15 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     monkeypatch.setattr(st, "chat_input", chat_input)
 
     def respond(request):
+        if request.url.path.endswith("/process"):
+            return httpx.Response(202, json=RUN)
         if request.method == "POST":
             uploaded.append(request.content)
             if len(uploaded) == 2:
                 return httpx.Response(413)
             return httpx.Response(201, json=DOC)
+        if "/runs/" in request.url.path:
+            return httpx.Response(200, json={**RUN, "status": "completed"})
         return httpx.Response(200, json={"items": [DOC] if uploaded else []})
 
     handler.side_effect = respond
@@ -221,12 +246,13 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     assert any(
         item.label == "Результаты загрузки" and not item.proto.expanded for item in app.expander
     )
-    assert any(item.value == "b.pdf — Не подтверждено" for item in app.text)
+    assert any(item.value == "b.pdf: Не подтверждено" for item in app.text)
     assert any("мог сохраниться" in notice.value for notice in app.warning)
-    assert any("Текст не отправлен" in notice.value for notice in app.warning)
     app.run()
     assert len(uploaded) == 3
-    assert not any(request.url.path.endswith("/process") for request in requests)
+    processes = [request for request in requests if request.url.path.endswith("/process")]
+    assert len(processes) == 1  # текст — запрос после загрузки файлов
+    assert json.loads(processes[0].content)["message"] == "Проверь документы"
 
 
 def test_workspaces_survive_new_streamlit_session_and_root_url(http, browser_index):
@@ -261,9 +287,9 @@ def test_saved_run_is_read_again_after_reload_without_process(http, browser_inde
         return httpx.Response(200, json={"items": [DOC]})
 
     handler.side_effect = respond
-    app = app_with_project()
-    text_input(app, "Известный run_id").set_value("run-1")
-    button(app, "Открыть запуск").click().run()
+    app = AppTest.from_file(APP_FILE)
+    app.query_params.update(session_id="session", run_id="run-1")
+    app.run()
     restored = app_with_project()
     assert not restored.exception
     project = restored.session_state["projects"][restored.session_state["selected_session"]]
@@ -323,13 +349,9 @@ def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http)
     new_project = next(item for item in app.sidebar.expander if item.label == "＋ Новый проект")
     assert [item.label for item in new_project.text_input] == ["Название ОП"]
     assert not new_project.proto.expanded
-    details = next(item for item in app.expander if item.label == "Технические детали")
-    assert not details.proto.expanded
-    assert {item.label for item in details.text_input} == {
-        "Известный session_id",
-        "Известный run_id",
-        "Известный doc_id для повторной очистки",
-    }
+    labels = {item.label for item in app.expander}
+    assert "Технические детали" not in labels and "Сведения о запуске" not in labels
+    assert not app.get("button_group")  # вид запроса определяет система
     chat = app.chat_input[0]
     assert chat.proto.accept_file == 2
     assert list(chat.proto.file_type) == [".pdf", ".docx", ".xlsx", ".zip"]
@@ -337,16 +359,27 @@ def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http)
     assert not any("Демонстрационные" in item.value for item in app.subheader)
 
 
-def test_text_only_is_not_sent_and_creates_no_server_dialog(http):
+def test_text_is_sent_and_dialog_comes_from_server(http):
     handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(202, json=RUN)
+        if request.method == "POST"
+        else httpx.Response(200, json={"items": []})
+    )
     app = app_with_project()
-    before = len(requests)
-    app.chat_input[0].set_value("Проверь документы").run()
+    handler.snapshot = lambda request: {
+        **SNAPSHOT,
+        "session_id": request.url.path.rsplit("/", 1)[-1],
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+        "documents": [],
+    }
+    app.chat_input[0].set_value("Какие компетенции в РПД?").run()
     assert not app.exception
-    assert len(requests) == before
-    assert len(app.chat_message) == 1
-    assert app.chat_message[0].name == "user"
-    assert any("Текст не отправлен" in notice.value for notice in app.warning)
+    posts = [request for request in requests if request.method == "POST"]
+    assert json.loads(posts[0].content) == {"message": "Какие компетенции в РПД?"}
+    assert [message.name for message in app.chat_message] == ["user", "assistant"]
+    assert app.chat_message[1].markdown[0].value == "Найдено 2 нарушения."
 
 
 def test_new_project_requires_name_and_keeps_existing_workspaces(http):
@@ -445,27 +478,47 @@ def test_bulk_download_selection_and_unavailable_file(http):
     assert not app.checkbox
 
 
-def test_local_input_history_is_ordered_and_isolated_by_project(http):
-    app = app_with_project()
-    app.chat_input[0].set_value("Первый ввод").run()
-    app.chat_input[0].set_value("Второй ввод").run()
-    assert [message.markdown[0].value for message in app.chat_message] == [
-        "Первый ввод",
-        "Второй ввод",
-    ]
-    assert all(message.name == "user" for message in app.chat_message)
+def test_server_dialog_question_buttons_and_isolation_by_project(http):
+    handler, requests = http
+    first = {"id": None}
+    handler.side_effect = lambda request: (
+        httpx.Response(202, json={**RUN, "status": "queued"})
+        if request.method == "POST"
+        else httpx.Response(200, json={"items": []})
+    )
+
+    def snapshot(request):
+        session_id = request.url.path.rsplit("/", 1)[-1]
+        if session_id != first["id"]:
+            return None
+        return {**SNAPSHOT, "session_id": session_id, "messages": [MESSAGE]}
+
+    handler.snapshot = snapshot
+    app = AppTest.from_file(APP_FILE).run()
+    text_input(app, "Название ОП").set_value("Тестовый проект")
+    first["id"] = None
+    button(app, "Создать").click().run()
+    first["id"] = app.session_state["selected_session"]
+    app.session_state["projects"][first["id"]].documents_loaded = False
+    app.run()
+    assert [message.name for message in app.chat_message] == ["user", "assistant"]
+    assert app.chat_message[1].markdown[0].value == QUESTION["question"]
+    assert app.chat_input[0].placeholder.startswith("Ответьте на вопрос")
+    button(app, "Применить").click().run()
+    assert not app.exception
+    reply = next(request for request in requests if request.url.path.endswith("/reply"))
+    assert json.loads(reply.content) == {"question_id": "q-1", "answer": "Применить"}
     text_input(app, "Название ОП").set_value("Другой проект")
     button(app, "Создать").click().run()
     assert not app.chat_message
-    button(app, "Тестовый проект").click().run()
-    assert len(app.chat_message) == 2
+    assert any("Чем помочь" in item.value for item in app.markdown)
 
 
 def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     app = app_with_project()
     assert not app.get("popover")
     assert document_button(app).label == "Документы · 0"
-    assert app.chat_input[0].placeholder == "Сообщение"
+    assert app.chat_input[0].placeholder.startswith("Попросите проверить документы")
     assert not any("через ＋" in caption.value for caption in app.caption)
     assert document_button(app).proto.type == "tertiary"
     assert not document_button(app).proto.icon

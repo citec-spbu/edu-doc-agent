@@ -3,10 +3,18 @@ from unittest.mock import Mock
 import pytest
 
 from ui.api_client import APIClient, APIError
-from ui.models import Document, Project, Run
-from ui.workspace import delete_document, refresh_run, start_run, upload_files
+from ui.models import Document, Project, Run, Snapshot
+from ui.workspace import (
+    answer_question,
+    cancel_run,
+    delete_document,
+    load_conversation,
+    refresh_run,
+    start_run,
+    upload_files,
+)
 
-from .test_api_client import DOC, RUN
+from .test_api_client import DOC, QUESTION, RUN, SNAPSHOT
 
 
 def test_partial_upload_and_server_list():
@@ -42,7 +50,7 @@ def test_unknown_start_does_not_fabricate_id(status):
     api = Mock(spec=APIClient)
     api.process.side_effect = APIError("Сбой", status)
     project = Project("s", "Local")
-    start_run(project, api)
+    start_run(project, api, "сверь документы")
     assert project.run_id is None and project.run is None and project.run_uncertain
     assert api.process.call_count == 1
 
@@ -50,10 +58,11 @@ def test_unknown_start_does_not_fabricate_id(status):
 def test_poll_failure_preserves_status_and_sessions_are_isolated():
     api = Mock(spec=APIClient)
     api.process.return_value = Run(**RUN)
+    api.snapshot.return_value = None
     first, second = Project("session", "First"), Project("other", "Second")
-    start_run(first, api)
-    start_run(first, api)
-    assert api.process.call_count == 1
+    start_run(first, api, "сверь документы", "check")
+    start_run(first, api, "сверь документы", "check")
+    api.process.assert_called_once_with("session", "сверь документы", "check")
     api.status.side_effect = APIError("Сбой")
     with pytest.raises(APIError):
         refresh_run(first, api)
@@ -249,3 +258,51 @@ def test_refresh_prunes_selection_only_after_a_successful_list_read():
     api.documents.return_value = [Document(**{**DOC, "id": "b"})]
     refresh_documents(project, api)
     assert project.selected_documents == {"b"}
+
+
+def test_conversation_loads_dialogue_outputs_and_active_run():
+    api = Mock(spec=APIClient)
+    protocol = {**DOC, "id": "doc-2", "kind": "check_protocol", "run_id": "run-1"}
+    api.snapshot.return_value = Snapshot(**{**SNAPSHOT, "documents": [DOC, protocol]})
+    project = Project("session", "Local")
+    load_conversation(project, api)
+    assert [m.content for m in project.messages] == ["сверь документы", "Найдено 2 нарушения."]
+    assert [doc.id for doc in project.outputs] == ["doc-2"]
+    assert project.run_id == "run-1" and project.run.question.question_id == "q-1"
+
+
+def test_conversation_read_failure_keeps_last_known_state():
+    api = Mock(spec=APIClient)
+    api.snapshot.return_value = Snapshot(**SNAPSHOT)
+    project = Project("session", "Local")
+    load_conversation(project, api)
+    api.snapshot.side_effect = APIError("Сбой")
+    load_conversation(project, api)
+    assert len(project.messages) == 2
+    assert project.notices[-1][0] == "error"
+
+
+def test_answer_goes_to_the_open_question_once():
+    api = Mock(spec=APIClient)
+    api.snapshot.return_value = None
+    api.reply.return_value = Run(**RUN)
+    project = Project("session", "Local")
+    project.run = Run(**{**RUN, "status": "waiting_for_input", "question": QUESTION})
+    project.run_id = "run-1"
+    answer_question(project, api, "Применить")
+    api.reply.assert_called_once_with("session", "run-1", "q-1", "Применить")
+    answer_question(project, api, "Применить")  # вопроса больше нет: запуск в очереди
+    assert api.reply.call_count == 1
+
+
+def test_failed_answer_and_cancel_keep_the_run():
+    api = Mock(spec=APIClient)
+    api.reply.side_effect = APIError("Сбой", 409)
+    api.cancel.side_effect = APIError("Сбой", 503)
+    project = Project("session", "Local")
+    waiting = Run(**{**RUN, "status": "waiting_for_input", "question": QUESTION})
+    project.run, project.run_id = waiting, "run-1"
+    answer_question(project, api, "Отклонить")
+    assert project.run is waiting and "Ответ не отправлен" in project.notices[0][1]
+    cancel_run(project, api)
+    assert project.run is waiting and "не отменён" in project.notices[0][1]

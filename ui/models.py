@@ -1,7 +1,7 @@
 """Public API projections and local workspace state."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
 
@@ -29,6 +29,18 @@ class Document(BaseModel):
     doc_type: str | None = None
     derived_from: str | None = None
     created_at: datetime
+    run_id: str | None = None
+    kind: str = "input"  # input, check_protocol, corrected_document
+
+
+class Question(BaseModel):
+    """Вопрос графа: ответ — текст кнопки или свой текст пользователя."""
+
+    question_id: str
+    type: str
+    question: str
+    options: list[str] = []
+    change_id: str | None = None
 
 
 class Run(BaseModel):
@@ -37,6 +49,31 @@ class Run(BaseModel):
     status: RunStatus
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    question: Question | None = None
+    reply: str | None = None
+    files: list[Document] = []
+    error_message: str | None = None
+
+
+class Message(BaseModel):
+    id: str
+    run_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    sequence: int
+    created_at: datetime
+
+
+class Snapshot(BaseModel):
+    """Состояние сессии на сервере: диалог, документы, активный или последний запуск."""
+
+    session_id: str
+    title: str | None = None
+    description: str | None = None
+    active_run: Run | None = None
+    last_run: Run | None = None
+    messages: list[Message] = []
+    documents: list[Document] = []
 
 
 @dataclass
@@ -84,6 +121,7 @@ class UserSubmission:
     filenames: tuple[str, ...] = ()
     notices: tuple[tuple[str, str], ...] = ()
     upload_report: UploadReport | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass
@@ -108,6 +146,8 @@ class Project:
     selected_documents: set[str] = field(default_factory=set)
     selection_revision: int = 0
     last_deletion: DeleteReport | None = None
+    messages: list[Message] = field(default_factory=list)  # диалог с сервера
+    outputs: list[Document] = field(default_factory=list)  # протоколы и исправленные документы
 
     @property
     def active(self) -> bool:

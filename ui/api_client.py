@@ -7,9 +7,9 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 if __package__:
-    from .models import Document, Run
+    from .models import Document, Run, Snapshot
 else:
-    from models import Document, Run
+    from models import Document, Run, Snapshot
 
 
 class APIError(Exception):
@@ -90,8 +90,34 @@ class APIClient:
     def delete(self, session_id: str, doc_id: str) -> None:
         self._request("DELETE", self._path(session_id, "documents", doc_id), 204)
 
-    def process(self, session_id: str) -> Run:
-        return self._decode(self._request("POST", self._path(session_id, "process"), 202), Run)
+    def process(self, session_id: str, message: str, action: str | None = None) -> Run:
+        body = {"message": message, **({"action": action} if action else {})}
+        response = self._request("POST", self._path(session_id, "process"), 202, json=body)
+        return self._decode(response, Run)
+
+    def reply(self, session_id: str, run_id: str, question_id: str, answer: str) -> Run:
+        response = self._request(
+            "POST",
+            self._path(session_id, "runs", run_id, "reply"),
+            202,
+            json={"question_id": question_id, "answer": answer},
+        )
+        return self._decode(response, Run)
+
+    def cancel(self, session_id: str, run_id: str) -> Run:
+        return self._decode(
+            self._request("POST", self._path(session_id, "runs", run_id, "cancel")), Run
+        )
+
+    def snapshot(self, session_id: str) -> Snapshot | None:
+        """Состояние сессии; None — сессии на сервере ещё нет (не было загрузок и запросов)."""
+        try:
+            response = self._request("GET", self._path(session_id))
+        except APIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return self._decode(response, Snapshot)
 
     def status(self, session_id: str, run_id: str) -> Run:
         return self._decode(self._request("GET", self._path(session_id, "runs", run_id)), Run)

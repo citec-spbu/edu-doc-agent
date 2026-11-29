@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 
 import httpx
@@ -16,6 +17,34 @@ DOC = {
     "created_at": "2026-11-28T10:00:00Z",
 }
 RUN = {"run_id": "run-1", "session_id": "session", "status": "queued"}
+MESSAGE = {
+    "id": "m-1",
+    "session_id": "session",
+    "run_id": "run-1",
+    "role": "user",
+    "content": "сверь документы",
+    "sequence": 0,
+    "created_at": "2026-11-28T10:01:00Z",
+}
+QUESTION = {
+    "question_id": "q-1",
+    "type": "confirmation",
+    "question": "Применить изменение?",
+    "options": ["Применить", "Отклонить"],
+    "change_id": "c-1",
+}
+SNAPSHOT = {
+    "session_id": "session",
+    "status": "active",
+    "created_at": "2026-11-28T10:00:00Z",
+    "updated_at": "2026-11-28T10:02:00Z",
+    "active_run": {**RUN, "status": "waiting_for_input", "question": QUESTION},
+    "messages": [
+        MESSAGE,
+        {**MESSAGE, "id": "m-2", "role": "assistant", "content": "Найдено 2 нарушения."},
+    ],
+    "documents": [DOC],
+}
 
 
 @pytest.fixture
@@ -63,9 +92,24 @@ def test_wire_contracts(http):
     assert requests[-1].method == "DELETE"
     assert requests[-1].url.path == "/api/v1/sessions/session/documents/doc-1"
     handler.return_value = httpx.Response(202, json=RUN)
-    assert api.process("session").run_id == "run-1"
-    assert requests[-1].content == b""
-    assert "content-type" not in requests[-1].headers
+    assert api.process("session", "сверь документы").run_id == "run-1"
+    assert json.loads(requests[-1].content) == {"message": "сверь документы"}
+    assert api.process("session", "что в РПД?", "qa").run_id == "run-1"
+    assert json.loads(requests[-1].content) == {"message": "что в РПД?", "action": "qa"}
+    handler.return_value = httpx.Response(202, json={**RUN, "status": "queued"})
+    api.reply("session", "run-1", "q-1", "Применить")
+    assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/reply"
+    assert json.loads(requests[-1].content) == {"question_id": "q-1", "answer": "Применить"}
+    handler.return_value = httpx.Response(200, json={**RUN, "status": "cancelled"})
+    assert api.cancel("session", "run-1").status == "cancelled"
+    assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/cancel"
+    handler.return_value = httpx.Response(200, json=SNAPSHOT)
+    snapshot = api.snapshot("session")
+    assert [m.role for m in snapshot.messages] == ["user", "assistant"]
+    assert snapshot.active_run.question.options == ["Применить", "Отклонить"]
+    assert requests[-1].url.path == "/api/v1/sessions/session"
+    handler.return_value = httpx.Response(404)
+    assert api.snapshot("new-session") is None
     handler.return_value = httpx.Response(200, json={**RUN, "status": "running"})
     assert api.status("session", "run-1").status == "running"
     assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1"
@@ -86,7 +130,7 @@ def test_mutations_are_never_retried_and_errors_are_safe(http, status, operation
         elif operation == "delete":
             api.delete("s", "d")
         else:
-            api.process("s")
+            api.process("s", "сверь")
     assert error.value.status == status
     assert "secret" not in str(error.value)
     assert len(requests) == 1
@@ -99,7 +143,7 @@ def test_network_failure_is_safe_and_single_attempt(http, operation):
     args = {
         "upload": ("s", "a.pdf", b"pdf", "application/pdf"),
         "delete": ("s", "d"),
-        "process": ("s",),
+        "process": ("s", "сверь"),
         "documents": ("s",),
         "status": ("s", "r"),
     }

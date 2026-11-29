@@ -8,7 +8,9 @@ from ui.api_client import APIClient, APIError
 
 
 @pytest.fixture
-def ui_api(monkeypatch, documents_api, client):
+def ui_api(monkeypatch, client, documents_api):
+    # documents_api после client: общий client подменяет DocumentDAO пустым двойником
+    documents_api.dao.list_by_run.return_value = []
     original = httpx.Client
 
     class Transport(httpx.BaseTransport):
@@ -35,11 +37,11 @@ def test_real_routes_upload_list_download_delete_process_status(ui_api):
     assert api.documents("other") == []
     api.delete(session_id, document.id)
     assert api.documents(session_id) == []
-    run = api.process(session_id)
+    run = api.process(session_id, "сверь документы")
     status = api.status(session_id, run.run_id)
     assert status.status == "queued" and status.updated_at is not None
     with pytest.raises(APIError) as error:
-        api.process(session_id)
+        api.process(session_id, "сверь документы")
     assert error.value.status == 409
     with pytest.raises(APIError) as error:
         api.status("other", run.run_id)

@@ -1,5 +1,6 @@
-"""Streamlit workspace for the HTTP capabilities available before issues 56–58."""
+"""Streamlit workspace: проекты, документы и диалог с системой проверки."""
 
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 from uuid import uuid4
@@ -10,11 +11,14 @@ if __package__:
     from .api_client import APIClient, APIError
     from .archives import pack_documents, selected_download, short_filename
     from .browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
-    from .models import Project, RunStatus, UploadReport, UserSubmission
+    from .models import Document, Project, RunStatus, UploadReport, UserSubmission
     from .workspace import (
         UNKNOWN_UPLOAD,
+        answer_question,
+        cancel_run,
         delete_document,
         delete_documents,
+        load_conversation,
         refresh_documents,
         refresh_run,
         start_run,
@@ -24,11 +28,14 @@ else:
     from api_client import APIClient, APIError
     from archives import pack_documents, selected_download, short_filename
     from browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
-    from models import Project, RunStatus, UploadReport, UserSubmission
+    from models import Document, Project, RunStatus, UploadReport, UserSubmission
     from workspace import (
         UNKNOWN_UPLOAD,
+        answer_question,
+        cancel_run,
         delete_document,
         delete_documents,
+        load_conversation,
         refresh_documents,
         refresh_run,
         start_run,
@@ -44,8 +51,8 @@ STATUS_LABELS = {
     RunStatus.QUEUED: "В очереди",
     RunStatus.RUNNING: "Выполняется",
     RunStatus.WAITING_FOR_INPUT: "Ожидает ввода",
-    RunStatus.COMPLETED: "Обработчик завершён",
-    RunStatus.FAILED: "Ошибка обработчика",
+    RunStatus.COMPLETED: "Завершён",
+    RunStatus.FAILED: "Ошибка",
     RunStatus.CANCELLED: "Отменён",
 }
 
@@ -117,45 +124,16 @@ if st.session_state.attachments_open:
     </style>""")
 
 if project is not None and not project.documents_loaded:
+    load_conversation(project, api)
+    if project.run_id and project.run is None:  # запуск из URL или сохранённый в браузере
+        try:
+            refresh_run(project, api)
+        except APIError as exc:
+            st.sidebar.error(f"Статус не обновлён; последнее известное состояние сохранено. {exc}")
     try:
         refresh_documents(project, api)
     except APIError as exc:
         st.sidebar.error(f"Не удалось получить документы проекта: {exc}")
-
-
-@st.fragment(
-    run_every="3s"
-    if project and project.run_id and (project.active or project.run is None)
-    else None
-)
-def render_status() -> None:
-    was_polling = project.active or project.run is None
-    was_active = project.active
-    with st.expander("Сведения о запуске"):
-        if project.run_id:
-            st.text(f"run_id: {project.run_id}")
-            manual = st.button("Обновить статус", key=f"status_{project.session_id}")
-            if was_polling or manual:
-                try:
-                    refresh_run(project, api)
-                except APIError as exc:
-                    st.error(f"Статус не обновлён; последнее известное состояние сохранено. {exc}")
-                else:
-                    if was_active != project.active or (was_polling and not project.active):
-                        st.rerun()
-            if project.run and project.run.updated_at:
-                st.caption(f"Обновлён сервером: {project.run.updated_at.isoformat()}")
-        else:
-            st.caption("Запусков пока нет.")
-    label = STATUS_LABELS[project.run.status] if project.run else "Готов к работе"
-    st.caption(f"Статус: {label}")
-    if project.run and project.run.status == RunStatus.WAITING_FOR_INPUT:
-        st.warning("Ответ на уточнение и отмена пока недоступны.")
-    if project.run_uncertain:
-        st.warning(
-            "Исход последнего запуска не подтверждён, ID нового запуска неизвестен. "
-            "Автоматического повтора нет. Известный run_id можно открыть в технических деталях."
-        )
 
 
 def toggle_document_selection() -> None:
@@ -274,7 +252,7 @@ def render_documents() -> None:
         with st.expander("Результаты удаления"):
             for result in project.last_deletion.items:
                 st.text(
-                    f"{result.filename} — {'Удалено' if result.confirmed else 'Не подтверждено'}"
+                    f"{result.filename}: {'Удалено' if result.confirmed else 'Не подтверждено'}"
                 )
                 if result.detail:
                     st.caption(result.detail)
@@ -438,7 +416,7 @@ def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
 
         def update_progress(done: int, total: int, filename: str) -> None:
             bar.progress(
-                done / total, text=f"Обработано: {done}/{total} — {short_filename(filename)}"
+                done / total, text=f"Обработано: {done}/{total}, {short_filename(filename)}"
             )
 
         delete_documents(target, api, chosen, progress=update_progress)
@@ -512,7 +490,7 @@ with st.sidebar:
                 st.session_state.editing_project = item.session_id
     with st.expander("＋ Новый проект"):
         with st.form("create-project", clear_on_submit=True):
-            name = st.text_input("Название ОП", placeholder="Например, Математика — 2026")
+            name = st.text_input("Название ОП", placeholder="Например, Математика 2026")
             description = st.text_area("Описание", height=80)
             submitted = st.form_submit_button("Создать", type="primary", use_container_width=True)
         if submitted:
@@ -523,61 +501,12 @@ with st.sidebar:
                 st.rerun()
             else:
                 st.warning("Введите название проекта.")
-    st.caption("Проекты сохраняются в этом браузере · временно до #58")
+    st.caption("Список проектов хранится в этом браузере, диалог и документы на сервере.")
     if project is None:
         st.caption("Создайте первый проект, чтобы начать работу.")
     else:
         if project.description:
             st.caption(project.description)
-        st.divider()
-        render_status()
-        with st.expander("Технические детали"):
-            st.text(f"session_id: {project.session_id}")
-            st.caption(
-                "Обработчик пока выполняет заглушку: содержимое документов не проверяется. "
-                "completed означает завершение обработчика, а не отсутствие нарушений. "
-                "Ответы модели и протоколы появятся после #56 и подключения графа."
-            )
-            if st.button("Запустить обработчик", disabled=project.active):
-                start_run(project, api)
-                sync_url(project)
-                st.rerun()
-            with st.form(f"open_run_{project.session_id}"):
-                run_id = st.text_input("Известный run_id")
-                if st.form_submit_button("Открыть запуск") and run_id.strip():
-                    try:
-                        run = api.status(project.session_id, run_id.strip())
-                    except APIError as exc:
-                        st.error(str(exc))
-                    else:
-                        project.run_id, project.run = run.run_id, run
-                        project.run_uncertain = False
-                        project.notices.clear()
-                        sync_url(project)
-                        st.rerun()
-            with st.form(f"open_session_{project.session_id}"):
-                known_id = st.text_input("Известный session_id")
-                if st.form_submit_button("Открыть сессию") and known_id.strip():
-                    session_id = known_id.strip()
-                    if session_id not in projects:
-                        projects[session_id] = Project(session_id, f"Проект {session_id[:8]}")
-                    select(projects[session_id])
-                    st.rerun()
-            with st.form(f"delete_known_{project.session_id}"):
-                doc_id = st.text_input("Известный doc_id для повторной очистки")
-                if st.form_submit_button("Повторить по ID") and doc_id.strip():
-                    delete_document(project, api, doc_id.strip(), doc_id.strip())
-                    st.rerun()
-            if st.button("Проверить HTTP API"):
-                try:
-                    api.health()
-                    st.success("HTTP API отвечает.")
-                except APIError as exc:
-                    st.error(str(exc))
-            st.caption("/health не проверяет готовность БД, Redis, worker или LLM.")
-            st.caption(
-                "DOCX, XLSX, PDF и ZIP с этими документами. Лимит каждого документа задаёт backend."
-            )
 
 editing_project = st.session_state.get("editing_project")
 if editing_project in projects:
@@ -587,7 +516,7 @@ if project is None:
     with st.container(key="conversation"):
         st.subheader("Создайте первый проект")
         st.caption(
-            "Укажите название в левой панели — документы и диалог будут связаны с этим проектом."
+            "Укажите название в левой панели. Документы и диалог будут связаны с этим проектом."
         )
     st.chat_input("Сообщение", disabled=True)
     st.stop()
@@ -637,7 +566,7 @@ def render_upload_report(report: UploadReport) -> None:
             "not_sent": "Не отправлено",
         }
         for item in report.items:
-            st.text(f"{item.filename} — {labels[item.status]}")
+            st.text(f"{item.filename}: {labels[item.status]}")
             if item.detail:
                 st.caption(item.detail)
     if any(item.status == "unconfirmed" for item in report.items):
@@ -646,39 +575,192 @@ def render_upload_report(report: UploadReport) -> None:
         getattr(st, level)(message)
 
 
+# Вид запроса система определяет по тексту.
+QUICK_REQUESTS = [
+    ("Проверить документы", "Проверь все загруженные документы", True),
+    ("Проверить и исправить", "Проверь документы и исправь найденные нарушения", True),
+    ("Что умеет система", "Что ты умеешь и какие документы можно проверить?", False),
+]
+ASSISTANT_AVATAR = ":material/auto_awesome:"
+BUSY = {RunStatus.QUEUED, RunStatus.RUNNING}
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def render_files(documents: list[Document]) -> None:
+    """Протокол проверки и исправленные документы запуска: кнопки скачивания."""
+    with st.container(horizontal=True, key=f"files_{documents[0].run_id}", wrap=True):
+        for document in documents:
+            if document.id not in project.downloads:
+                try:
+                    project.downloads[document.id] = api.download(project.session_id, document.id)
+                except APIError:
+                    pass
+            label = "Протокол" if document.kind == "check_protocol" else "Исправленный документ"
+            st.download_button(
+                f"{label}: {short_filename(document.filename)}",
+                project.downloads.get(document.id, b""),
+                file_name=document.filename,
+                mime=document.content_type,
+                icon=":material/description:",
+                key=f"output_{project.session_id}_{document.id}",
+                on_click="ignore",
+                disabled=document.id not in project.downloads,
+                help=document.filename,
+            )
+
+
+def send(message: str) -> None:
+    start_run(project, api, message)
+    sync_url(project)
+
+
+def render_empty_state() -> None:
+    with st.container(key="empty_state"):
+        st.markdown(f"## Чем помочь с «{escape(project.name)}»?")
+        st.caption(
+            "Прикрепите документы программы в поле ввода, затем попросите проверить их, "
+            "задайте вопрос или попросите внести изменения."
+        )
+        with st.container(horizontal=True, key="quick_requests", wrap=True):
+            for label, message, needs_documents in QUICK_REQUESTS:
+                if st.button(
+                    label,
+                    key=f"quick_{label}",
+                    disabled=needs_documents and not project.documents,
+                    help="Сначала прикрепите документы" if needs_documents else None,
+                ):
+                    send(message)
+                    st.rerun()
+
+
+def render_question(question) -> None:
+    st.markdown(question.question)
+    if question.options:
+        with st.container(horizontal=True, key=f"options_{question.question_id}", wrap=True):
+            for index, option in enumerate(question.options):
+                kind = "primary" if index == 0 and question.type == "confirmation" else "secondary"
+                if st.button(option, key=f"option_{question.question_id}_{index}", type=kind):
+                    answer_question(project, api, option)
+                    st.rerun()
+        st.caption("Или напишите свой ответ в поле ввода.")
+
+
+@st.fragment(run_every="2s" if project.run and project.run.status in BUSY else None)
+def render_active_run() -> None:
+    run = project.run
+    if run is None:
+        return
+    poll_error = None
+    if run.status in BUSY:
+        try:
+            refresh_run(project, api)
+        except APIError as exc:
+            poll_error = exc  # следующий опрос повторит
+        if project.run.status not in BUSY:
+            load_conversation(project, api)
+            st.rerun()
+    run = project.run
+    if run.status in BUSY or run.status == RunStatus.WAITING_FOR_INPUT:
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            if run.status == RunStatus.WAITING_FOR_INPUT and run.question is not None:
+                render_question(run.question)
+            else:
+                st.markdown(
+                    '<div class="thinking"><span></span><span></span><span></span></div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(f"{STATUS_LABELS[run.status]}…")
+                if poll_error is not None:
+                    st.error(
+                        f"Статус не обновлён; последнее известное состояние сохранено. {poll_error}"
+                    )
+            if st.button(
+                "Остановить",
+                icon=":material/stop_circle:",
+                type="tertiary",
+                key=f"cancel_{run.run_id}",
+            ):
+                cancel_run(project, api)
+                st.rerun()
+    elif run.status == RunStatus.FAILED:
+        st.error(run.error_message or "Запрос завершился с ошибкой. Попробуйте ещё раз.")
+    elif run.status == RunStatus.CANCELLED:
+        st.caption("Запрос остановлен.")
+
+
 with st.container(key="conversation"):
-    st.caption(project.name)
-    for entry in project.submissions:
-        if not entry.text.strip() and not entry.filenames:
+    timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
+    timeline += [
+        (_aware(entry.created_at), 1, entry)
+        for entry in project.submissions
+        if entry.filenames or entry.upload_report is not None or entry.notices
+    ]
+    timeline.sort(key=lambda item: (item[0], item[1]))
+    answered = {m.run_id for m in project.messages if m.role == "assistant"}
+    current = project.run.run_id if project.run else None
+    # последняя реплика пользователя в прошлом запуске без ответа: запрос не выполнен
+    unanswered = {
+        m.run_id: m.id for m in project.messages if m.role == "user" and m.run_id != current
+    }
+    if not timeline and project.run is None:
+        render_empty_state()
+    for _, _, entry in timeline:
+        if isinstance(entry, UserSubmission):
+            with st.chat_message("user"):
+                if len(entry.filenames) == 1:
+                    st.text(f"📎 {entry.filenames[0]}")
+                elif entry.filenames:
+                    st.caption(f"Прикреплено файлов: {len(entry.filenames)}")
+            if entry.upload_report is not None:
+                render_upload_report(entry.upload_report)
+            elif entry.notices:
+                for level, message in entry.notices:
+                    getattr(st, level)(message)
             continue
-        with st.chat_message("user"):
-            if entry.text:
-                st.markdown(entry.text)
-                st.caption("Текст не отправлен модели.")
-            if len(entry.filenames) == 1:
-                st.text(f"📎 {entry.filenames[0]}")
-            elif entry.filenames:
-                st.caption(f"Выбрано файлов: {len(entry.filenames)}")
-        if entry.upload_report is not None:
-            render_upload_report(entry.upload_report)
-        elif entry.notices:
-            st.caption("Уведомление интерфейса")
-            for level, message in entry.notices:
-                getattr(st, level)(message)
+        if entry.role == "user":
+            with st.chat_message("user"):
+                st.markdown(entry.content)
+            if entry.run_id not in answered and unanswered.get(entry.run_id) == entry.id:
+                st.caption("Ответа нет: запрос не выполнен или остановлен.")
+            continue
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            st.markdown(entry.content)
+            files = [doc for doc in project.outputs if doc.run_id == entry.run_id]
+            if files:
+                render_files(files)
+    # файлы запуска без ответа в диалоге (например, остановленного после исправления)
+    orphans = sorted({doc.run_id for doc in project.outputs if doc.run_id not in answered} - {None})
+    for run_id in orphans:
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            render_files([doc for doc in project.outputs if doc.run_id == run_id])
+    render_active_run()
     if project.notices:
-        st.caption("Уведомление интерфейса")
         for level, message in project.notices:
             getattr(st, level)(message)
 
+waiting = project.run is not None and project.run.status == RunStatus.WAITING_FOR_INPUT
+busy = project.run is not None and project.run.status in BUSY
+if waiting:
+    placeholder = "Ответьте на вопрос или напишите свой вариант…"
+elif busy:
+    placeholder = "Дождитесь ответа…"
+else:
+    placeholder = "Попросите проверить документы, задайте вопрос или попросите изменить…"
 # At the root of the app, chat_input is natively pinned to the viewport bottom.
 submission = st.chat_input(
-    "Сообщение",
+    placeholder,
     key=f"attachments_{project.session_id}_{project.upload_epoch}",
-    accept_file="multiple",
+    accept_file=False if waiting else "multiple",
     file_type=["pdf", "docx", "xlsx", "zip"],
+    disabled=busy,
 )
 if submission is not None:
-    if not submission.text.strip() and not submission.files:
+    text = (submission if isinstance(submission, str) else submission.text).strip()
+    files = [] if isinstance(submission, str) else submission.files
+    if not text and not files:
         project.notices = [
             (
                 "warning",
@@ -690,31 +772,29 @@ if submission is not None:
         ]
         project.upload_epoch += 1
         st.rerun()
-    filenames = tuple(file.name for file in submission.files)
-    if submission.files:
+    if files:
         upload_files(
             project,
             api,
             (
                 (file.name, file.getvalue(), file.type or "application/octet-stream")
-                for file in submission.files
+                for file in files
             ),
         )
+        project.submissions.append(
+            UserSubmission(
+                text="",
+                filenames=tuple(file.name for file in files),
+                notices=tuple(project.notices),
+                upload_report=project.last_upload,
+            )
+        )
+        project.notices.clear()
     else:
         project.notices.clear()
         project.upload_epoch += 1
-    if submission.text.strip():
-        notice = ("warning", "Текст не отправлен: диалог с моделью пока недоступен.")
-        project.notices.append(notice)
-        if submission.files and project.last_upload:
-            project.last_upload.notices.append(notice)
-    project.submissions.append(
-        UserSubmission(
-            text=submission.text.strip(),
-            filenames=filenames,
-            notices=tuple(project.notices),
-            upload_report=project.last_upload if submission.files else None,
-        )
-    )
-    project.notices.clear()
+    if text and waiting:
+        answer_question(project, api, text)
+    elif text:
+        send(text)
     st.rerun()
