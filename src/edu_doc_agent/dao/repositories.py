@@ -262,6 +262,32 @@ class SessionRunDAO:
             await db.commit()
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    async def _register_output_files(
+        db: AsyncSession,
+        *,
+        session_id: str,
+        run_id: UUID,
+        files: Sequence[Any],
+    ) -> None:
+        from edu_doc_agent.dao.documents import DocumentDAO
+
+        for file_spec in files:
+            await DocumentDAO.register_output_document_in_session(
+                db,
+                session_id=session_id,
+                run_id=run_id,
+                filename=file_spec.filename,
+                content_type=file_spec.content_type,
+                size_bytes=file_spec.size_bytes,
+                storage_key=file_spec.storage_key,
+                kind=file_spec.kind,
+                doc_id=file_spec.doc_id,
+                doc_type=file_spec.doc_type,
+                derived_from=file_spec.derived_from,
+                lock_session=False,
+            )
+
     async def mark_run_waiting_for_input(
         self,
         run_id: UUID,
@@ -269,8 +295,10 @@ class SessionRunDAO:
         pending_question: dict[str, Any],
         expected_reconcile_attempts: int = 0,
         expected_resume_seq: int = 0,
+        files: Sequence[Any] = (),
     ) -> bool:
-        """Переводит захваченный шаг из 'running' в 'waiting_for_input'.
+        """В одной короткой транзакции переводит 'running' -> 'waiting_for_input'
+        и регистрирует выходные файлы, уже созданные до паузы.
 
         Вопрос хранится только в runs.pending_question (в messages не дублируется).
         Слот uq_runs_active_session остаётся занятым.
@@ -283,6 +311,14 @@ class SessionRunDAO:
         )
 
         async with self._session_factory() as db:
+            if files:
+                # Соблюдаем глобальный порядок блокировок Session -> Run -> Document.
+                run_session_id = await db.scalar(select(Run.session_id).where(Run.id == run_id))
+                if run_session_id is not None:
+                    await db.execute(
+                        select(Session.id).where(Session.id == run_session_id).with_for_update()
+                    )
+
             stmt = (
                 update(Run)
                 .where(*conditions)
@@ -291,11 +327,23 @@ class SessionRunDAO:
                     pending_question={**pending_question, "question_id": str(uuid4())},
                     updated_at=func.clock_timestamp(),
                 )
-                .returning(Run.id)
+                .returning(Run.session_id)
             )
-            result = await db.execute(stmt)
+            session_id = (await db.execute(stmt)).scalar_one_or_none()
+            if session_id is None:
+                await db.rollback()
+                return False
+
+            if files:
+                await self._register_output_files(
+                    db,
+                    session_id=session_id,
+                    run_id=run_id,
+                    files=files,
+                )
+
             await db.commit()
-            return result.scalar_one_or_none() is not None
+            return True
 
     async def mark_run_completed(
         self,
@@ -358,23 +406,12 @@ class SessionRunDAO:
                 await db.execute(msg_stmt)
 
             if files:
-                from edu_doc_agent.dao.documents import DocumentDAO
-
-                for file_spec in files:
-                    await DocumentDAO.register_output_document_in_session(
-                        db,
-                        session_id=row.session_id,
-                        run_id=run_id,
-                        filename=file_spec.filename,
-                        content_type=file_spec.content_type,
-                        size_bytes=file_spec.size_bytes,
-                        storage_key=file_spec.storage_key,
-                        kind=file_spec.kind,
-                        doc_id=file_spec.doc_id,
-                        doc_type=file_spec.doc_type,
-                        derived_from=file_spec.derived_from,
-                        lock_session=False,
-                    )
+                await self._register_output_files(
+                    db,
+                    session_id=row.session_id,
+                    run_id=run_id,
+                    files=files,
+                )
 
             await db.commit()
             return True

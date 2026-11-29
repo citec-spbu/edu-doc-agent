@@ -306,30 +306,20 @@ class SessionRunner:
                                 pending_question=outcome.question.to_dict(),
                                 expected_reconcile_attempts=lease_token,
                                 expected_resume_seq=resume_seq,
+                                files=outcome.files,
                             )
                         )
                     else:
                         final_status = "completed"
-                        reply = outcome.reply
-                        files = outcome.files
-                        if reply is None and not files:
-                            transitioned = await _finish_status_update(
-                                self._dao.mark_run_completed(
-                                    run_uuid,
-                                    expected_reconcile_attempts=lease_token,
-                                    expected_resume_seq=resume_seq,
-                                )
+                        transitioned = await _finish_status_update(
+                            self._dao.mark_run_completed(
+                                run_uuid,
+                                expected_reconcile_attempts=lease_token,
+                                expected_resume_seq=resume_seq,
+                                reply=outcome.reply,
+                                files=outcome.files,
                             )
-                        else:
-                            transitioned = await _finish_status_update(
-                                self._dao.mark_run_completed(
-                                    run_uuid,
-                                    expected_reconcile_attempts=lease_token,
-                                    expected_resume_seq=resume_seq,
-                                    reply=reply,
-                                    files=files,
-                                )
-                            )
+                        )
                     if transitioned and lease_timer is not None:
                         lease_timer.cancel()
                 except asyncio.CancelledError:
