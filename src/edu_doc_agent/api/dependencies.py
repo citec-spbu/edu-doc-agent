@@ -2,7 +2,7 @@ from arq.connections import ArqRedis
 from fastapi import Request
 
 from edu_doc_agent.config import get_settings
-from edu_doc_agent.dao import DocumentDAO, FileStorage, LocalFileStorage, SessionRunDAO
+from edu_doc_agent.dao import DocumentDAO, FileStorage, LocalFileStorage, MessageDAO, SessionRunDAO
 
 
 def get_arq_pool(request: Request) -> ArqRedis:
@@ -23,3 +23,8 @@ def get_file_storage() -> FileStorage:
 def get_document_dao() -> DocumentDAO:
     """DAO для Document. В тестах подменяется через app.dependency_overrides."""
     return DocumentDAO()
+
+
+def get_message_dao() -> MessageDAO:
+    """DAO для Message. В тестах подменяется через app.dependency_overrides."""
+    return MessageDAO()

@@ -38,12 +38,20 @@ from sqlalchemy.pool import NullPool
 
 from edu_doc_agent import main
 from edu_doc_agent.api import router
-from edu_doc_agent.api.dependencies import get_session_run_dao
+from edu_doc_agent.api.dependencies import (
+    get_document_dao,
+    get_file_storage,
+    get_message_dao,
+    get_session_run_dao,
+)
 from edu_doc_agent.config import Settings
-from edu_doc_agent.dao import Run, SessionRunDAO
+from edu_doc_agent.dao import DocumentDAO, LocalFileStorage, MessageDAO, Run, SessionRunDAO
+from edu_doc_agent.worker import OutputFileSpec, PendingQuestion, completed, waiting_for_input
 from tests.integration.dao.support import Database
 
 pytestmark = pytest.mark.integration
+
+_PROCESS_PAYLOAD = {"message": "Проверь документы"}
 
 
 @pytest.fixture(autouse=True)
@@ -52,8 +60,13 @@ def queue_database(
 ) -> Iterator[Database]:
     """API, worker и CLI используют одну собственную схему с настоящими миграциями."""
     engine = create_async_engine(migrated_database.url, poolclass=NullPool)
-    dao = SessionRunDAO(async_sessionmaker(engine, expire_on_commit=False))
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    dao = SessionRunDAO(session_factory)
+    message_dao = MessageDAO(session_factory)
+    document_dao = DocumentDAO(session_factory)
     monkeypatch.setitem(main.app.dependency_overrides, get_session_run_dao, lambda: dao)
+    monkeypatch.setitem(main.app.dependency_overrides, get_message_dao, lambda: message_dao)
+    monkeypatch.setitem(main.app.dependency_overrides, get_document_dao, lambda: document_dao)
     settings = importlib.import_module("edu_doc_agent.worker.settings")
     monkeypatch.setattr(settings, "SessionRunDAO", lambda: dao)
     try:
@@ -174,7 +187,10 @@ def test_http_to_redis_to_worker(redis_dsn: str, monkeypatch: pytest.MonkeyPatch
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=main.app), base_url="http://test"
                 ) as client:
-                    response = await client.post("/api/v1/sessions/integration-session/process")
+                    response = await client.post(
+                        "/api/v1/sessions/integration-session/process",
+                        json=_PROCESS_PAYLOAD,
+                    )
                 assert response.status_code == 202
                 body = response.json()
                 job = Job(body["run_id"], pool, _queue_name=name)
@@ -265,9 +281,307 @@ async def _assert_reconciled_session_released(client, session_id: str, run_id: s
     response = await client.get(f"/api/v1/sessions/{session_id}/runs/{run_id}")
     assert response.status_code == 200
     assert response.json()["status"] == status
-    accepted = await client.post(f"/api/v1/sessions/{session_id}/process")
+    accepted = await client.post(f"/api/v1/sessions/{session_id}/process", json=_PROCESS_PAYLOAD)
     assert accepted.status_code == 202
     assert accepted.json()["run_id"] != run_id
+
+
+async def _run_dialog_job(pool, queue_name: str, job_id: str) -> dict[str, str]:
+    async with _recovery_worker(pool, queue_name, max_jobs=1) as worker:
+        assert await asyncio.wait_for(worker.run_check(), timeout=5) == 1
+        return await Job(job_id, pool, _queue_name=queue_name).result(timeout=1)
+
+
+async def _start_waiting_dialog(client, pool, queue_name: str, session_url: str):
+    accepted = await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+    assert accepted.status_code == 202
+    run_id = accepted.json()["run_id"]
+    assert (await _run_dialog_job(pool, queue_name, run_id))["status"] == "waiting_for_input"
+    run_url = f"{session_url}/runs/{run_id}"
+    status = await client.get(run_url)
+    assert status.status_code == 200 and status.json()["status"] == "waiting_for_input"
+    return run_id, run_url, status.json()["question"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_reply_enqueue_failure_restores_same_question_and_retry_completes(
+    redis_dsn: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, committed: bool
+) -> None:
+    tasks = importlib.import_module("edu_doc_agent.worker.tasks")
+    question = "Какой код направления?"
+    output = b"Synthetic check report"
+    storage = LocalFileStorage(tmp_path)
+    monkeypatch.setitem(main.app.dependency_overrides, get_file_storage, lambda: storage)
+    seen_resumes = []
+
+    async def logic(session_id: str, *, is_resume: bool, resume_seq: int):
+        if not is_resume:
+            assert resume_seq == 0
+            return waiting_for_input(PendingQuestion("clarification", question))
+        seen_resumes.append(resume_seq)
+        doc_id = uuid4()
+        key = await storage.save(
+            session_id=session_id, doc_id=doc_id, filename="report.md", content=output
+        )
+        return completed(
+            reply="Проверка завершена",
+            files=[
+                OutputFileSpec(
+                    "report.md", "text/markdown", len(output), key, "check_protocol", doc_id
+                )
+            ],
+        )
+
+    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+
+    async def scenario() -> None:
+        async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
+            monkeypatch.setattr(main.app.state, "redis_pool", pool, raising=False)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                session_url = "/api/v1/sessions/reply-retry"
+                run_id, run_url, pending = await _start_waiting_dialog(
+                    client, pool, name, session_url
+                )
+                assert pending["question"] == question
+                assert (
+                    await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+                ).status_code == 409
+                question_id = pending["question_id"]
+                stale_job = f"{run_id}:resume:1"
+                current_job = f"{run_id}:resume:2"
+                identifiers.extend([stale_job, current_job])
+                enqueue = pool.enqueue_job
+
+                async def lose_response(*args, **kwargs):
+                    if committed:
+                        assert await enqueue(*args, **kwargs) is not None
+                    raise RedisConnectionError("synthetic lost reply acknowledgement")
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(pool, "enqueue_job", lose_response)
+                    failed = await client.post(
+                        f"{run_url}/reply", json={"question_id": question_id, "answer": "02.03.01"}
+                    )
+                assert failed.status_code == 503
+                restored = (await client.get(session_url)).json()
+                assert restored["active_run"]["question"] == pending
+                assert [(m["role"], m["sequence"]) for m in restored["messages"]] == [("user", 0)]
+
+                accepted = await client.post(
+                    f"{run_url}/reply", json={"question_id": question_id, "answer": "02.03.02"}
+                )
+                assert accepted.status_code == 202
+                assert accepted.json()["run_id"] == run_id and accepted.json()["status"] == "queued"
+                if committed:
+                    # Гарантируем, что старую job доставят раньше корректной.
+                    await pool.zadd(name, {stale_job: 1}, xx=True)
+                    assert (await _run_dialog_job(pool, name, stale_job))["status"] == "skipped"
+                    assert (await client.get(run_url)).json()["status"] == "queued"
+                assert (await _run_dialog_job(pool, name, current_job))["status"] == "completed"
+                assert seen_resumes == [2]
+
+                final = (await client.get(run_url)).json()
+                assert (final["status"], final["reply"], final["question"]) == (
+                    "completed",
+                    "Проверка завершена",
+                    None,
+                )
+                (report,) = final["files"]
+                assert (report["run_id"], report["filename"], report["kind"]) == (
+                    run_id,
+                    "report.md",
+                    "check_protocol",
+                )
+                download = await client.get(f"{session_url}/documents/{report['id']}")
+                assert download.status_code == 200 and download.content == output
+                snapshot = (await client.get(session_url)).json()
+                assert [(m["role"], m["sequence"], m["content"]) for m in snapshot["messages"]] == [
+                    ("user", 0, _PROCESS_PAYLOAD["message"]),
+                    ("user", 2, "02.03.02"),
+                    ("assistant", 2, "Проверка завершена"),
+                ]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
+
+
+def test_reply_replay_after_worker_advances_does_not_answer_new_question(
+    redis_dsn: str, queue_database: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = importlib.import_module("edu_doc_agent.worker.tasks")
+    seen_steps = []
+
+    async def logic(session_id: str, *, is_resume: bool, resume_seq: int):
+        seen_steps.append((is_resume, resume_seq))
+        # У двух последовательных вопросов даже текст может совпасть.
+        return waiting_for_input(PendingQuestion("confirmation", "Подтвердить изменения?"))
+
+    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    monkeypatch.setattr(router, "ENQUEUE_DEADLINE_SECONDS", 5)
+
+    async def scenario() -> None:
+        async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
+            monkeypatch.setattr(main.app.state, "redis_pool", pool, raising=False)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                session_id = "reply-advanced"
+                session_url = f"/api/v1/sessions/{session_id}"
+                run_id, run_url, pending = await _start_waiting_dialog(
+                    client, pool, name, session_url
+                )
+                resume_id = f"{run_id}:resume:1"
+                identifiers.append(resume_id)
+                enqueue = pool.enqueue_job
+
+                async def advance_before_error(*args, **kwargs):
+                    assert await enqueue(*args, **kwargs) is not None
+                    assert (await _run_dialog_job(pool, name, resume_id))[
+                        "status"
+                    ] == "waiting_for_input"
+                    raise RedisConnectionError("synthetic lost reply after worker advances")
+
+                answer = {"question_id": pending["question_id"], "answer": "Подтвердить"}
+                with monkeypatch.context() as fault:
+                    fault.setattr(pool, "enqueue_job", advance_before_error)
+                    failed = await client.post(f"{run_url}/reply", json=answer)
+                assert failed.status_code == 503
+                after = (await client.get(run_url)).json()["question"]
+                assert after["question"] == pending["question"]
+                assert after["question_id"] != pending["question_id"]
+                replay = await client.post(f"{run_url}/reply", json=answer)
+                assert replay.status_code == 409
+                assert seen_steps == [(False, 0), (True, 1)]
+                assert await pool.zcard(name) == 0
+                snapshot = (await client.get(session_url)).json()
+                assert snapshot["active_run"]["question"] == after
+                assert [(m["role"], m["sequence"]) for m in snapshot["messages"]] == [
+                    ("user", 0),
+                    ("user", 1),
+                ]
+
+                _age_reconcile_run(queue_database, run_id)
+                dao = main.app.dependency_overrides[get_session_run_dao]()
+                reconciler = tasks.RunReconciler(dao=dao, redis=pool)
+                assert (await reconciler.reconcile()).enqueued_count == 0
+                assert (await client.get(run_url)).json()["question"] == after
+
+                cancelled = await client.post(f"{run_url}/cancel")
+                assert cancelled.status_code == 200
+                assert (
+                    cancelled.json()["status"] == "cancelled"
+                    and cancelled.json()["question"] is None
+                )
+                accepted = await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+                assert accepted.status_code == 202 and accepted.json()["run_id"] != run_id
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
+
+
+@pytest.mark.parametrize("lost_status", ["queued", "running"])
+def test_reconciler_recovers_resume_step_through_real_arq(
+    redis_dsn: str, queue_database: Database, monkeypatch: pytest.MonkeyPatch, lost_status: str
+) -> None:
+    tasks = importlib.import_module("edu_doc_agent.worker.tasks")
+    seen_resumes = []
+
+    async def logic(session_id: str, **context):
+        if not context:
+            return waiting_for_input(PendingQuestion("missing_data", "Добавьте сведения."))
+        assert context["is_resume"] is True
+        seen_resumes.append(context["resume_seq"])
+        return completed("Возобновление завершено")
+
+    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+
+    async def scenario() -> None:
+        async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
+            monkeypatch.setattr(main.app.state, "redis_pool", pool, raising=False)
+            dao = main.app.dependency_overrides[get_session_run_dao]()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                session_url = f"/api/v1/sessions/recover-resume-{lost_status}"
+                run_id, run_url, pending = await _start_waiting_dialog(
+                    client, pool, name, session_url
+                )
+                accepted = await client.post(
+                    f"{run_url}/reply",
+                    json={"question_id": pending["question_id"], "answer": "Есть"},
+                )
+                assert accepted.status_code == 202
+                original_job = f"{run_id}:resume:1"
+                recovery_job = f"{run_id}:resume:1:reconcile:1"
+                identifiers.extend([original_job, recovery_job])
+                if lost_status == "running":
+                    assert (
+                        await dao.claim_run_for_execution(UUID(run_id), expected_resume_seq=1) == 0
+                    )
+                assert await pool.zrem(name, original_job) == 1
+                await pool.delete(job_key_prefix + original_job)
+                _age_reconcile_run(queue_database, run_id)
+                reconciler = tasks.RunReconciler(dao=dao, redis=pool)
+                result = await reconciler.reconcile()
+                assert (result.enqueued_count, result.failed_count) == (1, 0)
+                job = await Job(recovery_job, pool, _queue_name=name).info()
+                assert job is not None
+                assert job.kwargs["expected_reconcile_attempts"] == 1
+                assert job.kwargs["is_resume"] is True and job.kwargs["resume_seq"] == 1
+                assert (await _run_dialog_job(pool, name, recovery_job))["status"] == "completed"
+                assert seen_resumes == [1]
+                assert (await client.get(run_url)).json()["reply"] == "Возобновление завершено"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
+
+
+def test_cancel_queued_run_skips_job_and_conflicts_with_running(
+    redis_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = importlib.import_module("edu_doc_agent.worker.tasks")
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def logic(session_id: str):
+            started.set()
+            await finish.wait()
+            return completed()
+
+        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        async with queue(redis_dsn, monkeypatch) as (pool, name, _):
+            monkeypatch.setattr(main.app.state, "redis_pool", pool, raising=False)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+            ) as client:
+                session_url = "/api/v1/sessions/cancel-queued"
+                queued = await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+                assert queued.status_code == 202
+                run_id = queued.json()["run_id"]
+                run_url = f"{session_url}/runs/{run_id}"
+                cancelled = await client.post(f"{run_url}/cancel")
+                assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
+                assert (await client.post(f"{run_url}/cancel")).status_code == 409
+                assert (await _run_dialog_job(pool, name, run_id))["status"] == "skipped"
+                assert not started.is_set()
+
+                next_run = await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+                assert next_run.status_code == 202
+                next_id = next_run.json()["run_id"]
+                assert next_id != run_id
+                next_url = f"{session_url}/runs/{next_id}"
+                async with asyncio.TaskGroup() as jobs:
+                    job = jobs.create_task(_run_dialog_job(pool, name, next_id))
+                    try:
+                        await asyncio.wait_for(started.wait(), timeout=3)
+                        assert (await client.post(f"{next_url}/cancel")).status_code == 409
+                        assert (await client.get(next_url)).json()["status"] == "running"
+                    finally:
+                        finish.set()
+                assert job.result()["status"] == "completed"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 
 
 def test_reconciler_recovers_stale_running_through_real_arq(
@@ -275,7 +589,7 @@ def test_reconciler_recovers_stale_running_through_real_arq(
 ) -> None:
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-    logic = AsyncMock()
+    logic = AsyncMock(return_value=None)
     monkeypatch.setattr(tasks, "_stub_session_logic", logic)
 
     async def scenario() -> None:
@@ -286,7 +600,7 @@ def test_reconciler_recovers_stale_running_through_real_arq(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
                 url = "/api/v1/sessions/stale-running/process"
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 assert await dao.claim_run_for_execution(UUID(run_id)) == 0
@@ -295,7 +609,7 @@ def test_reconciler_recovers_stale_running_through_real_arq(
                 identifiers.append(recovery_id)
                 report = await reconciler_class(dao=dao, redis=pool).reconcile()
                 assert (report.requeued_count, report.enqueued_count) == (1, 1)
-                assert (await client.post(url)).status_code == 409
+                assert (await client.post(url, json=_PROCESS_PAYLOAD)).status_code == 409
                 async with _recovery_worker(pool, name, max_jobs=2) as worker:
                     await asyncio.wait_for(worker.async_run(), timeout=5)
                     assert (await Job(run_id, pool, _queue_name=name).result(timeout=1))[
@@ -317,7 +631,7 @@ def test_reconciler_recovers_lost_queued_through_real_arq(
 ) -> None:
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-    logic = AsyncMock()
+    logic = AsyncMock(return_value=None)
     monkeypatch.setattr(tasks, "_stub_session_logic", logic)
 
     async def scenario() -> None:
@@ -328,7 +642,7 @@ def test_reconciler_recovers_lost_queued_through_real_arq(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
                 url = "/api/v1/sessions/lost-queued/process"
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 await pool.zrem(name, run_id)
@@ -336,7 +650,7 @@ def test_reconciler_recovers_lost_queued_through_real_arq(
                 _age_reconcile_run(queue_database, run_id)
                 recovery_id = f"{run_id}:reconcile:1"
                 identifiers.append(recovery_id)
-                assert (await client.post(url)).status_code == 409
+                assert (await client.post(url, json=_PROCESS_PAYLOAD)).status_code == 409
                 report = await reconciler_class(dao=dao, redis=pool).reconcile()
                 assert (report.failed_count, report.enqueued_count) == (0, 1)
                 assert await pool.zrange(name, 0, -1) == [recovery_id.encode()]
@@ -365,7 +679,7 @@ def test_reconciler_exhausted_limit_fails_and_allows_new_http_post(
             ) as client:
                 session_id = f"exhausted-{status}"
                 url = f"/api/v1/sessions/{session_id}/process"
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 if status == "running":
@@ -373,7 +687,7 @@ def test_reconciler_exhausted_limit_fails_and_allows_new_http_post(
                 await pool.zrem(name, run_id)
                 await pool.delete(job_key_prefix + run_id)
                 _age_reconcile_run(queue_database, run_id, attempts=3)
-                assert (await client.post(url)).status_code == 409
+                assert (await client.post(url, json=_PROCESS_PAYLOAD)).status_code == 409
                 report = await reconciler_class(dao=dao, redis=pool).reconcile()
                 assert (report.failed_count, report.requeued_count, report.enqueued_count) == (
                     1,
@@ -392,7 +706,7 @@ def test_reconciler_unknown_redis_write_outcome_preserves_generation_and_execute
 ) -> None:
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-    logic = AsyncMock()
+    logic = AsyncMock(return_value=None)
     monkeypatch.setattr(tasks, "_stub_session_logic", logic)
 
     async def scenario() -> None:
@@ -402,7 +716,10 @@ def test_reconciler_unknown_redis_write_outcome_preserves_generation_and_execute
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                first = await client.post("/api/v1/sessions/unknown-write/process")
+                first = await client.post(
+                    "/api/v1/sessions/unknown-write/process",
+                    json=_PROCESS_PAYLOAD,
+                )
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 await pool.zrem(name, run_id)
@@ -446,7 +763,7 @@ def test_saved_arq_failure_confirms_delivery_and_allows_recovery(
 ) -> None:
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-    logic = AsyncMock()
+    logic = AsyncMock(return_value=None)
     monkeypatch.setattr(tasks, "_stub_session_logic", logic)
 
     async def scenario() -> None:
@@ -456,7 +773,10 @@ def test_saved_arq_failure_confirms_delivery_and_allows_recovery(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                first = await client.post("/api/v1/sessions/saved-failure/process")
+                first = await client.post(
+                    "/api/v1/sessions/saved-failure/process",
+                    json=_PROCESS_PAYLOAD,
+                )
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 await pool.zrem(name, run_id)
@@ -535,7 +855,7 @@ def test_reconciler_returning_old_runner_cannot_modify_the_recovered_owner(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
                 url = "/api/v1/sessions/returning-worker/process"
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 # Старый процесс вернётся из паузы с поколением 0 без свежего heartbeat.
@@ -569,7 +889,9 @@ def test_reconciler_returning_old_runner_cannot_modify_the_recovered_owner(
                             current = await dao.get_run("returning-worker", UUID(run_id))
                             assert current is not None
                             assert (current.status, current.reconcile_attempts) == ("running", 1)
-                            assert (await client.post(url)).status_code == 409
+                            assert (
+                                await client.post(url, json=_PROCESS_PAYLOAD)
+                            ).status_code == 409
                             new_finish.set()
                             await asyncio.wait_for(current_worker, timeout=5)
                             await _assert_reconciled_session_released(
@@ -657,7 +979,10 @@ def test_local_api_and_arq_cli_process_a_session(
                     ) as client:
                         assert (await client.get("/health")).status_code == 200
                         assert (await client.get("/docs")).status_code == 200
-                        response = await client.post("/api/v1/sessions/local-synthetic/process")
+                        response = await client.post(
+                            "/api/v1/sessions/local-synthetic/process",
+                            json=_PROCESS_PAYLOAD,
+                        )
                     assert response.status_code == 202
                     body = response.json()
                     identifiers.append(body["run_id"])
@@ -712,7 +1037,10 @@ def test_concurrent_requests_for_different_sessions(
                 async def post(session_id: str) -> httpx.Response:
                     # Оба запроса готовы до начала обработки, без произвольных sleep.
                     await ready.wait()
-                    return await client.post(f"/api/v1/sessions/{session_id}/process")
+                    return await client.post(
+                        f"/api/v1/sessions/{session_id}/process",
+                        json=_PROCESS_PAYLOAD,
+                    )
 
                 responses = await asyncio.wait_for(
                     asyncio.gather(*(post(session_id) for session_id in session_ids)), timeout=10
@@ -755,7 +1083,10 @@ def test_redis_recovers_after_outage_with_the_same_api_pool(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                before = await client.post("/api/v1/sessions/before-outage/process")
+                before = await client.post(
+                    "/api/v1/sessions/before-outage/process",
+                    json=_PROCESS_PAYLOAD,
+                )
                 assert before.status_code == 202
                 before_info = await Job(before.json()["run_id"], pool, _queue_name=name).info()
                 assert before_info is not None
@@ -767,7 +1098,11 @@ def test_redis_recovers_after_outage_with_the_same_api_pool(
                 try:
                     assert (await client.get("/health")).status_code == 200
                     failed = await asyncio.wait_for(
-                        client.post("/api/v1/sessions/during-outage/process"), timeout=5
+                        client.post(
+                            "/api/v1/sessions/during-outage/process",
+                            json=_PROCESS_PAYLOAD,
+                        ),
+                        timeout=5,
                     )
                     assert failed.status_code == 503
                     assert set(failed.json()) == {"detail"}
@@ -780,7 +1115,10 @@ def test_redis_recovers_after_outage_with_the_same_api_pool(
                         _start_redis_container(container, port)
 
                 await _wait_for_managed_redis(port)
-                after = await client.post("/api/v1/sessions/after-outage/process")
+                after = await client.post(
+                    "/api/v1/sessions/after-outage/process",
+                    json=_PROCESS_PAYLOAD,
+                )
                 assert after.status_code == 202
                 assert main.app.state.redis_pool is pool
                 assert after.json()["run_id"] != before.json()["run_id"]
@@ -828,7 +1166,10 @@ def test_enqueue_deadline_holds_when_redis_hangs_after_watch(
                     transport=httpx.ASGITransport(app=main.app), base_url="http://test"
                 ) as client:
                     started = time.monotonic()
-                    response = await client.post("/api/v1/sessions/hang-after-watch/process")
+                    response = await client.post(
+                        "/api/v1/sessions/hang-after-watch/process",
+                        json=_PROCESS_PAYLOAD,
+                    )
                     elapsed = time.monotonic() - started
 
                 assert injected, "пауза не была внедрена: тест не проверил нужный этап"
@@ -868,11 +1209,13 @@ def test_session_can_retry_after_enqueue_times_out_before_exec(
             ) as client:
                 with monkeypatch.context() as fault:
                     fault.setattr(Pipeline, "exists", wait_before_exec)
-                    first = await asyncio.wait_for(client.post(url), timeout=5)
+                    first = await asyncio.wait_for(
+                        client.post(url, json=_PROCESS_PAYLOAD), timeout=5
+                    )
                 assert watch_reached.is_set()
                 assert first.status_code == 503
                 assert await pool.zcard(name) == 0
-                retry = await client.post(url)
+                retry = await client.post(url, json=_PROCESS_PAYLOAD)
 
             assert retry.status_code == 202, retry.text
             assert await pool.zrange(name, 0, -1) == [retry.json()["run_id"].encode()]
@@ -932,7 +1275,11 @@ def test_pipeline_failure_does_not_blindly_retry_enqueue(
                     fault.setattr(Pipeline, "_execute_transaction", fail_before_exec)
                     fault.setattr(Pipeline, "parse_response", lose_exec_response)
                     response = await asyncio.wait_for(
-                        client.post(f"/api/v1/sessions/{session_id}/process"), timeout=5
+                        client.post(
+                            f"/api/v1/sessions/{session_id}/process",
+                            json=_PROCESS_PAYLOAD,
+                        ),
+                        timeout=5,
                     )
             assert response.status_code == 503
             assert set(response.json()) == {"detail"}
@@ -970,7 +1317,7 @@ def test_arq_records_terminal_failure(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 if failure == "expired":
@@ -1028,7 +1375,7 @@ def test_arq_timeout_fails_run_and_allows_a_new_post(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
                 url = "/api/v1/sessions/arq-timeout-session/process"
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 if job_try > 1:
@@ -1057,7 +1404,7 @@ def test_arq_timeout_fails_run_and_allows_a_new_post(
                     assert await pool.zcard(name) == 0
                     status = await client.get(f"/api/v1/sessions/arq-timeout-session/runs/{run_id}")
                     assert status.status_code == 200 and status.json()["status"] == "failed"
-                    retry = await client.post(url)
+                    retry = await client.post(url, json=_PROCESS_PAYLOAD)
                     assert retry.status_code == 202
                     assert retry.json()["run_id"] != run_id
                 finally:
@@ -1089,7 +1436,7 @@ def test_worker_shutdown_leaves_job_queued_for_retry(
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
-                first = await client.post(url)
+                first = await client.post(url, json=_PROCESS_PAYLOAD)
                 assert first.status_code == 202
                 run_id = first.json()["run_id"]
                 job = Job(run_id, pool, _queue_name=name)

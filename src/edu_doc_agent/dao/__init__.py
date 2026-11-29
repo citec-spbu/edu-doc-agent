@@ -11,9 +11,29 @@ Data Access Layer (DAO).
 - Checkpointer: предоставление пула асинхронных соединений для LangGraph.
 """
 
-from edu_doc_agent.dao.documents import DocumentDAO
-from edu_doc_agent.dao.models import Base, Document, Run, Session
-from edu_doc_agent.dao.repositories import ActiveRunConflictError, ReconciledRun, SessionRunDAO
+from edu_doc_agent.dao.documents import DocumentDAO, DocumentKind, OutputDocumentKind
+from edu_doc_agent.dao.messages import MessageDAO, MessageRole
+from edu_doc_agent.dao.models import (
+    Base,
+    Document,
+    Message,
+    RegulationDocument,
+    RegulationFragment,
+    Run,
+    Session,
+)
+from edu_doc_agent.dao.regulations import RegulationDAO
+from edu_doc_agent.dao.repositories import (
+    ActiveRunConflictError,
+    InvalidRunStateError,
+    PendingQuestionMismatchError,
+    ReconciledRun,
+    ResumedRun,
+    SessionAlreadyExistsError,
+    SessionRunDAO,
+    SessionSnapshot,
+    SessionSummary,
+)
 from edu_doc_agent.dao.storage import (
     FileStorage,
     FileStorageError,
@@ -27,13 +47,27 @@ __all__ = [
     "Base",
     "Document",
     "DocumentDAO",
+    "DocumentKind",
     "FileStorage",
     "FileStorageError",
+    "InvalidRunStateError",
     "InvalidStoragePathError",
     "LocalFileStorage",
+    "Message",
+    "MessageDAO",
+    "MessageRole",
+    "OutputDocumentKind",
+    "PendingQuestionMismatchError",
+    "ReconciledRun",
+    "RegulationDAO",
+    "RegulationDocument",
+    "RegulationFragment",
+    "ResumedRun",
     "Run",
     "Session",
+    "SessionAlreadyExistsError",
     "SessionRunDAO",
+    "SessionSnapshot",
+    "SessionSummary",
     "StorageFileNotFoundError",
-    "ReconciledRun",
 ]

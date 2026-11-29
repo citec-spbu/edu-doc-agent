@@ -38,9 +38,10 @@ def test_cancel_during_status_update_waits_for_outcome(
 
         monkeypatch.setattr(dao, operation, paused_update)
         logic = AsyncMock(
+            return_value=None,
             side_effect=(
                 RuntimeError("synthetic failure") if operation == "mark_run_failed" else None
-            )
+            ),
         )
         runner = runner_class(dao)
         task = asyncio.create_task(runner.execute(run.session_id, run.id, logic, job_try=job_try))
@@ -66,7 +67,7 @@ def test_cancel_during_status_update_waits_for_outcome(
 
         # Повтор того же run действительно выполняется после requeue, а уже
         # зафиксированный терминальный исход не вызывает бизнес-логику повторно.
-        retry_logic = AsyncMock()
+        retry_logic = AsyncMock(return_value=None)
         result = await runner.execute(run.session_id, run.id, retry_logic)
         if operation == "claim_run_for_execution" and job_try == 1:
             assert result["status"] == "completed"
