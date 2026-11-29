@@ -25,6 +25,8 @@ async def process_session_task(
     run_id: str,
     *,
     expected_reconcile_attempts: int = 0,
+    is_resume: bool = False,
+    resume_seq: int = 0,
 ) -> dict[str, str]:
     """Тонкая точка входа ARQ: делегирует управление статусами в SessionRunner."""
 
@@ -44,6 +46,8 @@ async def process_session_task(
         logic_callable=_stub_session_logic,
         job_deadline=ctx.get("job_deadline"),
         expected_reconcile_attempts=expected_reconcile_attempts,
+        is_resume=is_resume,
+        resume_seq=resume_seq,
     )
 
 
