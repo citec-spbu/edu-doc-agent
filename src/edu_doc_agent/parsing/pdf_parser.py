@@ -61,9 +61,13 @@ _MIN_SIZE = 4.0  # pt: текст мельче — служебный/невид
 # номер сноски: цифры мельче строки (доля размера) и выше её базовой линии (доля размера)
 _SUPERSCRIPT_SIZE = 0.8
 _SUPERSCRIPT_RAISE = 0.25
+# степень после единицы измерения — не номер сноски: «24 м²», «10 см³»
+_UNITS = {"м", "см", "мм", "дм", "км", "m", "cm", "mm", "dm", "km"}
+_WORD_GAP = 0.15  # в размерах шрифта: символы дальше друг от друга — разные слова
 _GAP_BEFORE_PUNCT = re.compile(r"\s+(?=[.,;:])")
 _PUNCT_ONLY = re.compile(r"[.,;:]+")
 _SNAP = 2.0  # pt: координаты рамок таблицы ближе этого считаются одной линией
+_PHRASE_GAP = 0.6  # в высотах строки: слова ближе — одна фраза, дальше — другая ячейка
 _COLUMN_TOLERANCE = 3.0  # pt: столбцы продолжения таблицы совпадают с точностью до этого
 # таблица продолжается на следующей странице, только если упирается в низ страницы,
 # а продолжение начинается сверху (доли высоты страницы)
@@ -158,7 +162,8 @@ def _superscripts(raw_lines: list[dict]) -> set[tuple]:
     """Номера сносок в тексте: цифры мельче остальной строки и выше её базовой линии.
 
     Только цифры (и точка внутри номера «11.1»): мелкий шрифт в таблицах и подписях стоит на
-    базовой линии и не трогается.
+    базовой линии и не трогается. Степень после единицы измерения («м²», «см³») — не сноска:
+    она остаётся в тексте.
     """
     found: set[tuple] = set()
     for raw in raw_lines:
@@ -170,14 +175,49 @@ def _superscripts(raw_lines: list[dict]) -> set[tuple]:
         if not normal:
             continue
         baseline = median(c["bottom"] for c in normal)
-        for c in chars:
-            if (
-                (c["text"].isdigit() or c["text"] == ".")
-                and c["size"] <= size * _SUPERSCRIPT_SIZE
-                and c["bottom"] <= baseline - size * _SUPERSCRIPT_RAISE
-            ):
-                found.add(_char_key(c))
+        raised = [
+            c
+            for c in chars
+            if (c["text"].isdigit() or c["text"] == ".")
+            and c["size"] <= size * _SUPERSCRIPT_SIZE
+            and c["bottom"] <= baseline - size * _SUPERSCRIPT_RAISE
+        ]
+        for group in _runs(raised, raw["chars"]):
+            if not _is_power(group, raw["chars"]):
+                found.update(_char_key(c) for c in group)
     return found
+
+
+def _runs(raised: list[dict], line: list[dict]) -> list[list[dict]]:
+    """Поднятые символы, идущие в строке подряд, — один номер: «10», «11.1»."""
+    position = {id(c): i for i, c in enumerate(line)}
+    runs: list[list[dict]] = []
+    for c in sorted(raised, key=lambda c: position[id(c)]):
+        if runs and position[id(c)] == position[id(runs[-1][-1])] + 1:
+            runs[-1].append(c)
+        else:
+            runs.append([c])
+    return runs
+
+
+def _is_power(run: list[dict], line: list[dict]) -> bool:
+    """«2» или «3» сразу после единицы измерения («24 м²») — степень, а не номер сноски.
+
+    Единица — буквы перед степенью до начала слова; пробелов в символах pdfplumber нет,
+    поэтому начало слова — не буква или промежуток между символами.
+    """
+    if "".join(c["text"] for c in run) not in ("2", "3"):
+        return False
+    start = next(i for i, c in enumerate(line) if c is run[0])
+    first = start
+    while first > 0 and line[first - 1]["text"].isalpha():
+        if first < start and line[first]["x0"] - line[first - 1]["x1"] > (
+            _WORD_GAP * line[first]["size"]
+        ):
+            break
+        first -= 1
+    unit = "".join(c["text"] for c in line[first:start]).lower()
+    return unit in _UNITS
 
 
 def _char_key(obj: dict) -> tuple:
@@ -238,13 +278,24 @@ def _table(page: Page, found, index: int) -> _Table | None:
     grid = []
     for top, bottom in zip(ys, ys[1:], strict=False):
         cy = (top + bottom) / 2
-        row = []
+        row, holes = [], []
         for left, right in zip(xs, xs[1:], strict=False):
             cx = (left + right) / 2
             cell = next((c for c in cells if c[0] <= cx <= c[2] and c[1] <= cy <= c[3]), None)
             # координаты — в пределах страницы: ключ с номером страницы, чтобы одинаково
             # расположенные ячейки на двух страницах склеенной таблицы не стали «объединением»
-            row.append(((index, *cell), texts[cell]) if cell else ((index, top, left), ""))
+            if cell:
+                row.append(((index, *cell), texts[cell]))
+            else:
+                holes.append((len(row), (left, top, right, bottom)))
+                row.append(((index, top, left), ""))
+        # позиция без ячейки — у неё не нарисована часть рамки, а текст в ней не попадает ни
+        # в ячейки, ни в абзацы (он внутри таблицы). Берём его только в строке, где есть хотя
+        # бы две настоящие ячейки: это строка таблицы с оборванной рамкой, а не служебная
+        # рамка в одну колонку (у ГАРАНТа в ней перемешанный текстовый слой)
+        if len({key for key, _ in row}) - len(holes) >= 2:
+            for position, hole in holes:
+                row[position] = (row[position][0], _hole_text(page, hole, found.bbox))
         grid.append(row)
     _, top, _, bottom = found.bbox
     return _Table(
@@ -282,6 +333,39 @@ def _cell_text(page: Page, bbox: tuple) -> tuple[str, bool]:
     cuts = [_is_cut(ln, bbox) for ln in lines]
     text = clean_text(_join([ln["text"] for ln in lines], cuts))
     return text, bool(cuts and cuts[-1])
+
+
+def _hole_text(page: Page, hole: tuple, table: tuple) -> str:
+    """Текст позиции сетки без ячейки: только фразы, которые целиком в её границах.
+
+    Слова берутся по всей ширине таблицы и собираются во фразы — слова строки с обычным
+    межсловным промежутком. Фраза, вылезшая из соседней ячейки («…№ 517-ФЗ» шире своей
+    рамки), начинается левее позиции и отбрасывается целиком, а не по кусочкам.
+    """
+    left, top, right, bottom = hole
+    px0, ptop, px1, pbottom = page.bbox
+    band = (max(table[0], px0), max(top, ptop), min(table[2], px1), min(bottom, pbottom))
+    if band[0] >= band[2] or band[1] >= band[3]:
+        return ""
+    lines: dict[float, list[dict]] = {}
+    for word in page.crop(band).extract_words():
+        lines.setdefault(round(word["top"]), []).append(word)
+    texts = []
+    for _, words in sorted(lines.items()):
+        words.sort(key=lambda w: w["x0"])
+        phrases: list[list[dict]] = []
+        for word in words:
+            gap = word["x0"] - phrases[-1][-1]["x1"] if phrases else None
+            if gap is not None and gap <= _PHRASE_GAP * (word["bottom"] - word["top"]):
+                phrases[-1].append(word)
+            else:
+                phrases.append([word])
+        texts += [
+            " ".join(w["text"] for w in phrase)
+            for phrase in phrases
+            if phrase[0]["x0"] >= left - _SNAP and phrase[-1]["x1"] <= right + _SNAP
+        ]
+    return clean_text(_join(texts))
 
 
 def _is_cut(line: dict, bbox: tuple) -> bool:

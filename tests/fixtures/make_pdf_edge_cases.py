@@ -9,7 +9,11 @@
 - `standard_vector-footnote_01.pdf` — черта перед сносками нарисована линией, а не «_____»;
 - `standard_footnote-marks_01.pdf` — номера сносок в тексте: мелкие цифры выше строки, в том
   числе перенесённые в начало следующей строки вместе с точкой (#50);
-- `standard_wide-table_01.pdf` — таблица шире страницы: правая граница за краем листа (#50).
+- `standard_wide-table_01.pdf` — таблица шире страницы: правая граница за краем листа (#50);
+- `standard_unit-power_01.pdf` — степень после единицы измерения («24 м²», «3 m³») рядом с
+  настоящим номером сноски в той же строке (ревью #59);
+- `standard_table-hole_01.pdf` — у последней ячейки строки нет рамки, текст в ней есть
+  (ревью #59), и служебная рамка в одну колонку с текстом, вылезшим за её границу.
 
 Файлы уже лежат в репозитории; перегенерировать (нужны reportlab и шрифты DejaVu):
     uv run --with reportlab python tests/fixtures/make_pdf_edge_cases.py
@@ -147,6 +151,50 @@ def wide_table() -> None:
     d.save()
 
 
+def unit_power() -> None:
+    d = Doc("standard_unit-power_01.pdf")
+    y = d.para(60, BODY)
+
+    def raised(x: float, top: float, s: str) -> None:
+        d.c.setFont("Serif", 7)
+        d.c.drawString(x, H - top - 12 + 4.5, s)  # 7 pt, на 4,5 pt выше строки 12 pt
+
+    def width(s: str) -> float:
+        return pdfmetrics.stringWidth(s, "Serif", 12)
+
+    first = "1. Площадь аудитории 24 м"
+    d.text(INDENT, y, first)
+    raised(INDENT + width(first), y, "2")
+    rest = " на группу, объем 3 m"
+    d.text(INDENT + width(first) + 5, y, rest)
+    raised(INDENT + width(first) + 5 + width(rest), y, "3")
+    tail = " на студента"
+    d.text(INDENT + width(first) + 10 + width(rest), y, tail)
+    raised(INDENT + width(first) + 10 + width(rest) + width(tail), y, "2")  # сноска 2
+    d.text(INDENT + width(first) + 15 + width(rest) + width(tail), y, ".")
+    d.save()
+
+
+def table_hole() -> None:
+    d = Doc("standard_table-hole_01.pdf")
+    y = d.para(60, BODY)
+    y = d.row(y + 10, [120, 200, 180], [["Код"], ["Наименование"], ["Квалификация"]])
+    # строка без рамки у последней ячейки: две ячейки нарисованы, текст третьей — без рамки
+    y = d.row(y, [120, 200], [["31.05.04"], ["Остеопатия"]])
+    d.text(LEFT + 324, y - 17, "Врач - остеопат", size=11)
+    d.c.line(LEFT + 320, H - y, LEFT + 500, H - y)  # низ строки — общий с таблицей
+    y = d.row(y, [120, 200, 180], [["31.05.05"], ["Медицинская кибернетика"], ["Врач"]])
+    # и у этой строки нет рамки третьей ячейки, но там только хвост названия, вылезшего из
+    # второй ячейки: он не становится квалификацией
+    y = d.row(y, [120, 200], [["31.05.06"], ["Наименование шире своей ячейки таблицы"]])
+    # рамка, где во второй строке только одна ячейка, а её текст шире рамки и вылезает
+    # вправо: в строке одна настоящая ячейка — вылезший текст не становится второй
+    y = d.row(y + 30, [200, 300], [["Изменения"], ["Источник"]])
+    d.c.rect(LEFT, H - y - 20, 200, 20)
+    d.text(LEFT + 4, y + 3, "Информация: См. предыдущую редакцию документа", size=11)
+    d.save()
+
+
 def main() -> None:
     pdfmetrics.registerFont(TTFont("Serif", str(FONTS / "DejaVuSerif.ttf")))
     two_tables()
@@ -155,6 +203,8 @@ def main() -> None:
     vector_footnote()
     footnote_marks()
     wide_table()
+    unit_power()
+    table_hole()
 
 
 if __name__ == "__main__":
