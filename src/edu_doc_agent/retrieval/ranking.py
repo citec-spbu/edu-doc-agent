@@ -51,6 +51,11 @@ _GENERALIZED_FUNCTION = re.compile(
     r"(?<![\wЁё.])([A-ZА-ЯЁ])\.\d(?![\d.])|\b(?i:ОТФ)\s*[«\"]?((?i:[A-ZА-ЯЁ]))\b"
 )
 _LATIN = str.maketrans("АВСЕНКМОРТХ", "ABCEHKMOPTX")
+# между функцией и кодом её профстандарта: «A/01.3 профстандарта 06.001», «A/01.3 из 06.001»
+_OF_STANDARD = re.compile(
+    r"\s*[,(]?\s*(?:(?:из|в|по)\s+)?(?:проф(?:ессионального)?\s*стандарт[а-я]*|ПС)?\s*",
+    re.IGNORECASE,
+)
 # код направления «02.03.02» — точный ключ строки перечня (приказ 1061), только в вопросе
 # о перечне: иначе любой вопрос о программе 02.03.02 начинался бы со строки перечня
 _DIRECTION_CODE = re.compile(r"(?<![\d.])\d{2}\.\d{2}\.\d{2}(?![\d.])")
@@ -115,25 +120,32 @@ def _law_numbers(query: str) -> tuple[list[str], str]:
 def _prof_standard_codes(query: str) -> list[str]:
     """Коды профстандартов; с кодом функции — «06.001:A/01.3», «06.001:A» вместо «06.001».
 
-    Функция относится к ближайшему коду профстандарта перед ней (до первого кода — к
-    первому): «06.001 A/01.3 и 06.002 B/01.6» -> «06.001:A/01.3», «06.002:B/01.6», без
-    пар, которых пользователь не называл. Профстандарт без функций остаётся кодом.
+    Функция относится к своему профстандарту, без пар, которых пользователь не называл:
+    к следующему коду, если между ними только «профстандарта», «из» и т. п. («ТФ A/01.3
+    профстандарта 06.001»), иначе к ближайшему коду перед ней («06.001 A/01.3 и 06.002
+    B/01.6»), а если кода перед ней нет — к следующему. Профстандарт без функций остаётся
+    кодом.
     """
     standards = [(m.start(), m.group(0)) for m in PROF_STANDARD_CODE.finditer(query)]
     if not standards:
         return []
     functions = [
-        (m.start(), f"{_latin(m.group(1))}/{m.group(2)}") for m in _LABOR_FUNCTION.finditer(query)
+        (m.start(), m.end(), f"{_latin(m.group(1))}/{m.group(2)}")
+        for m in _LABOR_FUNCTION.finditer(query)
     ]
     blanked = _LABOR_FUNCTION.sub(lambda m: " " * len(m.group(0)), query)  # позиции те же
     functions += [
-        (m.start(), _latin(m.group(1) or m.group(2)))
+        (m.start(), m.end(), _latin(m.group(1) or m.group(2)))
         for m in _GENERALIZED_FUNCTION.finditer(blanked)
     ]
     paired: dict[str, list[str]] = {code: [] for _, code in standards}
-    for position, function in sorted(functions):
+    for position, end, function in sorted(functions):
         before = [code for start, code in standards if start < position]
-        paired[before[-1] if before else standards[0][1]].append(function)
+        after = [(start, code) for start, code in standards if start >= end]
+        if after and _OF_STANDARD.fullmatch(query[end : after[0][0]]):
+            paired[after[0][1]].append(function)  # «A/01.3 профстандарта 06.001»
+        else:
+            paired[before[-1] if before else after[0][1]].append(function)
     return [
         f"{code}:{function}" if function else code
         for code, functions_of in paired.items()

@@ -184,3 +184,29 @@ def test_long_article_starts_from_its_first_parts(dao: RegulationDAO) -> None:
     run(load_documents(dao, [law], FakeEmbedder()))
     hits = run(RegulationSearch(dao, FakeEmbedder()).search("ст. 7", doc_ids=["99-fz"], top_k=10))
     assert [h.id for h in hits] == [f"99-fz:ст.7:ч.{n}" for n in range(1, 11)]
+
+
+def test_functions_of_two_prof_standards_are_paired_as_written(dao: RegulationDAO) -> None:
+    """«ТФ A/01.3 профстандарта 99.001 и ТФ B/01.6 профстандарта 99.002»: у обоих
+    стандартов есть B/01.6, точно находятся только названные пары."""
+
+    def function(code: str, fcode: str) -> dict:
+        return {"id": f"ps-{code}:{fcode}", "kind": "labor_function", "number": "3.1.1",
+                "path": f"{code} › {fcode}", "text": f"Трудовая функция {fcode}",
+                "codes": [f"{code}:{fcode}"]}  # fmt: skip
+
+    standards = [
+        document(f"ps-{code}", "prof_standard", None, [function(code, f) for f in fcodes])
+        for code, fcodes in (("99.001", ("A/01.3", "B/01.6")), ("99.002", ("B/01.6",)))
+    ]
+    run(load_documents(dao, standards, FakeEmbedder()))
+    hits = run(
+        RegulationSearch(dao, FakeEmbedder()).search(
+            "ТФ A/01.3 профстандарта 99.001 и ТФ B/01.6 профстандарта 99.002",
+            doc_ids=["ps-99.001", "ps-99.002"],
+        )
+    )
+    assert sorted(h.id for h in hits if h.method == "exact") == [
+        "ps-99.001:A/01.3",
+        "ps-99.002:B/01.6",
+    ]
