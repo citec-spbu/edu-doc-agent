@@ -425,6 +425,7 @@ class SessionRunDAO:
 
         Срабатывает только если статус ещё 'queued', а resume_seq и reconcile_attempts
         не изменились. Удаляет неотправленное сообщение пользователя с sequence=expected_resume_seq.
+        resume_seq не уменьшается, чтобы повторный /reply получил свежий _job_id в ARQ.
         """
         async with self._session_factory() as db:
             stmt = (
@@ -438,7 +439,6 @@ class SessionRunDAO:
                 .values(
                     status="waiting_for_input",
                     pending_question=pending_question,
-                    resume_seq=Run.resume_seq - 1,
                     updated_at=func.clock_timestamp(),
                 )
                 .returning(Run.id)

@@ -382,7 +382,7 @@ flowchart TB
 - **`202 Accepted`** — тело `RunStatusResponse` со статусом `queued`.
 - **`404 Not Found`** — run не существует либо принадлежит другой сессии.
 - **`409 Conflict`** — run находится не в статусе `waiting_for_input`.
-- **`503 Service Unavailable` / `500 Internal Server Error`** — при сбое или таймауте постановки в Redis (либо если `enqueue_job()` вернул `None`). API компенсирует run обратно в `waiting_for_input` (восстанавливая `pending_question`, откатывая `resume_seq` на 1 и удаляя неотправленное сообщение пользователя с `sequence=resume_seq`), только если статус всё ещё `queued`, а `resume_seq` и `reconcile_attempts` не изменились. Пользователь может безопасно повторить отправку ответа.
+- **`503 Service Unavailable` / `500 Internal Server Error`** — при сбое или таймауте постановки в Redis (либо если `enqueue_job()` вернул `None`). API компенсирует run обратно в `waiting_for_input` (восстанавливая `pending_question` и удаляя неотправленное сообщение пользователя с `sequence=resume_seq`), только если статус всё ещё `queued`, а `resume_seq` и `reconcile_attempts` не изменились. Счётчик `resume_seq` при компенсации не уменьшается (остаётся монотонным), чтобы повторный `/reply` получил новый `_job_id` без коллизии с кэшем результатов ARQ.
 
 Отмена запуска: `POST /api/v1/sessions/{session_id}/runs/{run_id}/cancel`.
 
