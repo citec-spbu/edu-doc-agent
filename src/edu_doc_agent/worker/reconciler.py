@@ -25,11 +25,26 @@ class ReconcileReport:
     enqueued_count: int
 
 
-def _current_job_id(run: ReconciledRun) -> str:
-    """Текущий ARQ job_id для запуска с учётом числа восстановлений."""
+def _reconcile_job_id(run: ReconciledRun) -> str:
+    """ARQ job_id для постановки задачи Reconciler'ом."""
     if run.reconcile_attempts == 0:
+        if run.resume_seq > 0:
+            return f"{run.run_id}:resume:{run.resume_seq}"
         return str(run.run_id)
     return f"{run.run_id}:reconcile:{run.reconcile_attempts}"
+
+
+def _candidate_queue_job_ids(run: ReconciledRun) -> tuple[str, ...]:
+    """Возможные job_id, под которыми queued-кандидат может находиться в очереди Redis."""
+    if run.reconcile_pending:
+        return (_reconcile_job_id(run),)
+    if run.resume_seq > 0:
+        resume_id = f"{run.run_id}:resume:{run.resume_seq}"
+        if run.reconcile_attempts > 0:
+            # После прошлого reconcile мог прийти /reply с новым resume_seq.
+            return (resume_id, f"{run.run_id}:reconcile:{run.reconcile_attempts}")
+        return (resume_id,)
+    return (_reconcile_job_id(run),)
 
 
 class RunReconciler:
@@ -100,10 +115,14 @@ class RunReconciler:
         for candidate in queued_candidates:
             if (candidate.run_id, candidate.reconcile_attempts) in reserved_generations:
                 continue
-            job_id = _current_job_id(candidate)
+            job_ids = _candidate_queue_job_ids(candidate)
             try:
                 async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
-                    in_queue = await self._redis.zscore(self._queue_name, job_id)
+                    in_queue = None
+                    for candidate_job_id in job_ids:
+                        in_queue = await self._redis.zscore(self._queue_name, candidate_job_id)
+                        if in_queue is not None:
+                            break
             except (RedisError, TimeoutError):
                 logger.warning("Прерывание проверки queued-задач: Redis недоступен")
                 break
@@ -160,9 +179,8 @@ class RunReconciler:
     async def _enqueue_run(self, run: ReconciledRun) -> bool:
         """Доставляет одно поколение; при неизвестном исходе оставляет pending."""
         run_id_str = str(run.run_id)
-        job_id = _current_job_id(run)
-        # Поколение — fencing token: после commit его нельзя уменьшать даже
-        # при сбое Redis. Потерянные queued runs подберёт следующий проход.
+        job_id = _reconcile_job_id(run)
+        is_resume = run.resume_seq > 0
         try:
             async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
                 job = await self._redis.enqueue_job(
@@ -170,6 +188,8 @@ class RunReconciler:
                     session_id=run.session_id,
                     run_id=run_id_str,
                     expected_reconcile_attempts=run.reconcile_attempts,
+                    is_resume=is_resume,
+                    resume_seq=run.resume_seq,
                     _job_id=job_id,
                     _queue_name=self._queue_name,
                 )
