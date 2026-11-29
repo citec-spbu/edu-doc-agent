@@ -38,9 +38,9 @@ class BoundedMultipartRoute(APIRoute):
         async def receive_form(request: Request):
             # Path-параметры уже известны, тело ещё не читалось. Ленивый импорт
             # оставляет валидатор единым с остальными Documents endpoints.
-            from edu_doc_agent.api.documents_router import _validate_session_id
+            from edu_doc_agent.api.validation import validate_session_id
 
-            _validate_session_id(request.path_params["session_id"])
+            validate_session_id(request.path_params["session_id"])
             content_type, _ = parse_options_header(request.headers.get("content-type", ""))
             if request.method != "POST" or content_type != b"multipart/form-data":
                 return await handler(request)

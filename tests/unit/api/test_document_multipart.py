@@ -183,7 +183,7 @@ def test_empty_and_invalid_session_id(value):
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as error:
-        documents_router._validate_session_id(value)
+        documents_router.validate_session_id(value)
     assert error.value.status_code == 400
 
 

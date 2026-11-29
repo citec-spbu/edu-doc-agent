@@ -25,6 +25,7 @@ from fastapi.routing import APIRoute
 from edu_doc_agent.api.dependencies import get_document_dao, get_file_storage
 from edu_doc_agent.api.multipart import BoundedMultipartRoute
 from edu_doc_agent.api.schemas import DocumentListResponse, DocumentResponse
+from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.config import get_settings
 from edu_doc_agent.dao import (
     ActiveRunConflictError,
@@ -50,23 +51,24 @@ _CANONICAL_CONTENT_TYPES: dict[str, str] = {
     ".pdf": "application/pdf",
 }
 
+_DOWNLOAD_OPENAPI_CONTENT = {
+    **{
+        mime: {"schema": {"type": "string", "format": "binary"}}
+        for mime in _CANONICAL_CONTENT_TYPES.values()
+    },
+    "text/markdown": {"schema": {"type": "string", "format": "binary"}},
+    "application/json": {"schema": {"type": "string", "format": "binary"}},
+    _DEFAULT_CONTENT_TYPE: {"schema": {"type": "string", "format": "binary"}},
+}
+
 
 def _has_ascii_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ch == "\x7f" for ch in value)
 
 
-def _validate_session_id(session_id: str) -> str:
-    if not session_id or not session_id.strip() or "\x00" in session_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Некорректный идентификатор сессии.",
-        )
-    return session_id
-
-
 async def _reject_empty_session_id() -> None:
     """Пустой сегмент не совпадает с {session_id}, поэтому отклоняется явно."""
-    _validate_session_id("")
+    validate_session_id("")
 
 
 # Только четыре операции Documents API; без зависимостей и разбора multipart.
@@ -185,7 +187,7 @@ async def upload_document(
     doc_type: Annotated[str | None, Form(description="Тип документа (rpd, plan, ...)")] = None,
 ) -> DocumentResponse:
     """Загружает документ в хранилище и сохраняет его метаданные в PostgreSQL."""
-    _validate_session_id(session_id)
+    validate_session_id(session_id)
     filename, suffix = _validate_upload_filename(file.filename)
     if doc_type is not None and "\x00" in doc_type:
         raise HTTPException(status_code=400, detail="Некорректный тип документа.")
@@ -339,7 +341,7 @@ async def list_documents(
     dao: Annotated[DocumentDAO, Depends(get_document_dao)],
 ) -> DocumentListResponse:
     """Возвращает список документов, загруженных в рамках сессии."""
-    _validate_session_id(session_id)
+    validate_session_id(session_id)
     docs = await dao.list_by_session(session_id)
     return DocumentListResponse(items=[DocumentResponse.model_validate(d) for d in docs])
 
@@ -350,12 +352,10 @@ async def list_documents(
     response_class=Response,
     responses={
         200: {
-            "description": "Исходное бинарное содержимое документа (DOCX, XLSX или PDF).",
-            "content": {
-                media_type: {"schema": {"type": "string", "format": "binary"}}
-                for media_type in _CANONICAL_CONTENT_TYPES.values()
-            },
+            "description": "Содержимое документа",
+            "content": _DOWNLOAD_OPENAPI_CONTENT,
         },
+        404: {"description": "Документ не найден"},
     },
 )
 async def download_document(
@@ -365,7 +365,7 @@ async def download_document(
     storage: Annotated[FileStorage, Depends(get_file_storage)],
 ) -> Response:
     """Возвращает бинарное содержимое документа."""
-    _validate_session_id(session_id)
+    validate_session_id(session_id)
     doc = await dao.get_document(session_id=session_id, doc_id=doc_id)
     if doc is None:
         raise HTTPException(
@@ -388,7 +388,7 @@ async def download_document(
         ) from exc
 
     suffix = FilePath(doc.filename).suffix.lower()
-    media_type = _CANONICAL_CONTENT_TYPES.get(suffix, _DEFAULT_CONTENT_TYPE)
+    media_type = _CANONICAL_CONTENT_TYPES.get(suffix) or doc.content_type or _DEFAULT_CONTENT_TYPE
     fallback_name = _ascii_fallback_filename(doc.filename)
     encoded_name = quote(doc.filename, safe="")
     headers = {
@@ -411,7 +411,7 @@ async def delete_document(
     storage: Annotated[FileStorage, Depends(get_file_storage)],
 ) -> Response:
     """Принимает удаление до старта Run; принятую очистку можно повторить позже."""
-    _validate_session_id(session_id)
+    validate_session_id(session_id)
     try:
         storage_key = await dao.delete_document(session_id=session_id, doc_id=doc_id)
     except ActiveRunConflictError as exc:
