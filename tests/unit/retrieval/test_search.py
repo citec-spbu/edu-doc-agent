@@ -206,6 +206,7 @@ def test_article_parts_in_number_order() -> None:
     dao = FakeDAO(numbers=parts)
     hits = run(RegulationSearch(dao).search("ст. 13", top_k=3))
     assert dao.calls[0][1]["numbers"] == ("ст.13",)
+    assert "limit" not in dao.calls[0][1]  # лимит кандидатов не отрезает части до сортировки
     # «ч.10» в базе раньше «ч.2» по алфавиту, в выдаче — по номерам
     assert [h.id for h in hits] == [f"{LAW}:ст.13:ч.1", f"{LAW}:ст.13:ч.2", f"{LAW}:ст.13:ч.10"]
 

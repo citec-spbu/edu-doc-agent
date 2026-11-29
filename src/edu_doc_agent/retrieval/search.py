@@ -115,7 +115,10 @@ class RegulationSearch:
         if keys.codes:
             exact += await self._dao.find_by_codes(keys.codes, **filters)
         if keys.numbers:  # части статьи — по порядку номеров: ч. 2 раньше ч. 10
-            found = await self._dao.find_by_numbers(keys.numbers, **filters)
+            # без лимита кандидатов: SQL отдаёт пункты в строковом порядке id, и лимит отрезал
+            # бы «ч.6»–«ч.9» длинной статьи (они идут после «ч.50») до сортировки по номерам
+            scope = {k: v for k, v in filters.items() if k != "limit"}
+            found = await self._dao.find_by_numbers(keys.numbers, **scope)
             exact += sorted(found, key=lambda key: natural_key(key[0]))
 
         embedding = await self._embed(query) if mode != "fts" else None
