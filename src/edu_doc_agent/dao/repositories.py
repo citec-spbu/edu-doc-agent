@@ -1,10 +1,12 @@
 """Репозиторий для управления каноническим состоянием Session и Run в PostgreSQL."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import case, delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,6 +29,23 @@ class ReconciledRun:
     session_id: str
     reconcile_attempts: int
     reconcile_pending: bool = False
+    resume_seq: int = 0
+
+
+@dataclass(frozen=True)
+class ResumedRun:
+    """Результат атомарного возобновления waiting_for_input -> queued."""
+
+    run: Run
+    previous_pending_question: dict[str, Any] | None
+
+
+class InvalidRunStateError(Exception):
+    """Запуск находится в статусе, не допускающем запрошенный переход."""
+
+    def __init__(self, current_status: str) -> None:
+        self.current_status = current_status
+        super().__init__(f"Invalid run status for operation: '{current_status}'")
 
 
 @dataclass(frozen=True)
@@ -226,13 +245,18 @@ class SessionRunDAO:
             await db.commit()
             return result.scalar_one_or_none() is not None
 
-    async def mark_run_completed(
+    async def mark_run_waiting_for_input(
         self,
         run_id: UUID,
         *,
+        pending_question: dict[str, Any],
         expected_reconcile_attempts: int | None = None,
     ) -> bool:
-        """Переводит 'running' -> 'completed' (с проверкой fencing token, если задан)."""
+        """Переводит 'running' -> 'waiting_for_input' с проверкой fencing token.
+
+        Вопрос хранится только в runs.pending_question (в messages не дублируется).
+        Слот uq_runs_active_session остаётся занятым.
+        """
         conditions = [Run.id == run_id, Run.status == "running"]
         if expected_reconcile_attempts is not None:
             conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
@@ -241,12 +265,228 @@ class SessionRunDAO:
             stmt = (
                 update(Run)
                 .where(*conditions)
-                .values(status="completed", updated_at=func.clock_timestamp())
+                .values(
+                    status="waiting_for_input",
+                    pending_question=pending_question,
+                    updated_at=func.clock_timestamp(),
+                )
                 .returning(Run.id)
             )
             result = await db.execute(stmt)
             await db.commit()
             return result.scalar_one_or_none() is not None
+
+    async def mark_run_completed(
+        self,
+        run_id: UUID,
+        *,
+        expected_reconcile_attempts: int | None = None,
+        reply: str | None = None,
+        files: Sequence[Any] = (),
+    ) -> bool:
+        """В одной короткой транзакции переводит 'running' -> 'completed',
+        сохраняет reply в messages и регистрирует выходные файлы в documents.
+        """
+        conditions = [Run.id == run_id, Run.status == "running"]
+        if expected_reconcile_attempts is not None:
+            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+
+        async with self._session_factory() as db:
+            if files:
+                # Соблюдаем глобальный порядок блокировок Session -> Document (как в DELETE).
+                run_session_id = await db.scalar(select(Run.session_id).where(Run.id == run_id))
+                if run_session_id is not None:
+                    await db.execute(
+                        select(Session.id).where(Session.id == run_session_id).with_for_update()
+                    )
+
+            stmt = (
+                update(Run)
+                .where(*conditions)
+                .values(
+                    status="completed",
+                    pending_question=None,
+                    updated_at=func.clock_timestamp(),
+                )
+                .returning(Run.session_id, Run.resume_seq)
+            )
+            row = (await db.execute(stmt)).one_or_none()
+            if row is None:
+                await db.rollback()
+                return False
+
+            if reply is not None:
+                msg_stmt = (
+                    pg_insert(Message)
+                    .values(
+                        id=uuid4(),
+                        session_id=row.session_id,
+                        run_id=run_id,
+                        role="assistant",
+                        content=reply,
+                        sequence=row.resume_seq,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[Message.run_id, Message.role, Message.sequence]
+                    )
+                )
+                await db.execute(msg_stmt)
+
+            if files:
+                from edu_doc_agent.dao.documents import DocumentDAO
+
+                for file_spec in files:
+                    await DocumentDAO.register_output_document_in_session(
+                        db,
+                        session_id=row.session_id,
+                        run_id=run_id,
+                        filename=file_spec.filename,
+                        content_type=file_spec.content_type,
+                        size_bytes=file_spec.size_bytes,
+                        storage_key=file_spec.storage_key,
+                        kind=file_spec.kind,
+                        doc_id=file_spec.doc_id,
+                        doc_type=file_spec.doc_type,
+                        derived_from=file_spec.derived_from,
+                        lock_session=False,
+                    )
+
+            await db.commit()
+            return True
+
+    async def resume_waiting_run(
+        self,
+        session_id: str,
+        run_id: UUID,
+        *,
+        answer: str,
+    ) -> ResumedRun | None:
+        """Атомарно переводит 'waiting_for_input' -> 'queued' и сохраняет ответ пользователя.
+
+        Возвращает None, если run не найден в рамках session_id.
+        Бросает InvalidRunStateError, если статус != 'waiting_for_input'.
+        """
+        async with self._session_factory() as db:
+            run = await db.scalar(
+                select(Run).where(Run.id == run_id, Run.session_id == session_id).with_for_update()
+            )
+            if run is None:
+                return None
+            if run.status != "waiting_for_input":
+                raise InvalidRunStateError(run.status)
+
+            previous_question = run.pending_question
+            new_resume_seq = run.resume_seq + 1
+
+            msg_stmt = (
+                pg_insert(Message)
+                .values(
+                    id=uuid4(),
+                    session_id=session_id,
+                    run_id=run_id,
+                    role="user",
+                    content=answer,
+                    sequence=new_resume_seq,
+                )
+                .on_conflict_do_update(
+                    index_elements=[Message.run_id, Message.role, Message.sequence],
+                    set_={"content": answer},
+                )
+            )
+            await db.execute(msg_stmt)
+
+            updated = (
+                await db.execute(
+                    update(Run)
+                    .where(Run.id == run_id)
+                    .values(
+                        status="queued",
+                        resume_seq=new_resume_seq,
+                        pending_question=None,
+                        reconcile_pending=False,
+                        last_queue_check_at=None,
+                        updated_at=func.clock_timestamp(),
+                    )
+                    .returning(Run)
+                )
+            ).scalar_one()
+            await db.commit()
+            return ResumedRun(run=updated, previous_pending_question=previous_question)
+
+    async def compensate_failed_resume(
+        self,
+        run_id: UUID,
+        *,
+        expected_resume_seq: int,
+        expected_reconcile_attempts: int,
+        pending_question: dict[str, Any] | None,
+    ) -> bool:
+        """Откатывает 'queued' обратно в 'waiting_for_input' после сбоя постановки resume-job.
+
+        Срабатывает только если статус ещё 'queued', а resume_seq и reconcile_attempts
+        не изменились. Удаляет неотправленное сообщение пользователя с sequence=expected_resume_seq.
+        """
+        async with self._session_factory() as db:
+            stmt = (
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == "queued",
+                    Run.resume_seq == expected_resume_seq,
+                    Run.reconcile_attempts == expected_reconcile_attempts,
+                )
+                .values(
+                    status="waiting_for_input",
+                    pending_question=pending_question,
+                    resume_seq=Run.resume_seq - 1,
+                    updated_at=func.clock_timestamp(),
+                )
+                .returning(Run.id)
+            )
+            reverted = (await db.execute(stmt)).scalar_one_or_none()
+            if reverted is None:
+                await db.rollback()
+                return False
+
+            await db.execute(
+                delete(Message).where(
+                    Message.run_id == run_id,
+                    Message.role == "user",
+                    Message.sequence == expected_resume_seq,
+                )
+            )
+            await db.commit()
+            return True
+
+    async def cancel_run(self, session_id: str, run_id: UUID) -> Run | None:
+        """Атомарно переводит 'waiting_for_input' или 'queued' в 'cancelled'.
+
+        Возвращает None, если (session_id, run_id) не найден.
+        Бросает InvalidRunStateError для 'running' и уже терминальных статусов.
+        """
+        async with self._session_factory() as db:
+            run = await db.scalar(
+                select(Run).where(Run.id == run_id, Run.session_id == session_id).with_for_update()
+            )
+            if run is None:
+                return None
+            if run.status not in ("queued", "waiting_for_input"):
+                raise InvalidRunStateError(run.status)
+
+            updated = (
+                await db.execute(
+                    update(Run)
+                    .where(Run.id == run_id)
+                    .values(
+                        status="cancelled",
+                        pending_question=None,
+                        updated_at=func.clock_timestamp(),
+                    )
+                    .returning(Run)
+                )
+            ).scalar_one()
+            await db.commit()
+            return updated
 
     async def mark_run_failed(
         self,
@@ -357,7 +597,13 @@ class SessionRunDAO:
                     updated_at=func.clock_timestamp(),
                     last_queue_check_at=None,
                 )
-                .returning(Run.id, Run.session_id, Run.reconcile_attempts, Run.reconcile_pending)
+                .returning(
+                    Run.id,
+                    Run.session_id,
+                    Run.reconcile_attempts,
+                    Run.reconcile_pending,
+                    Run.resume_seq,
+                )
             )
             result = await db.execute(stmt)
             await db.commit()
@@ -367,6 +613,7 @@ class SessionRunDAO:
                     session_id=row.session_id,
                     reconcile_attempts=row.reconcile_attempts,
                     reconcile_pending=row.reconcile_pending,
+                    resume_seq=row.resume_seq,
                 )
                 for row in result.all()
             ]
@@ -386,7 +633,13 @@ class SessionRunDAO:
         last_checked = func.coalesce(Run.last_queue_check_at, Run.updated_at)
         async with self._session_factory() as db:
             stmt = (
-                select(Run.id, Run.session_id, Run.reconcile_attempts, Run.reconcile_pending)
+                select(
+                    Run.id,
+                    Run.session_id,
+                    Run.reconcile_attempts,
+                    Run.reconcile_pending,
+                    Run.resume_seq,
+                )
                 .where(
                     Run.status == "queued",
                     last_checked < cutoff,
@@ -401,6 +654,7 @@ class SessionRunDAO:
                     session_id=row.session_id,
                     reconcile_attempts=row.reconcile_attempts,
                     reconcile_pending=row.reconcile_pending,
+                    resume_seq=row.resume_seq,
                 )
                 for row in result.all()
             ]
@@ -453,7 +707,13 @@ class SessionRunDAO:
                     updated_at=Run.updated_at,
                     last_queue_check_at=func.clock_timestamp(),
                 )
-                .returning(Run.id, Run.session_id, Run.reconcile_attempts, Run.reconcile_pending)
+                .returning(
+                    Run.id,
+                    Run.session_id,
+                    Run.reconcile_attempts,
+                    Run.reconcile_pending,
+                    Run.resume_seq,
+                )
             )
             result = await db.execute(stmt)
             await db.commit()
@@ -465,6 +725,7 @@ class SessionRunDAO:
                 session_id=row.session_id,
                 reconcile_attempts=row.reconcile_attempts,
                 reconcile_pending=row.reconcile_pending,
+                resume_seq=row.resume_seq,
             )
 
     async def confirm_reconcile_enqueue(
