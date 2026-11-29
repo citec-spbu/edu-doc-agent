@@ -44,12 +44,13 @@ def test_enqueue_failure_preserves_generations(error: Exception) -> None:
     asyncio.run(scenario())
 
 
-def test_reconciler_includes_generation_in_job_payload() -> None:
+@pytest.mark.parametrize("resume_seq", [0, 3])
+def test_reconciler_includes_generation_in_job_payload(resume_seq: int) -> None:
     reconciler_module = importlib.import_module("edu_doc_agent.worker.reconciler")
 
     async def scenario() -> None:
         dao = AsyncMock(spec=SessionRunDAO)
-        run = ReconciledRun(uuid4(), "synthetic-session", 2)
+        run = ReconciledRun(uuid4(), "synthetic-session", 2, resume_seq=resume_seq)
         dao.fail_exhausted_stale_running_runs.return_value = []
         dao.requeue_stale_running_runs.return_value = [run]
         dao.list_stale_queued_runs.return_value = []
@@ -62,7 +63,9 @@ def test_reconciler_includes_generation_in_job_payload() -> None:
         assert report.enqueued_count == 1
         payload = redis.enqueue_job.call_args.kwargs
         assert payload["expected_reconcile_attempts"] == 2
-        assert payload["_job_id"] == f"{run.run_id}:reconcile:2"
+        assert payload["resume_seq"] == resume_seq
+        resume_suffix = f":resume:{resume_seq}" if resume_seq else ""
+        assert payload["_job_id"] == f"{run.run_id}{resume_suffix}:reconcile:2"
 
     asyncio.run(scenario())
 
@@ -77,7 +80,7 @@ def test_old_job_on_last_try_cannot_claim_recovered_run(
         dao = InMemorySessionRunDAO()
         run = await dao.create_queued_run("synthetic-session")
         run.reconcile_attempts = 2
-        logic = AsyncMock(side_effect=asyncio.CancelledError)
+        logic = AsyncMock(return_value=None, side_effect=asyncio.CancelledError)
         monkeypatch.setattr(tasks, "_stub_session_logic", logic)
         # Старые API-задачи не имеют поколения в payload и относятся к поколению 0.
         payload = {"expected_reconcile_attempts": generation} if generation else {}
@@ -118,6 +121,71 @@ def redis_for_reconcile(queue_name: str = "arq:queue") -> AsyncMock:
     redis.zscore = AsyncMock(return_value=None)
     redis.exists = AsyncMock(return_value=0)
     return redis
+
+
+def test_queued_recovery_ignores_jobs_from_previous_steps_and_generations() -> None:
+    reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("synthetic-session")
+        run.resume_seq = 2
+        run.reconcile_attempts = 1
+        run.updated_at -= timedelta(minutes=5)
+        redis = redis_for_reconcile()
+        obsolete_ids = {
+            f"{run.id}:resume:1:reconcile:1",
+            f"{run.id}:resume:2",
+            f"{run.id}:reconcile:1",
+        }
+
+        async def score(queue_name: str, job_id: str) -> int | None:
+            return 1 if job_id in obsolete_ids else None
+
+        redis.zscore.side_effect = score
+        report = await reconciler_class(dao=dao, redis=redis).reconcile()
+
+        assert report.enqueued_count == 1
+        redis.zscore.assert_awaited_once_with("arq:queue", f"{run.id}:resume:2:reconcile:1")
+        redis.enqueue_job.assert_awaited_once_with(
+            "process_session_task",
+            session_id=run.session_id,
+            run_id=str(run.id),
+            expected_reconcile_attempts=2,
+            is_resume=True,
+            resume_seq=2,
+            _job_id=f"{run.id}:resume:2:reconcile:2",
+            _queue_name="arq:queue",
+        )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("generation", [1, 3])
+def test_queued_scan_does_not_mutate_a_fresh_requeue_of_same_step(generation: int) -> None:
+    reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("synthetic-session")
+        run.resume_seq = 2
+        run.reconcile_attempts = generation
+        run.updated_at -= timedelta(minutes=5)
+        redis = redis_for_reconcile()
+
+        async def score(queue_name: str, job_id: str) -> None:
+            token = {"expected_reconcile_attempts": generation, "expected_resume_seq": 2}
+            assert await dao.claim_run_for_execution(run.id, **token) == generation
+            assert await dao.requeue_running_run(run.id, **token)
+
+        redis.zscore.side_effect = score
+        report = await reconciler_class(dao=dao, redis=redis).reconcile()
+
+        assert (report.failed_count, report.requeued_count, report.enqueued_count) == (0, 0, 0)
+        assert (run.status, run.reconcile_attempts, run.resume_seq) == ("queued", generation, 2)
+        redis.enqueue_job.assert_not_awaited()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("generation", [1, 3])

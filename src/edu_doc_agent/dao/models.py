@@ -113,6 +113,15 @@ class Run(Base):
         back_populates="run", cascade="all, delete-orphan"
     )
 
+    @property
+    def pending_question_with_id(self) -> dict[str, Any] | None:
+        """Дополняет сохранённый до введения question_id вопрос стабильным идентификатором."""
+        question = self.pending_question
+        if question is None or "question_id" in question:
+            return question
+        question_id = uuid.uuid5(self.id, str(self.resume_seq))
+        return {**question, "question_id": str(question_id)}
+
 
 class Message(Base):
     __tablename__ = "messages"

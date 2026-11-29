@@ -30,6 +30,7 @@ class ReconciledRun:
     reconcile_attempts: int
     reconcile_pending: bool = False
     resume_seq: int = 0
+    last_checked_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class ResumedRun:
     """Результат атомарного возобновления waiting_for_input -> queued."""
 
     run: Run
-    previous_pending_question: dict[str, Any] | None
+    previous_pending_question: dict[str, Any]
 
 
 class InvalidRunStateError(Exception):
@@ -46,6 +47,10 @@ class InvalidRunStateError(Exception):
     def __init__(self, current_status: str) -> None:
         self.current_status = current_status
         super().__init__(f"Invalid run status for operation: '{current_status}'")
+
+
+class PendingQuestionMismatchError(Exception):
+    """Идентификатор ответа не совпадает с текущим вопросом запуска."""
 
 
 @dataclass(frozen=True)
@@ -172,7 +177,7 @@ class SessionRunDAO:
         error_message: str | None = None,
     ) -> bool:
         """Компенсация при сбое постановки в Redis:
-        переводит в 'failed' только исходное поколение, ещё находящееся в 'queued'.
+        переводит в 'failed' только исходную задачу, которую worker ещё не захватил.
         """
         values: dict[str, object] = {"status": "failed", "updated_at": func.clock_timestamp()}
         if error_message is not None:
@@ -181,7 +186,13 @@ class SessionRunDAO:
         async with self._session_factory() as db:
             stmt = (
                 update(Run)
-                .where(Run.id == run_id, Run.status == "queued", Run.reconcile_attempts == 0)
+                .where(
+                    Run.id == run_id,
+                    Run.status == "queued",
+                    Run.reconcile_attempts == 0,
+                    Run.resume_seq == 0,
+                    Run.last_heartbeat_at.is_(None),
+                )
                 .values(**values)
                 .returning(Run.id)
             )
@@ -194,12 +205,13 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> int | None:
         """Атомарный переход 'queued' -> 'running'.
 
-        Возвращает захваченное поколение (reconcile_attempts) как fencing token,
-        или None, если Run уже не в 'queued' или поколение задачи устарело.
-        Задачи без явно переданного поколения относятся к исходному поколению 0.
+        Возвращает reconcile_attempts захваченного поколения или None, если
+        статус, reconcile_attempts или resume_seq больше не соответствуют задаче.
+        Задачи без явно переданных счётчиков относятся к исходному шагу.
         """
         async with self._session_factory() as db:
             stmt = (
@@ -208,6 +220,7 @@ class SessionRunDAO:
                     Run.id == run_id,
                     Run.status == "queued",
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.resume_seq == expected_resume_seq,
                 )
                 .values(
                     status="running",
@@ -227,12 +240,16 @@ class SessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> bool:
-        """Обновляет last_heartbeat_at для 'running' (с проверкой fencing token, если задан)."""
-        conditions = [Run.id == run_id, Run.status == "running"]
-        if expected_reconcile_attempts is not None:
-            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+        """Обновляет last_heartbeat_at для захваченного шага в 'running'."""
+        conditions = (
+            Run.id == run_id,
+            Run.status == "running",
+            Run.reconcile_attempts == expected_reconcile_attempts,
+            Run.resume_seq == expected_resume_seq,
+        )
 
         async with self._session_factory() as db:
             stmt = (
@@ -250,16 +267,20 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         pending_question: dict[str, Any],
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> bool:
-        """Переводит 'running' -> 'waiting_for_input' с проверкой fencing token.
+        """Переводит захваченный шаг из 'running' в 'waiting_for_input'.
 
         Вопрос хранится только в runs.pending_question (в messages не дублируется).
         Слот uq_runs_active_session остаётся занятым.
         """
-        conditions = [Run.id == run_id, Run.status == "running"]
-        if expected_reconcile_attempts is not None:
-            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+        conditions = (
+            Run.id == run_id,
+            Run.status == "running",
+            Run.reconcile_attempts == expected_reconcile_attempts,
+            Run.resume_seq == expected_resume_seq,
+        )
 
         async with self._session_factory() as db:
             stmt = (
@@ -267,7 +288,7 @@ class SessionRunDAO:
                 .where(*conditions)
                 .values(
                     status="waiting_for_input",
-                    pending_question=pending_question,
+                    pending_question={**pending_question, "question_id": str(uuid4())},
                     updated_at=func.clock_timestamp(),
                 )
                 .returning(Run.id)
@@ -280,16 +301,20 @@ class SessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
         reply: str | None = None,
         files: Sequence[Any] = (),
     ) -> bool:
         """В одной короткой транзакции переводит 'running' -> 'completed',
         сохраняет reply в messages и регистрирует выходные файлы в documents.
         """
-        conditions = [Run.id == run_id, Run.status == "running"]
-        if expected_reconcile_attempts is not None:
-            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+        conditions = (
+            Run.id == run_id,
+            Run.status == "running",
+            Run.reconcile_attempts == expected_reconcile_attempts,
+            Run.resume_seq == expected_resume_seq,
+        )
 
         async with self._session_factory() as db:
             if files:
@@ -359,14 +384,25 @@ class SessionRunDAO:
         session_id: str,
         run_id: UUID,
         *,
+        question_id: UUID,
         answer: str,
     ) -> ResumedRun | None:
         """Атомарно переводит 'waiting_for_input' -> 'queued' и сохраняет ответ пользователя.
 
         Возвращает None, если run не найден в рамках session_id.
         Бросает InvalidRunStateError, если статус != 'waiting_for_input'.
+        Бросает PendingQuestionMismatchError, если ответ относится к другому вопросу.
         """
         async with self._session_factory() as db:
+            # Берём блокировку внешнего ключа Message до Run, чтобы соблюдать порядок
+            # Session -> Run при одновременной регистрации выходного документа.
+            session = await db.scalar(
+                select(Session.id)
+                .where(Session.id == session_id)
+                .with_for_update(read=True, key_share=True)
+            )
+            if session is None:
+                return None
             run = await db.scalar(
                 select(Run).where(Run.id == run_id, Run.session_id == session_id).with_for_update()
             )
@@ -375,7 +411,9 @@ class SessionRunDAO:
             if run.status != "waiting_for_input":
                 raise InvalidRunStateError(run.status)
 
-            previous_question = run.pending_question
+            previous_question = run.pending_question_with_id
+            if previous_question is None or previous_question["question_id"] != str(question_id):
+                raise PendingQuestionMismatchError
             new_resume_seq = run.resume_seq + 1
 
             msg_stmt = (
@@ -405,6 +443,7 @@ class SessionRunDAO:
                         pending_question=None,
                         reconcile_pending=False,
                         last_queue_check_at=None,
+                        last_heartbeat_at=None,
                         updated_at=func.clock_timestamp(),
                     )
                     .returning(Run)
@@ -419,12 +458,12 @@ class SessionRunDAO:
         *,
         expected_resume_seq: int,
         expected_reconcile_attempts: int,
-        pending_question: dict[str, Any] | None,
+        pending_question: dict[str, Any],
     ) -> bool:
         """Откатывает 'queued' обратно в 'waiting_for_input' после сбоя постановки resume-job.
 
-        Срабатывает только если статус ещё 'queued', а resume_seq и reconcile_attempts
-        не изменились. Удаляет неотправленное сообщение пользователя с sequence=expected_resume_seq.
+        Срабатывает до первого захвата воркером, пока статус 'queued', а resume_seq
+        и reconcile_attempts не изменились. Удаляет ответ не принятой воркером задачи.
         resume_seq не уменьшается, чтобы повторный /reply получил свежий _job_id в ARQ.
         """
         async with self._session_factory() as db:
@@ -435,6 +474,7 @@ class SessionRunDAO:
                     Run.status == "queued",
                     Run.resume_seq == expected_resume_seq,
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.last_heartbeat_at.is_(None),
                 )
                 .values(
                     status="waiting_for_input",
@@ -492,13 +532,17 @@ class SessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
         error_message: str | None = None,
     ) -> bool:
-        """Переводит активный Run ('queued' или 'running') в 'failed'."""
-        conditions = [Run.id == run_id, Run.status.in_(("queued", "running"))]
-        if expected_reconcile_attempts is not None:
-            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+        """Переводит захваченный worker'ом Run из 'running' в 'failed'."""
+        conditions = (
+            Run.id == run_id,
+            Run.status == "running",
+            Run.reconcile_attempts == expected_reconcile_attempts,
+            Run.resume_seq == expected_resume_seq,
+        )
 
         values: dict[str, object] = {"status": "failed", "updated_at": func.clock_timestamp()}
         if error_message is not None:
@@ -514,12 +558,16 @@ class SessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> bool:
         """Возвращает 'running' -> 'queued' при штатной отмене задачи воркера."""
-        conditions = [Run.id == run_id, Run.status == "running"]
-        if expected_reconcile_attempts is not None:
-            conditions.append(Run.reconcile_attempts == expected_reconcile_attempts)
+        conditions = (
+            Run.id == run_id,
+            Run.status == "running",
+            Run.reconcile_attempts == expected_reconcile_attempts,
+            Run.resume_seq == expected_resume_seq,
+        )
 
         async with self._session_factory() as db:
             stmt = (
@@ -627,7 +675,8 @@ class SessionRunDAO:
         """Возвращает самых давно не проверявшихся 'queued', старше порога.
 
         После проверки job last_queue_check_at сдвигает её в конец обхода,
-        сохраняя updated_at как время перехода в статус.
+        сохраняя updated_at как время перехода в статус. Снимок last_checked_at
+        перестаёт совпадать после повторного перехода в 'queued' или новой проверки.
         """
         cutoff = func.clock_timestamp() - timedelta(seconds=stale_queued_seconds)
         last_checked = func.coalesce(Run.last_queue_check_at, Run.updated_at)
@@ -639,6 +688,7 @@ class SessionRunDAO:
                     Run.reconcile_attempts,
                     Run.reconcile_pending,
                     Run.resume_seq,
+                    last_checked.label("last_checked_at"),
                 )
                 .where(
                     Run.status == "queued",
@@ -655,6 +705,7 @@ class SessionRunDAO:
                     reconcile_attempts=row.reconcile_attempts,
                     reconcile_pending=row.reconcile_pending,
                     resume_seq=row.resume_seq,
+                    last_checked_at=row.last_checked_at,
                 )
                 for row in result.all()
             ]
@@ -664,9 +715,17 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
         error_message: str = _ERROR_RECONCILE_EXHAUSTED,
     ) -> bool:
         """Атомарно переводит потерянный 'queued' run в 'failed' (poison pill)."""
+        conditions = []
+        if expected_last_checked_at is not None:
+            conditions.append(
+                func.coalesce(Run.last_queue_check_at, Run.updated_at) == expected_last_checked_at
+            )
+
         async with self._session_factory() as db:
             stmt = (
                 update(Run)
@@ -674,6 +733,8 @@ class SessionRunDAO:
                     Run.id == run_id,
                     Run.status == "queued",
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.resume_seq == expected_resume_seq,
+                    *conditions,
                     Run.reconcile_pending.is_(False),
                 )
                 .values(
@@ -690,8 +751,16 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
     ) -> ReconciledRun | None:
         """Резервирует новое поколение потерянного 'queued', если нет ожидающей доставки."""
+        conditions = []
+        if expected_last_checked_at is not None:
+            conditions.append(
+                func.coalesce(Run.last_queue_check_at, Run.updated_at) == expected_last_checked_at
+            )
+
         async with self._session_factory() as db:
             stmt = (
                 update(Run)
@@ -699,6 +768,8 @@ class SessionRunDAO:
                     Run.id == run_id,
                     Run.status == "queued",
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.resume_seq == expected_resume_seq,
+                    *conditions,
                     Run.reconcile_pending.is_(False),
                 )
                 .values(
@@ -733,6 +804,7 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
     ) -> bool:
         """Подтверждает доставку поколения; повторное подтверждение безопасно."""
         async with self._session_factory() as db:
@@ -740,7 +812,9 @@ class SessionRunDAO:
                 update(Run)
                 .where(
                     Run.id == run_id,
+                    Run.status == "queued",
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.resume_seq == expected_resume_seq,
                     Run.reconcile_pending.is_(True),
                 )
                 .values(reconcile_pending=False, updated_at=Run.updated_at)
@@ -754,8 +828,16 @@ class SessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
     ) -> bool:
         """Переносит проверенный queued run в конец обхода, не меняя поколение."""
+        conditions = []
+        if expected_last_checked_at is not None:
+            conditions.append(
+                func.coalesce(Run.last_queue_check_at, Run.updated_at) == expected_last_checked_at
+            )
+
         async with self._session_factory() as db:
             result = await db.execute(
                 update(Run)
@@ -763,6 +845,8 @@ class SessionRunDAO:
                     Run.id == run_id,
                     Run.status == "queued",
                     Run.reconcile_attempts == expected_reconcile_attempts,
+                    Run.resume_seq == expected_resume_seq,
+                    *conditions,
                 )
                 .values(last_queue_check_at=func.clock_timestamp(), updated_at=Run.updated_at)
                 .returning(Run.id)

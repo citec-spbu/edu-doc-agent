@@ -9,6 +9,7 @@ from arq.constants import result_key_prefix
 from redis.exceptions import RedisError
 
 from edu_doc_agent.dao import ReconciledRun, SessionRunDAO
+from edu_doc_agent.job_ids import process_session_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -23,28 +24,6 @@ class ReconcileReport:
     failed_count: int
     requeued_count: int
     enqueued_count: int
-
-
-def _reconcile_job_id(run: ReconciledRun) -> str:
-    """ARQ job_id для постановки задачи Reconciler'ом."""
-    if run.reconcile_attempts == 0:
-        if run.resume_seq > 0:
-            return f"{run.run_id}:resume:{run.resume_seq}"
-        return str(run.run_id)
-    return f"{run.run_id}:reconcile:{run.reconcile_attempts}"
-
-
-def _candidate_queue_job_ids(run: ReconciledRun) -> tuple[str, ...]:
-    """Возможные job_id, под которыми queued-кандидат может находиться в очереди Redis."""
-    if run.reconcile_pending:
-        return (_reconcile_job_id(run),)
-    if run.resume_seq > 0:
-        resume_id = f"{run.run_id}:resume:{run.resume_seq}"
-        if run.reconcile_attempts > 0:
-            # После прошлого reconcile мог прийти /reply с новым resume_seq.
-            return (resume_id, f"{run.run_id}:reconcile:{run.reconcile_attempts}")
-        return (resume_id,)
-    return (_reconcile_job_id(run),)
 
 
 class RunReconciler:
@@ -96,7 +75,9 @@ class RunReconciler:
             max_reconcile_attempts=self._max_reconcile_attempts,
             limit=self._batch_limit,
         )
-        reserved_generations = {(run.run_id, run.reconcile_attempts) for run in reserved_runs}
+        reserved_generations = {
+            (run.run_id, run.resume_seq, run.reconcile_attempts) for run in reserved_runs
+        }
         requeued_count = len(reserved_runs)
         enqueued_count = 0
         # Доставляем сразу после резервирования: обход queued-страницы может
@@ -113,16 +94,17 @@ class RunReconciler:
             limit=self._batch_limit,
         )
         for candidate in queued_candidates:
-            if (candidate.run_id, candidate.reconcile_attempts) in reserved_generations:
+            generation = (candidate.run_id, candidate.resume_seq, candidate.reconcile_attempts)
+            if generation in reserved_generations:
                 continue
-            job_ids = _candidate_queue_job_ids(candidate)
+            job_id = process_session_job_id(
+                candidate.run_id,
+                resume_seq=candidate.resume_seq,
+                reconcile_attempts=candidate.reconcile_attempts,
+            )
             try:
                 async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
-                    in_queue = None
-                    for candidate_job_id in job_ids:
-                        in_queue = await self._redis.zscore(self._queue_name, candidate_job_id)
-                        if in_queue is not None:
-                            break
+                    in_queue = await self._redis.zscore(self._queue_name, job_id)
             except (RedisError, TimeoutError):
                 logger.warning("Прерывание проверки queued-задач: Redis недоступен")
                 break
@@ -132,10 +114,13 @@ class RunReconciler:
                     await self._dao.confirm_reconcile_enqueue(
                         candidate.run_id,
                         expected_reconcile_attempts=candidate.reconcile_attempts,
+                        expected_resume_seq=candidate.resume_seq,
                     )
                 await self._dao.mark_queued_run_checked(
                     candidate.run_id,
                     expected_reconcile_attempts=candidate.reconcile_attempts,
+                    expected_resume_seq=candidate.resume_seq,
+                    expected_last_checked_at=candidate.last_checked_at,
                 )
                 continue
 
@@ -147,6 +132,8 @@ class RunReconciler:
                 if await self._dao.fail_stale_queued_run(
                     candidate.run_id,
                     expected_reconcile_attempts=candidate.reconcile_attempts,
+                    expected_resume_seq=candidate.resume_seq,
+                    expected_last_checked_at=candidate.last_checked_at,
                 ):
                     failed_ids.append(candidate.run_id)
                     logger.error(
@@ -159,6 +146,8 @@ class RunReconciler:
                 bumped = await self._dao.bump_stale_queued_run(
                     candidate.run_id,
                     expected_reconcile_attempts=candidate.reconcile_attempts,
+                    expected_resume_seq=candidate.resume_seq,
+                    expected_last_checked_at=candidate.last_checked_at,
                 )
                 if bumped is None:
                     continue
@@ -179,7 +168,9 @@ class RunReconciler:
     async def _enqueue_run(self, run: ReconciledRun) -> bool:
         """Доставляет одно поколение; при неизвестном исходе оставляет pending."""
         run_id_str = str(run.run_id)
-        job_id = _reconcile_job_id(run)
+        job_id = process_session_job_id(
+            run.run_id, resume_seq=run.resume_seq, reconcile_attempts=run.reconcile_attempts
+        )
         is_resume = run.resume_seq > 0
         try:
             async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
@@ -230,6 +221,7 @@ class RunReconciler:
         await self._dao.confirm_reconcile_enqueue(
             run.run_id,
             expected_reconcile_attempts=run.reconcile_attempts,
+            expected_resume_seq=run.resume_seq,
         )
         logger.info(
             "Run восстановлен или уже присутствует в очереди: "

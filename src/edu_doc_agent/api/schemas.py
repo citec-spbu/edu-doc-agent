@@ -52,6 +52,7 @@ class ProcessRequest(BaseModel):
 class ReplyRequest(BaseModel):
     """Тело запроса с ответом пользователя на вопрос графа (waiting_for_input)."""
 
+    question_id: UUID = Field(..., description="Идентификатор вопроса из статуса запуска")
     answer: str = Field(..., description="Ответ пользователя на уточняющий вопрос")
 
     @field_validator("answer")
@@ -78,6 +79,7 @@ class ProcessResponse(BaseModel):
 class PendingQuestionResponse(BaseModel):
     """Уточняющий вопрос или запрос подтверждения от графа при waiting_for_input."""
 
+    question_id: UUID = Field(..., description="Идентификатор вопроса для отправки ответа")
     type: QuestionType = Field(
         ..., description="Тип обращения (clarification, missing_data, confirmation)"
     )

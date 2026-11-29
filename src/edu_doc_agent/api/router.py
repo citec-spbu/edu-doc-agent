@@ -42,10 +42,12 @@ from edu_doc_agent.dao import (
     InvalidRunStateError,
     Message,
     MessageDAO,
+    PendingQuestionMismatchError,
     Run,
     SessionAlreadyExistsError,
     SessionRunDAO,
 )
+from edu_doc_agent.job_ids import process_session_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -68,8 +70,10 @@ def _build_run_status_response(
 ) -> RunStatusResponse:
     """Собирает RunStatusResponse по единому контракту для /runs/{run_id} и снимка сессии."""
     question: PendingQuestionResponse | None = None
-    if run.status == "waiting_for_input" and run.pending_question is not None:
-        question = PendingQuestionResponse.model_validate(run.pending_question)
+    if run.status == "waiting_for_input":
+        question_payload = run.pending_question_with_id
+        if question_payload is not None:
+            question = PendingQuestionResponse.model_validate(question_payload)
 
     files = [DocumentResponse.model_validate(doc) for doc in output_docs]
     error_message = run.error_message if run.status == "failed" else None
@@ -148,7 +152,7 @@ async def _compensate_failed_resume(
     *,
     expected_resume_seq: int,
     expected_reconcile_attempts: int,
-    pending_question: dict[str, Any] | None,
+    pending_question: dict[str, Any],
 ) -> None:
     """Возвращает Run в 'waiting_for_input' после сбоя постановки resume-job в Redis."""
     try:
@@ -342,8 +346,14 @@ async def reply_to_run(
         resumed = await dao.resume_waiting_run(
             session_id=session_id,
             run_id=run_id,
+            question_id=body.question_id,
             answer=body.answer,
         )
+    except PendingQuestionMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ответ относится к другому вопросу. Получите актуальный статус запуска.",
+        ) from exc
     except InvalidRunStateError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -358,7 +368,9 @@ async def reply_to_run(
 
     run = resumed.run
     run_id_str = str(run_id)
-    job_id = f"{run_id_str}:resume:{run.resume_seq}"
+    job_id = process_session_job_id(
+        run_id_str, resume_seq=run.resume_seq, reconcile_attempts=run.reconcile_attempts
+    )
 
     async def _compensate() -> None:
         await _compensate_failed_resume(

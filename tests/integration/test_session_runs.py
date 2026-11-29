@@ -5,7 +5,7 @@ import importlib
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import httpx
 import pytest
@@ -32,6 +32,7 @@ from edu_doc_agent.dao import (
     SessionRunDAO,
 )
 from edu_doc_agent.main import app
+from edu_doc_agent.worker.outcomes import OutputFileSpec
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
 
 pytestmark = pytest.mark.integration
@@ -183,7 +184,13 @@ def test_get_run_returns_concrete_status_scoped_results(
             response = await client.get(f"/api/v1/sessions/results/runs/{run.id}")
         assert response.status_code == 200, response.text
         body = response.json()
-        assert body["question"] == (question if status == "waiting_for_input" else None)
+        if status == "waiting_for_input":
+            assert body["question"] == {
+                **question,
+                "question_id": str(uuid5(run.id, str(run.resume_seq))),
+            }
+        else:
+            assert body["question"] is None
         assert body["reply"] == (
             "Проверка завершена: найдено два замечания." if status == "completed" else None
         )
@@ -1071,7 +1078,7 @@ def test_old_arq_job_cannot_claim_a_new_generation_on_last_try(
                 run.id, expected_reconcile_attempts=generation + 1
             )
 
-        logic = AsyncMock(side_effect=asyncio.CancelledError)
+        logic = AsyncMock(return_value=None, side_effect=asyncio.CancelledError)
         monkeypatch.setattr(tasks, "_stub_session_logic", logic)
         payload = {"expected_reconcile_attempts": job_generation} if job_generation else {}
         result = await tasks.process_session_task(
@@ -1155,6 +1162,93 @@ def test_pending_last_delivery_cannot_be_failed_or_replaced(
         assert await run_dao.confirm_reconcile_enqueue(run.id, expected_reconcile_attempts=3)
         assert not await run_dao.confirm_reconcile_enqueue(run.id, expected_reconcile_attempts=3)
         assert await run_dao.fail_stale_queued_run(run.id, expected_reconcile_attempts=3)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_db_fences_worker_writes_from_previous_resume_step(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-resume", input_message="Запуск")
+        question = {"type": "clarification", "question": "Какой документ проверить?"}
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        assert await run_dao.mark_run_waiting_for_input(run.id, pending_question=question)
+        paused = await read_run(run_sessions, run.id)
+        question_id = UUID(paused.pending_question["question_id"])
+        assert await run_dao.resume_waiting_run(
+            run.session_id, run.id, question_id=question_id, answer="План"
+        )
+        assert not await run_dao.mark_failed_if_queued(run.id)
+        assert await run_dao.claim_run_for_execution(run.id) is None
+        assert await run_dao.claim_run_for_execution(run.id, expected_resume_seq=1) == 0
+        active = await read_run(run_sessions, run.id)
+        assert not await run_dao.touch_heartbeat(run.id)
+        assert not await run_dao.requeue_running_run(run.id)
+        assert not await run_dao.mark_run_failed(run.id)
+        assert not await run_dao.mark_run_waiting_for_input(run.id, pending_question=question)
+        assert not await run_dao.mark_run_completed(
+            run.id,
+            reply="Устаревший ответ",
+            files=(
+                OutputFileSpec(
+                    filename="stale.docx",
+                    content_type="application/octet-stream",
+                    size_bytes=10,
+                    storage_key="synthetic/stale.docx",
+                    kind="check_protocol",
+                ),
+            ),
+        )
+        stored = await read_run(run_sessions, run.id)
+        assert (stored.status, stored.resume_seq, stored.pending_question) == ("running", 1, None)
+        assert stored.last_heartbeat_at == active.last_heartbeat_at
+        async with run_sessions() as db:
+            assert (
+                await db.scalar(
+                    select(func.count()).select_from(Message).where(Message.role == "assistant")
+                )
+                == 0
+            )
+            assert await db.scalar(select(func.count()).select_from(Document)) == 0
+        assert await run_dao.mark_run_completed(run.id, expected_resume_seq=1)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_db_queued_reconciliation_snapshot_expires_on_same_step_requeue(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-requeue")
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(updated_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        [candidate] = await run_dao.list_stale_queued_runs(stale_queued_seconds=120)
+        assert candidate.last_checked_at is not None
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        assert await run_dao.requeue_running_run(run.id)
+        old = {
+            "expected_reconcile_attempts": candidate.reconcile_attempts,
+            "expected_resume_seq": candidate.resume_seq,
+            "expected_last_checked_at": candidate.last_checked_at,
+        }
+        assert not await run_dao.mark_queued_run_checked(run.id, **old)
+        assert not await run_dao.fail_stale_queued_run(run.id, **old)
+        assert await run_dao.bump_stale_queued_run(run.id, **old) is None
+        assert not await run_dao.mark_failed_if_queued(run.id)
+        stored = await read_run(run_sessions, run.id)
+        assert (stored.status, stored.reconcile_attempts, stored.last_queue_check_at) == (
+            "queued",
+            0,
+            None,
+        )
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
 

@@ -4,6 +4,7 @@ from edu_doc_agent.dao.models import Base, Document, Message, Run, Session
 from edu_doc_agent.dao.repositories import (
     ActiveRunConflictError,
     InvalidRunStateError,
+    PendingQuestionMismatchError,
     ReconciledRun,
     ResumedRun,
     SessionAlreadyExistsError,
@@ -34,6 +35,7 @@ __all__ = [
     "MessageDAO",
     "MessageRole",
     "OutputDocumentKind",
+    "PendingQuestionMismatchError",
     "ReconciledRun",
     "ResumedRun",
     "Run",
