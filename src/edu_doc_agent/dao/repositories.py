@@ -604,10 +604,19 @@ class SessionRunDAO:
             .group_by(Document.session_id)
             .subquery("doc_stats")
         )
+        message_stats_sq = (
+            select(
+                Message.session_id.label("session_id"),
+                func.max(Message.created_at).label("last_message_at"),
+            )
+            .group_by(Message.session_id)
+            .subquery("message_stats")
+        )
         last_activity = func.greatest(
             Session.updated_at,
             func.coalesce(latest_run_sq.c.run_updated_at, Session.updated_at),
             func.coalesce(doc_stats_sq.c.last_doc_at, Session.updated_at),
+            func.coalesce(message_stats_sq.c.last_message_at, Session.updated_at),
         )
 
         stmt = (
@@ -623,6 +632,7 @@ class SessionRunDAO:
             )
             .outerjoin(latest_run_sq, latest_run_sq.c.session_id == Session.id)
             .outerjoin(doc_stats_sq, doc_stats_sq.c.session_id == Session.id)
+            .outerjoin(message_stats_sq, message_stats_sq.c.session_id == Session.id)
         )
         if status is not None:
             stmt = stmt.where(Session.status == status)
