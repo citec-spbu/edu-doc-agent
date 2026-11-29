@@ -177,3 +177,24 @@ def test_list_item_returns_whole_list_in_document_order(search: RegulationSearch
     assert lists[0].covers == [f"{OS}:2.4", f"{OS}:2.4.1", f"{OS}:2.4.2", f"{OS}:2.4.10"]
     assert lists[0].text.splitlines()[0] == "2.4. рабочие программы курсов и практик, содержащие:"
     assert not any(h.id.startswith(f"{OS}:2.4.") for h in hits)
+
+
+@pytest.mark.parametrize("number", ["2.2.4.1", "2.2.1"])
+def test_nested_list_keeps_exact_clause(dao: RegulationDAO, number: str) -> None:
+    nested = document(
+        OS,
+        "spbu_standard",
+        None,
+        [
+            clause(OS, "2.2", "2.2. Образовательная программа содержит:"),
+            clause(OS, "2.2.1", "2.2.1. учебный план;"),
+            clause(OS, "2.2.4", "2.2.4. рабочие программы, содержащие:"),
+            clause(OS, "2.2.4.1", "2.2.4.1. цели и задачи;"),
+        ],
+    )
+    run(load_documents(dao, [nested], FakeEmbedder()))
+    search = RegulationSearch(dao, FakeEmbedder())
+    (hit,) = run(search.search(f"пункт {number}", doc_ids=[OS]))
+    assert (hit.id, hit.method) == (f"{OS}:2.2", "exact")
+    assert f"{OS}:{number}" in hit.covers
+    assert hit.similarity is not None

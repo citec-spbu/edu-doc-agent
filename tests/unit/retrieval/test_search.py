@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from edu_doc_agent.llm import FakeEmbedder, LLMError
 from edu_doc_agent.retrieval.search import RegulationSearch
 from edu_doc_agent.retrieval.tools import RegulationTools
@@ -201,3 +203,39 @@ def test_list_item_returns_whole_list() -> None:
     assert head.similarity == max(round(0.5 + 0.01 * len(i), 3) for i in head.covers)
     # чтение по ссылке — сам пункт, без подпунктов
     assert run(RegulationSearch(dao).get_clause(f"{OS}:2.2.4", ED)).covers == []
+
+
+@pytest.mark.parametrize("exact_number", ["2.2.4.1", "2.2.1", None])
+def test_nested_list_preserves_exact_match(exact_number, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "tests.unit.retrieval.test_search.ROWS",
+        [
+            *ROWS,
+            row(f"{OS}:2.2", "2.2. Образовательная программа содержит:", doc_id=OS),
+            row(f"{OS}:2.2.1", "2.2.1. Учебный план;", doc_id=OS),
+        ],
+    )
+
+    class NestedListDAO(FakeDAO):
+        async def list_heads(self, doc_ids):
+            return {(OS, ED, "2.2"), (OS, ED, "2.2.4")}
+
+    dao = NestedListDAO(
+        numbers=[f"{OS}:{exact_number}"] if exact_number else [],
+        nearest=[f"{OS}:2.2.4.1", f"{OS}:2.2.1", f"{OS}:2.3"],
+    )
+    query = f"пункт {exact_number}" if exact_number else "состав образовательной программы"
+    hits = run(RegulationSearch(dao, FakeEmbedder()).search(query, doc_ids=[OS]))
+
+    assert [(h.id, h.method) for h in hits] == [
+        (f"{OS}:2.2", "exact" if exact_number else "hybrid"),
+        (f"{OS}:2.3", "hybrid"),
+    ]
+    assert hits[0].covers == [
+        f"{OS}:2.2",
+        f"{OS}:2.2.1",
+        f"{OS}:2.2.4",
+        f"{OS}:2.2.4.1",
+        f"{OS}:2.2.4.2",
+    ]
+    assert hits[0].similarity is not None

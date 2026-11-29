@@ -164,12 +164,14 @@ class RegulationSearch:
         keys = list(dict.fromkeys([*exact, *found]))
         doc_ids = sorted({fragment_id.split(":", 1)[0] for fragment_id, _ in keys})
         heads = await self._dao.list_heads(doc_ids) if doc_ids else set()
-        exact_items = {key for key, _ in collapse_lists(list(dict.fromkeys(exact)), heads)}
-        items = [
-            (key, expand, "exact" if key in exact_items else method)
-            for key, expand in collapse_lists(keys, heads)[:top_k]
-        ]
+        items = [(key, expand, method) for key, expand in collapse_lists(keys, heads)[:top_k]]
         hits = await self._hits(items)
+        # Вложенный перечень может стать частью внешнего при окончательном слиянии.
+        # Проверяем точные совпадения по уже собранному результату, включая его covers.
+        exact_keys = set(exact)
+        for hit in hits:
+            if any((id, hit.edition) in exact_keys for id in [hit.id, *hit.covers]):
+                hit.method = "exact"
         if embedding is not None and hits:
             clauses = {h.rank: [(i, h.edition) for i in h.covers or [h.id]] for h in hits}
             wanted = [key for ids in clauses.values() for key in ids]
