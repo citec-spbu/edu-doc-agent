@@ -3,11 +3,91 @@
 import asyncio
 import importlib
 import logging
+from functools import wraps
 from unittest.mock import AsyncMock
 
 import pytest
 
 from tests.fakes import InMemorySessionRunDAO
+
+
+@pytest.mark.parametrize("style", ["explicit", "kwargs", "wrapped"])
+def test_business_callable_receives_resume_context(style: str) -> None:
+    runner_module = importlib.import_module("edu_doc_agent.worker.runner")
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("synthetic-session")
+        run.resume_seq = 1
+        calls = []
+        outcome = runner_module.CompletedOutcome(reply="synthetic reply")
+
+        async def explicit(session_id: str, *, is_resume: bool, resume_seq: int):
+            calls.append((session_id, is_resume, resume_seq))
+            return outcome
+
+        async def kwargs(session_id: str, **context: bool | int):
+            calls.append((session_id, context["is_resume"], context["resume_seq"]))
+            return outcome
+
+        @wraps(kwargs)
+        async def wrapped(*args, **context):
+            return await kwargs(*args, **context)
+
+        logic = {"explicit": explicit, "kwargs": kwargs, "wrapped": wrapped}[style]
+        result = await runner_module.SessionRunner(dao).execute(
+            run.session_id, run.id, logic, is_resume=True, resume_seq=1
+        )
+        assert calls == [(run.session_id, True, 1)]
+        assert result["status"] == run.status == "completed"
+        assert [(msg.role, msg.sequence, msg.content) for msg in dao.messages] == [
+            ("assistant", 1, "synthetic reply")
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_resume_business_callable_without_context_fails_before_invocation() -> None:
+    runner_module = importlib.import_module("edu_doc_agent.worker.runner")
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("synthetic-session")
+        run.resume_seq = 1
+
+        async def logic(session_id: str) -> None:
+            pytest.fail("Resume must not call an adapter that cannot receive its context")
+
+        with pytest.raises(TypeError, match="must accept is_resume and resume_seq"):
+            await runner_module.SessionRunner(dao).execute(
+                run.session_id, run.id, logic, is_resume=True, resume_seq=1
+            )
+        assert run.status == "failed"
+        assert run.error_message
+
+    asyncio.run(scenario())
+
+
+def test_unsupported_business_outcome_fails_instead_of_discarding_reply() -> None:
+    runner_module = importlib.import_module("edu_doc_agent.worker.runner")
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("synthetic-session")
+        run.resume_seq = 1
+
+        async def logic(session_id: str, **context: bool | int) -> dict[str, str]:
+            assert context == {"is_resume": True, "resume_seq": 1}
+            return {"reply": "synthetic reply"}
+
+        with pytest.raises(TypeError, match="Unsupported business outcome: dict"):
+            await runner_module.SessionRunner(dao).execute(
+                run.session_id, run.id, logic, is_resume=True, resume_seq=1
+            )
+        assert run.status == "failed"
+        assert run.error_message
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("kind", ["future", "custom-awaitable"])
@@ -123,7 +203,7 @@ def test_completed_write_error_propagates_without_reclassifying_success(
         failed_write = AsyncMock()
         monkeypatch.setattr(dao, "mark_run_completed", AsyncMock(side_effect=write_error))
         monkeypatch.setattr(dao, "mark_run_failed", failed_write)
-        logic = AsyncMock()
+        logic = AsyncMock(return_value=None)
         with pytest.raises(RuntimeError) as caught:
             await runner_class(dao).execute(run.session_id, run.id, logic)
         assert caught.value is write_error

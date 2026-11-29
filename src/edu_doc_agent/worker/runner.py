@@ -1,6 +1,7 @@
 """Инфраструктурная обёртка (Runner) для запуска бизнес-логики/графа с фиксацией статусов в БД."""
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
@@ -8,6 +9,11 @@ from typing import Any
 from uuid import UUID
 
 from edu_doc_agent.dao import SessionRunDAO
+from edu_doc_agent.worker.outcomes import (
+    CompletedOutcome,
+    RunOutcome,
+    WaitingForInputOutcome,
+)
 
 _ERROR_INTERNAL = "Внутренняя ошибка при обработке задачи."
 _ERROR_TIMEOUT = "Превышено допустимое время выполнения задачи."
@@ -15,8 +21,8 @@ _ERROR_CANCELLED_LAST_TRY = "Обработка задачи прервана, �
 
 logger = logging.getLogger(__name__)
 
-# Бизнес-функция принимает только session_id (thread_id) и не знает про run_id и ARQ.
-BusinessCallable = Callable[[str], Awaitable[Any]]
+# Бизнес-функция принимает session_id, а для resume — также is_resume и resume_seq.
+BusinessCallable = Callable[..., Awaitable[RunOutcome | None]]
 
 
 async def _finish_status_update[T](operation: Coroutine[Any, Any, T]) -> T:
@@ -86,9 +92,10 @@ class SessionRunner:
         self,
         run_id: UUID,
         interval: float,
-        expected_reconcile_attempts: int | None,
+        expected_reconcile_attempts: int,
         on_lease_lost: Callable[[], None] | None = None,
         *,
+        expected_resume_seq: int,
         lease_deadline: float,
         on_lease_renewed: Callable[[float], None],
     ) -> None:
@@ -108,6 +115,7 @@ class SessionRunner:
                             updated = await self._dao.touch_heartbeat(
                                 run_id,
                                 expected_reconcile_attempts=expected_reconcile_attempts,
+                                expected_resume_seq=expected_resume_seq,
                             )
                     except Exception:
                         logger.warning(
@@ -149,6 +157,8 @@ class SessionRunner:
         job_deadline: float | None = None,
         *,
         expected_reconcile_attempts: int = 0,
+        is_resume: bool = False,
+        resume_seq: int = 0,
     ) -> dict[str, str]:
         """Атомарно переводит Run в 'running', вызывает бизнес-логику и фиксирует исход."""
         run_uuid = UUID(str(run_id)) if not isinstance(run_id, UUID) else run_id
@@ -166,6 +176,7 @@ class SessionRunner:
             lease_token = await self._dao.claim_run_for_execution(
                 run_uuid,
                 expected_reconcile_attempts=expected_reconcile_attempts,
+                expected_resume_seq=resume_seq,
             )
 
         try:
@@ -173,7 +184,7 @@ class SessionRunner:
             if lease_token is None:
                 logger.warning(
                     "Пропуск выполнения: run_id=%s (session_id=%s) "
-                    "не находится в 'queued' или поколение задачи устарело",
+                    "не находится в 'queued', шаг или поколение задачи устарели",
                     run_uuid,
                     session_id,
                 )
@@ -198,16 +209,41 @@ class SessionRunner:
                     "run_id": str(run_uuid),
                 }
 
-            async def invoke_logic() -> Any:
-                return await logic_callable(session_id)
+            async def invoke_logic() -> RunOutcome:
+                params = inspect.signature(logic_callable).parameters
+                accepted_keywords = {
+                    param.name
+                    for param in params.values()
+                    if param.kind
+                    in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                }
+                accepts_resume_kwargs = is_resume and any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+                )
+                context = {"is_resume": is_resume, "resume_seq": resume_seq}
+                kwargs = {
+                    key: value
+                    for key, value in context.items()
+                    if accepts_resume_kwargs or key in accepted_keywords
+                }
+                if is_resume and kwargs.keys() != context.keys():
+                    raise TypeError("Resume business callable must accept is_resume and resume_seq")
 
-            logic_task: asyncio.Task[Any] = asyncio.create_task(invoke_logic())
-            completed = False
+                outcome = await logic_callable(session_id, **kwargs)
+                if outcome is None:
+                    return CompletedOutcome()
+                if not isinstance(outcome, (CompletedOutcome, WaitingForInputOutcome)):
+                    raise TypeError(f"Unsupported business outcome: {type(outcome).__name__}")
+                return outcome
+
+            logic_task = asyncio.create_task(invoke_logic())
+            final_status = "completed"
+            transitioned = False
             business_succeeded = False
 
             def _handle_lease_lost() -> None:
                 nonlocal lease_lost
-                if lease_lost or completed:
+                if lease_lost or transitioned:
                     return
                 lease_lost = True
                 if not logic_task.done():
@@ -217,7 +253,7 @@ class SessionRunner:
 
             def _renew_lease_timer(deadline: float) -> None:
                 nonlocal lease_timer, lease_deadline
-                if lease_lost or completed:
+                if lease_lost or transitioned:
                     return
                 lease_deadline = deadline
                 if lease_timer is not None:
@@ -234,6 +270,7 @@ class SessionRunner:
                         self._heartbeat_interval,
                         lease_token,
                         on_lease_lost=_handle_lease_lost,
+                        expected_resume_seq=resume_seq,
                         lease_deadline=lease_deadline,
                         on_lease_renewed=_renew_lease_timer,
                     )
@@ -243,7 +280,7 @@ class SessionRunner:
                 try:
                     # По умолчанию длительность job ограничивает только ARQ.
                     async with asyncio.timeout(execution_timeout):
-                        await logic_task
+                        outcome = await logic_task
                     business_succeeded = True
                     # Подавленная отмена не даёт права завершить run.
                     current = asyncio.current_task()
@@ -257,15 +294,40 @@ class SessionRunner:
                             "session_id": session_id,
                             "run_id": str(run_uuid),
                         }
-                    # Сначала фиксируем успех с проверкой поколения. Медленная
-                    # очистка heartbeat не должна оставить успешный run в running.
-                    completed = await _finish_status_update(
-                        self._dao.mark_run_completed(
-                            run_uuid,
-                            expected_reconcile_attempts=lease_token,
+
+                    if isinstance(outcome, WaitingForInputOutcome):
+                        final_status = "waiting_for_input"
+                        transitioned = await _finish_status_update(
+                            self._dao.mark_run_waiting_for_input(
+                                run_uuid,
+                                pending_question=outcome.question.to_dict(),
+                                expected_reconcile_attempts=lease_token,
+                                expected_resume_seq=resume_seq,
+                            )
                         )
-                    )
-                    if completed and lease_timer is not None:
+                    else:
+                        final_status = "completed"
+                        reply = outcome.reply
+                        files = outcome.files
+                        if reply is None and not files:
+                            transitioned = await _finish_status_update(
+                                self._dao.mark_run_completed(
+                                    run_uuid,
+                                    expected_reconcile_attempts=lease_token,
+                                    expected_resume_seq=resume_seq,
+                                )
+                            )
+                        else:
+                            transitioned = await _finish_status_update(
+                                self._dao.mark_run_completed(
+                                    run_uuid,
+                                    expected_reconcile_attempts=lease_token,
+                                    expected_resume_seq=resume_seq,
+                                    reply=reply,
+                                    files=files,
+                                )
+                            )
+                    if transitioned and lease_timer is not None:
                         lease_timer.cancel()
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
@@ -309,6 +371,7 @@ class SessionRunner:
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
+                            expected_resume_seq=resume_seq,
                             error_message=_ERROR_INTERNAL,
                         )
                     )
@@ -330,11 +393,12 @@ class SessionRunner:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 raise asyncio.CancelledError
-            if not completed:
+            if not transitioned:
                 logger.warning(
-                    "mark_run_completed returned False "
+                    "Transition to '%s' returned False "
                     "(run was not in 'running' state or lease lost). "
                     "session_id=%s, run_id=%s",
+                    final_status,
                     session_id,
                     run_uuid,
                 )
@@ -359,6 +423,7 @@ class SessionRunner:
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
+                            expected_resume_seq=resume_seq,
                             error_message=error_message,
                         )
                     )
@@ -367,6 +432,7 @@ class SessionRunner:
                         self._dao.requeue_running_run(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
+                            expected_resume_seq=resume_seq,
                         )
                     )
             except asyncio.CancelledError:
@@ -380,9 +446,17 @@ class SessionRunner:
                 )
             raise
 
-        logger.info("Выполнение сессии завершено: session_id=%s, run_id=%s", session_id, run_uuid)
+        logger.info(
+            "Выполнение шага сессии завершено (%s): session_id=%s, run_id=%s "
+            "(is_resume=%s, resume_seq=%d)",
+            final_status,
+            session_id,
+            run_uuid,
+            is_resume,
+            resume_seq,
+        )
         return {
-            "status": "completed",
+            "status": final_status,
             "session_id": session_id,
             "run_id": str(run_uuid),
         }

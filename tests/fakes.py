@@ -1,6 +1,8 @@
 """Тестовые двойники для unit-тестов."""
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from edu_doc_agent.dao import ActiveRunConflictError, Message, ReconciledRun, Run, Session
@@ -70,15 +72,16 @@ class InMemorySessionRunDAO:
         allowed: tuple[str, ...],
         new_status: str,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
         error_message: str | None = None,
     ) -> bool:
         run = self.runs.get(run_id)
         if run is None or run.status not in allowed:
             return False
         if (
-            expected_reconcile_attempts is not None
-            and run.reconcile_attempts != expected_reconcile_attempts
+            run.reconcile_attempts != expected_reconcile_attempts
+            or run.resume_seq != expected_resume_seq
         ):
             return False
         if run.status != new_status:
@@ -98,6 +101,9 @@ class InMemorySessionRunDAO:
         *,
         error_message: str | None = None,
     ) -> bool:
+        run = self.runs.get(run_id)
+        if run is None or run.last_heartbeat_at is not None:
+            return False
         return self._transition(
             run_id,
             ("queued",),
@@ -111,9 +117,14 @@ class InMemorySessionRunDAO:
         run_id: UUID,
         *,
         expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> int | None:
         if not self._transition(
-            run_id, ("queued",), "running", expected_reconcile_attempts=expected_reconcile_attempts
+            run_id,
+            ("queued",),
+            "running",
+            expected_reconcile_attempts=expected_reconcile_attempts,
+            expected_resume_seq=expected_resume_seq,
         ):
             return None
         self.runs[run_id].reconcile_pending = False
@@ -123,44 +134,86 @@ class InMemorySessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> bool:
         run = self.runs.get(run_id)
         if run is None or run.status != "running":
             return False
         if (
-            expected_reconcile_attempts is not None
-            and run.reconcile_attempts != expected_reconcile_attempts
+            run.reconcile_attempts != expected_reconcile_attempts
+            or run.resume_seq != expected_resume_seq
         ):
             return False
         run.last_heartbeat_at = datetime.now(UTC)
+        return True
+
+    async def mark_run_waiting_for_input(
+        self,
+        run_id: UUID,
+        *,
+        pending_question: dict[str, Any],
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
+    ) -> bool:
+        if not self._transition(
+            run_id,
+            ("running",),
+            "waiting_for_input",
+            expected_reconcile_attempts=expected_reconcile_attempts,
+            expected_resume_seq=expected_resume_seq,
+        ):
+            return False
+        self.runs[run_id].pending_question = {**pending_question, "question_id": str(uuid4())}
         return True
 
     async def mark_run_completed(
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
+        reply: str | None = None,
+        files: Sequence[Any] = (),
     ) -> bool:
-        return self._transition(
+        if not self._transition(
             run_id,
             ("running",),
             "completed",
             expected_reconcile_attempts=expected_reconcile_attempts,
-        )
+            expected_resume_seq=expected_resume_seq,
+        ):
+            return False
+        run = self.runs[run_id]
+        run.pending_question = None
+        if reply is not None:
+            self.messages.append(
+                Message(
+                    id=uuid4(),
+                    session_id=run.session_id,
+                    run_id=run_id,
+                    role="assistant",
+                    content=reply,
+                    sequence=run.resume_seq,
+                    created_at=datetime.now(UTC),
+                )
+            )
+        return True
 
     async def mark_run_failed(
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
         error_message: str | None = None,
     ) -> bool:
         return self._transition(
             run_id,
-            ("queued", "running"),
+            ("running",),
             "failed",
             expected_reconcile_attempts=expected_reconcile_attempts,
+            expected_resume_seq=expected_resume_seq,
             error_message=error_message,
         )
 
@@ -168,13 +221,15 @@ class InMemorySessionRunDAO:
         self,
         run_id: UUID,
         *,
-        expected_reconcile_attempts: int | None = None,
+        expected_reconcile_attempts: int = 0,
+        expected_resume_seq: int = 0,
     ) -> bool:
         return self._transition(
             run_id,
             ("running",),
             "queued",
             expected_reconcile_attempts=expected_reconcile_attempts,
+            expected_resume_seq=expected_resume_seq,
         )
 
     async def get_run(self, session_id: str, run_id: UUID) -> Run | None:
@@ -183,7 +238,14 @@ class InMemorySessionRunDAO:
 
     @staticmethod
     def _reconciled(run: Run) -> ReconciledRun:
-        return ReconciledRun(run.id, run.session_id, run.reconcile_attempts, run.reconcile_pending)
+        return ReconciledRun(
+            run.id,
+            run.session_id,
+            run.reconcile_attempts,
+            run.reconcile_pending,
+            run.resume_seq,
+            run.last_queue_check_at or run.updated_at,
+        )
 
     async def fail_exhausted_stale_running_runs(
         self, *, stale_running_seconds: float, max_reconcile_attempts: int, limit: int = 100
@@ -197,7 +259,13 @@ class InMemorySessionRunDAO:
             and run.reconcile_attempts >= max_reconcile_attempts
         ][:limit]
         for run in candidates:
-            self._transition(run.id, ("running",), "failed")
+            self._transition(
+                run.id,
+                ("running",),
+                "failed",
+                expected_reconcile_attempts=run.reconcile_attempts,
+                expected_resume_seq=run.resume_seq,
+            )
         return [run.id for run in candidates]
 
     async def requeue_stale_running_runs(
@@ -212,7 +280,13 @@ class InMemorySessionRunDAO:
             and run.reconcile_attempts < max_reconcile_attempts
         ][:limit]
         for run in candidates:
-            self._transition(run.id, ("running",), "queued")
+            self._transition(
+                run.id,
+                ("running",),
+                "queued",
+                expected_reconcile_attempts=run.reconcile_attempts,
+                expected_resume_seq=run.resume_seq,
+            )
             run.reconcile_attempts += 1
             run.reconcile_pending = True
         return [self._reconciled(run) for run in candidates]
@@ -231,13 +305,39 @@ class InMemorySessionRunDAO:
         )[:limit]
         return [self._reconciled(run) for run in candidates]
 
+    def _queued_snapshot_matches(
+        self,
+        run_id: UUID,
+        expected_reconcile_attempts: int,
+        expected_resume_seq: int,
+        expected_last_checked_at: datetime | None = None,
+    ) -> bool:
+        run = self.runs.get(run_id)
+        return (
+            run is not None
+            and run.status == "queued"
+            and run.reconcile_attempts == expected_reconcile_attempts
+            and run.resume_seq == expected_resume_seq
+            and (
+                expected_last_checked_at is None
+                or (run.last_queue_check_at or run.updated_at) == expected_last_checked_at
+            )
+        )
+
     async def bump_stale_queued_run(
-        self, run_id: UUID, *, expected_reconcile_attempts: int
+        self,
+        run_id: UUID,
+        *,
+        expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
     ) -> ReconciledRun | None:
-        run = self.runs[run_id]
-        if run.reconcile_pending or not self._transition(
-            run_id, ("queued",), "queued", expected_reconcile_attempts=expected_reconcile_attempts
+        if not self._queued_snapshot_matches(
+            run_id, expected_reconcile_attempts, expected_resume_seq, expected_last_checked_at
         ):
+            return None
+        run = self.runs[run_id]
+        if run.reconcile_pending:
             return None
         run.reconcile_attempts += 1
         run.reconcile_pending = True
@@ -245,29 +345,56 @@ class InMemorySessionRunDAO:
         return self._reconciled(run)
 
     async def fail_stale_queued_run(
-        self, run_id: UUID, *, expected_reconcile_attempts: int
+        self,
+        run_id: UUID,
+        *,
+        expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
     ) -> bool:
-        if self.runs[run_id].reconcile_pending:
+        if (
+            not self._queued_snapshot_matches(
+                run_id, expected_reconcile_attempts, expected_resume_seq, expected_last_checked_at
+            )
+            or self.runs[run_id].reconcile_pending
+        ):
             return False
         return self._transition(
-            run_id, ("queued",), "failed", expected_reconcile_attempts=expected_reconcile_attempts
+            run_id,
+            ("queued",),
+            "failed",
+            expected_reconcile_attempts=expected_reconcile_attempts,
+            expected_resume_seq=expected_resume_seq,
         )
 
     async def confirm_reconcile_enqueue(
-        self, run_id: UUID, *, expected_reconcile_attempts: int
+        self,
+        run_id: UUID,
+        *,
+        expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
     ) -> bool:
-        run = self.runs[run_id]
-        if run.reconcile_attempts != expected_reconcile_attempts or not run.reconcile_pending:
+        if (
+            not self._queued_snapshot_matches(
+                run_id, expected_reconcile_attempts, expected_resume_seq
+            )
+            or not self.runs[run_id].reconcile_pending
+        ):
             return False
-        run.reconcile_pending = False
+        self.runs[run_id].reconcile_pending = False
         return True
 
     async def mark_queued_run_checked(
-        self, run_id: UUID, *, expected_reconcile_attempts: int
+        self,
+        run_id: UUID,
+        *,
+        expected_reconcile_attempts: int,
+        expected_resume_seq: int = 0,
+        expected_last_checked_at: datetime | None = None,
     ) -> bool:
-        updated = self._transition(
-            run_id, ("queued",), "queued", expected_reconcile_attempts=expected_reconcile_attempts
-        )
-        if updated:
-            self.runs[run_id].last_queue_check_at = datetime.now(UTC)
-        return updated
+        if not self._queued_snapshot_matches(
+            run_id, expected_reconcile_attempts, expected_resume_seq, expected_last_checked_at
+        ):
+            return False
+        self.runs[run_id].last_queue_check_at = datetime.now(UTC)
+        return True

@@ -339,7 +339,9 @@ def test_runner_cancellation_when_heartbeat_finishes_is_not_swallowed(
         with pytest.raises(asyncio.CancelledError):
             await task
         assert run.status == "completed"
-        completed.assert_awaited_once_with(run.id, expected_reconcile_attempts=0)
+        completed.assert_awaited_once_with(
+            run.id, expected_reconcile_attempts=0, expected_resume_seq=0
+        )
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=2))
 

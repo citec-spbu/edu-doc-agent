@@ -3,9 +3,10 @@
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import func
 
 from edu_doc_agent.dao.database import async_session_maker
 from edu_doc_agent.dao.models import Document, DocumentDeletion, Run, Session
@@ -91,102 +92,120 @@ class DocumentDAO:
         doc_type: str | None = None,
         derived_from: UUID | None = None,
     ) -> Document:
-        """Идемпотентно регистрирует выходной артефакт графа, сохранённый в FileStorage.
+        """Идемпотентно регистрирует выходной артефакт графа, сохранённый в FileStorage."""
+        async with self._session_factory() as db:
+            doc = await self.register_output_document_in_session(
+                db,
+                session_id=session_id,
+                run_id=run_id,
+                filename=filename,
+                content_type=content_type,
+                size_bytes=size_bytes,
+                storage_key=storage_key,
+                kind=kind,
+                doc_id=doc_id,
+                doc_type=doc_type,
+                derived_from=derived_from,
+            )
+            await db.commit()
+            return doc
 
-        Одинаковый повтор возвращает прежнюю запись; автоматически выбранный id
-        не сравнивается. Чужой/отсутствующий run, конфликт метаданных или принятое
-        удаление дают ValueError. Успех не запрещает последующий DELETE.
-        derived_from сравнивается с первоначальным registration_derived_from:
-        удаление исходника обнуляет только публичную FK, но не аргумент повтора.
-        """
+    @staticmethod
+    async def register_output_document_in_session(
+        db: AsyncSession,
+        *,
+        session_id: str,
+        run_id: UUID,
+        filename: str,
+        content_type: str,
+        size_bytes: int,
+        storage_key: str,
+        kind: OutputDocumentKind,
+        doc_id: UUID | None = None,
+        doc_type: str | None = None,
+        derived_from: UUID | None = None,
+        lock_session: bool = True,
+    ) -> Document:
+        """Регистрирует выходной артефакт в уже открытой транзакции без commit()."""
         if kind not in _OUTPUT_DOCUMENT_KINDS:
             raise ValueError(f"Unsupported output document kind: {kind!r}")
         if size_bytes <= 0:
             raise ValueError("Document size_bytes must be positive")
 
         actual_doc_id = doc_id or uuid4()
-        async with self._session_factory() as db:
-            # Тот же порядок, что у DELETE: сначала Session, затем Document.
-            # Удерживаем блокировку до COMMIT, включая проверку повтора.
+        if lock_session:
             session = await db.scalar(
                 select(Session.id).where(Session.id == session_id).with_for_update()
             )
             if session is None:
                 raise ValueError("Output document session does not exist")
-            run = await db.scalar(
-                select(Run.id)
-                .where(Run.id == run_id, Run.session_id == session_id)
-                .with_for_update(read=True)
-            )
-            if run is None:
-                raise ValueError("Output document run does not belong to the session")
-            deletion_stmt = (
-                select(DocumentDeletion.storage_key)
-                .where(
-                    or_(
-                        DocumentDeletion.storage_key == storage_key,
-                        DocumentDeletion.document_id == actual_doc_id,
-                    )
+        run = await db.scalar(
+            select(Run.id)
+            .where(Run.id == run_id, Run.session_id == session_id)
+            .with_for_update(read=True)
+        )
+        if run is None:
+            raise ValueError("Output document run does not belong to the session")
+        deletion_stmt = (
+            select(DocumentDeletion.storage_key)
+            .where(
+                or_(
+                    DocumentDeletion.storage_key == storage_key,
+                    DocumentDeletion.document_id == actual_doc_id,
                 )
-                .limit(1)
             )
-            if await db.scalar(deletion_stmt) is not None:
-                raise ValueError("Output document deletion is pending or completed")
-            existing_stmt = (
-                select(Document).where(Document.storage_key == storage_key).with_for_update()
+            .limit(1)
+        )
+        if await db.scalar(deletion_stmt) is not None:
+            raise ValueError("Output document deletion is pending or completed")
+        existing_stmt = (
+            select(Document).where(Document.storage_key == storage_key).with_for_update()
+        )
+        existing = await db.scalar(existing_stmt)
+        if existing is None:
+            stmt = (
+                pg_insert(Document)
+                .values(
+                    id=actual_doc_id,
+                    session_id=session_id,
+                    run_id=run_id,
+                    kind=kind,
+                    filename=filename,
+                    content_type=content_type,
+                    size_bytes=size_bytes,
+                    storage_key=storage_key,
+                    doc_type=doc_type,
+                    derived_from=derived_from,
+                    registration_derived_from=derived_from,
+                )
+                .on_conflict_do_nothing(index_elements=[Document.storage_key])
             )
-            # Сначала читаем повтор: его исходник уже может отсутствовать.
-            # Не пытаемся вставлять/восстанавливать FK до сравнения аргументов.
+            await db.execute(stmt)
             existing = await db.scalar(existing_stmt)
-            if existing is None:
-                stmt = (
-                    pg_insert(Document)
-                    .values(
-                        id=actual_doc_id,
-                        session_id=session_id,
-                        run_id=run_id,
-                        kind=kind,
-                        filename=filename,
-                        content_type=content_type,
-                        size_bytes=size_bytes,
-                        storage_key=storage_key,
-                        doc_type=doc_type,
-                        derived_from=derived_from,
-                        registration_derived_from=derived_from,
-                    )
-                    .on_conflict_do_nothing(index_elements=[Document.storage_key])
-                )
-                await db.execute(stmt)
-                existing = await db.scalar(existing_stmt)
-            if existing is None:
-                await db.rollback()
-                raise RuntimeError(f"Failed to register output document: storage_key={storage_key}")
-            if existing.session_id != session_id or existing.run_id != run_id:
-                await db.rollback()
-                raise ValueError(
-                    "Storage key is already registered for another session or run: "
-                    f"storage_key={storage_key}"
-                )
-            if existing.deletion_pending:
-                raise ValueError("Output document deletion is pending")
-            # Другую Session мы не блокируем: её DELETE мог завершиться,
-            # пока INSERT ожидал освобождения глобального storage_key.
-            if await db.scalar(deletion_stmt) is not None:
-                raise ValueError("Output document deletion is pending or completed")
-            metadata = {
-                "filename": filename,
-                "content_type": content_type,
-                "size_bytes": size_bytes,
-                "kind": kind,
-                "doc_type": doc_type,
-                "registration_derived_from": derived_from,
-            }
-            if doc_id is not None:
-                metadata["id"] = doc_id
-            if any(getattr(existing, field) != value for field, value in metadata.items()):
-                raise ValueError("Output document registration metadata conflict")
-            await db.commit()
-            return existing
+        if existing is None:
+            raise RuntimeError(f"Failed to register output document: storage_key={storage_key}")
+        if existing.session_id != session_id or existing.run_id != run_id:
+            raise ValueError(
+                "Storage key is already registered for another session or run: "
+                f"storage_key={storage_key}"
+            )
+        if existing.deletion_pending:
+            raise ValueError("Output document deletion is pending")
+        if await db.scalar(deletion_stmt) is not None:
+            raise ValueError("Output document deletion is pending or completed")
+        metadata = {
+            "filename": filename,
+            "content_type": content_type,
+            "size_bytes": size_bytes,
+            "kind": kind,
+            "doc_type": doc_type,
+            "registration_derived_from": derived_from,
+        }
+        if doc_id is not None:
+            metadata["id"] = doc_id
+        if any(getattr(existing, field) != value for field, value in metadata.items()):
+            raise ValueError("Output document registration metadata conflict")
+        return existing
 
     async def list_by_session(self, session_id: str) -> list[Document]:
         """Возвращает доступный пакет сессии без логически удалённых документов."""
@@ -287,6 +306,19 @@ class DocumentDAO:
                 )
                 if (await db.execute(active_run_stmt)).scalar_one_or_none() is not None:
                     raise ActiveRunConflictError(session_id)
+
+                # Сохраняем событие принятия удаления до исчезновения документа.
+                # Session уже заблокирована; повтор DELETE и очистка не создают
+                # новую активность. created_at сохраняет максимум и при сдвиге часов.
+                await db.execute(
+                    update(Session)
+                    .where(Session.id == session_id)
+                    .values(
+                        updated_at=func.greatest(
+                            Session.updated_at, doc.created_at, func.clock_timestamp()
+                        )
+                    )
+                )
 
             doc.deletion_pending = True
             await self._record_deletion(db, doc)
