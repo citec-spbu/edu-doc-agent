@@ -9,9 +9,24 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from edu_doc_agent.api.validation import is_valid_session_id
+
 ActionType = Literal["check", "generate", "qa"]
 QuestionType = Literal["clarification", "missing_data", "confirmation"]
 DocumentKind = Literal["input", "check_protocol", "corrected_document"]
+SessionStatus = Literal["active", "archived"]
+MessageRole = Literal["user", "assistant"]
+
+
+def _normalize_optional_text(value: str | None, *, max_length: int | None = None) -> str | None:
+    if value is None:
+        return None
+    if "\x00" in value:
+        raise ValueError("Строка не должна содержать NUL-символы.")
+    stripped = value.strip()
+    if max_length is not None and len(stripped) > max_length:
+        raise ValueError(f"Длина поля не должна превышать {max_length} символов.")
+    return stripped or None
 
 
 class ProcessRequest(BaseModel):
@@ -115,3 +130,132 @@ class DocumentListResponse(BaseModel):
     """Список документов сессии."""
 
     items: list[DocumentResponse] = Field(default_factory=list)
+
+
+class CreateSessionRequest(BaseModel):
+    """Тело запроса на создание новой сессии."""
+
+    session_id: str | None = Field(
+        default=None,
+        description="Опциональный ID сессии (если не указан, генерируется сервером)",
+    )
+    title: str | None = Field(default=None, max_length=255, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value, max_length=255)
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value)
+
+    @field_validator("session_id")
+    @classmethod
+    def _validate_session_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not is_valid_session_id(value):
+            raise ValueError("Некорректный идентификатор сессии.")
+        return value
+
+
+class UpdateSessionRequest(BaseModel):
+    """Тело запроса на обновление названия и описания сессии."""
+
+    title: str | None = Field(default=None, max_length=255, description="Новое название проекта")
+    description: str | None = Field(default=None, description="Новое описание проекта")
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = _normalize_optional_text(value, max_length=255)
+        if normalized is None:
+            raise ValueError("Название проекта не должно быть пустым.")
+        return normalized
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value)
+
+
+class SessionResponse(BaseModel):
+    """Метаданные созданной сессии."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+
+
+class SessionSummaryResponse(BaseModel):
+    """Краткая карточка сессии для списка."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+    last_run_status: str | None = Field(
+        default=None,
+        description="Статус активного или последнего запуска (None, если запусков не было)",
+    )
+    documents_count: int = Field(
+        default=0,
+        description="Количество доступных документов в сессии (без удаляемых)",
+    )
+
+
+class SessionListResponse(BaseModel):
+    """Список сессий."""
+
+    items: list[SessionSummaryResponse] = Field(default_factory=list)
+
+
+class MessageResponse(BaseModel):
+    """Сообщение из истории диалога сессии."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID = Field(..., description="Уникальный идентификатор сообщения")
+    session_id: str = Field(..., description="Идентификатор сессии")
+    run_id: UUID = Field(..., description="ID запуска, к которому относится сообщение")
+    role: MessageRole = Field(..., description="Автор сообщения (user или assistant)")
+    content: str = Field(..., description="Текст сообщения")
+    sequence: int = Field(..., description="Порядковый номер сообщения в рамках run и роли")
+    created_at: datetime = Field(..., description="Время создания сообщения")
+
+
+class SessionSnapshotResponse(BaseModel):
+    """Полный агрегированный снимок состояния сессии."""
+
+    session_id: str = Field(..., description="Уникальный идентификатор сессии")
+    title: str | None = Field(default=None, description="Название проекта/сессии")
+    description: str | None = Field(default=None, description="Описание проекта/сессии")
+    status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    created_at: datetime = Field(..., description="Время создания сессии")
+    updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+    active_run: RunStatusResponse | None = Field(
+        default=None,
+        description="Текущий активный запуск (queued, running, waiting_for_input) или None",
+    )
+    last_run: RunStatusResponse | None = Field(
+        default=None,
+        description="Последний завершённый запуск (заполнен, только если нет active_run)",
+    )
+    messages: list[MessageResponse] = Field(
+        default_factory=list,
+        description="История диалога по возрастанию времени",
+    )
+    documents: list[DocumentResponse] = Field(
+        default_factory=list,
+        description="Список входных и выходных документов сессии (исключая удалённые)",
+    )

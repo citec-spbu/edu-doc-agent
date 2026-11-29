@@ -3,9 +3,10 @@
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import func
 
 from edu_doc_agent.dao.database import async_session_maker
 from edu_doc_agent.dao.models import Document, DocumentDeletion, Run, Session
@@ -287,6 +288,19 @@ class DocumentDAO:
                 )
                 if (await db.execute(active_run_stmt)).scalar_one_or_none() is not None:
                     raise ActiveRunConflictError(session_id)
+
+                # Сохраняем событие принятия удаления до исчезновения документа.
+                # Session уже заблокирована; повтор DELETE и очистка не создают
+                # новую активность. created_at сохраняет максимум и при сдвиге часов.
+                await db.execute(
+                    update(Session)
+                    .where(Session.id == session_id)
+                    .values(
+                        updated_at=func.greatest(
+                            Session.updated_at, doc.created_at, func.clock_timestamp()
+                        )
+                    )
+                )
 
             doc.deletion_pending = True
             await self._record_deletion(db, doc)

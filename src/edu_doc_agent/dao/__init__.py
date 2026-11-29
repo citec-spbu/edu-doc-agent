@@ -1,7 +1,14 @@
 from edu_doc_agent.dao.documents import DocumentDAO, DocumentKind, OutputDocumentKind
 from edu_doc_agent.dao.messages import MessageDAO, MessageRole
 from edu_doc_agent.dao.models import Base, Document, Message, Run, Session
-from edu_doc_agent.dao.repositories import ActiveRunConflictError, ReconciledRun, SessionRunDAO
+from edu_doc_agent.dao.repositories import (
+    ActiveRunConflictError,
+    ReconciledRun,
+    SessionAlreadyExistsError,
+    SessionRunDAO,
+    SessionSnapshot,
+    SessionSummary,
+)
 from edu_doc_agent.dao.storage import (
     FileStorage,
     FileStorageError,
@@ -27,6 +34,9 @@ __all__ = [
     "ReconciledRun",
     "Run",
     "Session",
+    "SessionAlreadyExistsError",
     "SessionRunDAO",
+    "SessionSnapshot",
+    "SessionSummary",
     "StorageFileNotFoundError",
 ]
