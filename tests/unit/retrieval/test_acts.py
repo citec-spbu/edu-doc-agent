@@ -304,3 +304,27 @@ def test_list_row_with_empty_qualification_cell_is_reported() -> None:
         "31.05.04 Остеопатия",
     ]
     assert doc.warnings == ["31.05.04: квалификация не найдена в таблице"]
+
+
+def test_overrides_of_article_intro_update_items_context() -> None:
+    doc = chunk_act(LAW, info("1-fz"), "law")
+    intro = "Для целей настоящего закона применяются следующие понятия:"
+    assert next(f for f in doc.fragments if f.id == "1-fz:ст.1:п.2").context == intro
+
+    def context(overrides: Overrides) -> str:
+        fixed = apply_overrides(doc, overrides)
+        return next(f for f in fixed.fragments if f.id == "1-fz:ст.1:п.2").context
+
+    assert context(Overrides(replace={"1-fz:ст.1": "Исправленное введение:"})) == (
+        "Исправленное введение:"
+    )
+    assert context(Overrides(drop=["1-fz:ст.1"])) == ""  # введение убрано — контекста нет
+    assert context(Overrides(replace={"1-fz:ст.2:ч.1": "1. Другое."})) == intro
+
+
+def test_duplicate_id_from_overrides_is_a_build_error() -> None:
+    doc = chunk_act(LAW, info("1-fz"), "law")
+    extra = {"id": "1-fz:ст.2:ч.1", "kind": "clause", "number": "ст.2:ч.1", "path": "п",
+             "text": "1. Дубль."}  # fmt: skip
+    fixed = apply_overrides(doc, Overrides(add=[extra]))
+    assert fixed.warnings[-1] == "ОШИБКА: повторяющиеся id фрагментов: 1-fz:ст.2:ч.1"

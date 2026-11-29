@@ -209,6 +209,21 @@ def test_function_of_unrecognized_generalized_function_gets_no_foreign_context()
     ]
 
 
+def test_overrides_of_generalized_function_update_labor_function_context() -> None:
+    from edu_doc_agent.retrieval.corpus.chunker import apply_overrides
+    from edu_doc_agent.retrieval.corpus.models import Overrides
+
+    doc = chunk_prof_standard(CARD, "99.001.txt")
+    head = "Обобщенная трудовая функция A «Подготовка данных», уровень квалификации 6"
+    new_head = "Обобщенная трудовая функция A «Подготовка и проверка данных», уровень 6"
+    fixed = apply_overrides(
+        doc, Overrides(replace={"ps-99.001:A": f"{new_head}\nВозможные наименования: Инженер"})
+    )
+    by_id = {f.id: f for f in fixed.fragments}
+    assert doc.fragments[2].context == head
+    assert by_id["ps-99.001:A/01.6"].context == new_head  # только первая строка, как была
+
+
 def test_metadata_from_manifest_wins_and_missing_is_an_error() -> None:
     doc = chunk_prof_standard(CARD, "x.txt", edition="999н ред. от 01.01.2024")
     assert doc.document.edition == "999н ред. от 01.01.2024"

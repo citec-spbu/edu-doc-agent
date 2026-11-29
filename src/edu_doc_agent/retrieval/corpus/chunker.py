@@ -19,6 +19,7 @@
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -144,9 +145,51 @@ def apply_overrides(doc: CorpusDocument, overrides: Overrides | None) -> CorpusD
     if overrides is None:
         return doc
     warnings = list(doc.warnings)
-    fragments = _apply(_whole(doc.fragments), overrides, doc.document, warnings)
+    whole = _whole(doc.fragments)
+    sources = _context_sources(whole)
+    fragments = _recontext(_apply(whole, overrides, doc.document, warnings), sources)
+    counts = Counter(f.id for f in fragments)
+    if repeated := sorted(i for i, n in counts.items() if n > 1):
+        warnings.append(f"ОШИБКА: повторяющиеся id фрагментов: {', '.join(repeated)}")
     fragments = [part for fragment in fragments for part in split_long(fragment)]
     return doc.model_copy(update={"fragments": fragments, "warnings": warnings})
+
+
+def _context_sources(fragments: list[Fragment]) -> dict[str, tuple[str, bool]]:
+    """id фрагмента -> (id фрагмента, из которого взят его context; только первая строка).
+
+    У части статьи закона контекст — текст вводного фрагмента статьи, у трудовой функции —
+    первая строка её обобщённой функции. Нужен, чтобы после ручной правки источника
+    контекст пересчитался, а не остался прежним текстом.
+    """
+    by_text: dict[str, str] = {}
+    by_head: dict[str, str] = {}
+    for f in fragments:
+        by_text.setdefault(f.text, f.id)
+        by_head.setdefault(f.text.split("\n", 1)[0], f.id)
+    found = {}
+    for f in fragments:
+        if not f.context:
+            continue
+        if (source := by_text.get(f.context)) not in (None, f.id):
+            found[f.id] = (source, False)
+        elif (source := by_head.get(f.context)) not in (None, f.id):
+            found[f.id] = (source, True)
+    return found
+
+
+def _recontext(fragments: list[Fragment], sources: dict[str, tuple[str, bool]]) -> list[Fragment]:
+    texts = {f.id: f.text for f in fragments}
+    result = []
+    for f in fragments:
+        if f.id in sources:
+            source, head_only = sources[f.id]
+            text = texts.get(source, "")  # источник убран — контекста больше нет
+            context = text.split("\n", 1)[0] if head_only else text
+            if context != f.context:
+                f = f.model_copy(update={"context": context})
+        result.append(f)
+    return result
 
 
 def _whole(fragments: list[Fragment]) -> list[Fragment]:
