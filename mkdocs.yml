@@ -8,7 +8,7 @@ theme:
   name: material
   language: ru
   features:
-    - navigation.sections
+    - navigation.indexes
     - navigation.top
     - content.code.copy
     - search.highlight
@@ -41,11 +41,23 @@ markdown_extensions:
 
 nav:
   - Главная: index.md
+  - Запуск и настройка: setup.md
   - Разбор проекта: project-review.md
   - Архитектура: architecture.md
   - Архитектура бекенда: backend-architecture.md
   - Как мы работаем: contributing.md
-  - Извлечение документов ОП: extraction-program-documents.md
+  - Извлечение:
+      - extraction/index.md
+      - Извлечение из документов ОП: extraction-program-documents.md
+      - Замер на фрагментах РПД: extraction-evaluation.md
+      - Замер на целых РПД: extraction-evaluation-documents.md
+      - Замер на документах ОП: extraction-evaluation-program-docs.md
+      - Замер на XLSX-документах: extraction-xlsx-evaluation.md
   - Поиск по нормативам: retrieval.md
-  - Замер качества XLSX: extraction-xlsx-evaluation.md
-  - Решения (ADR): adr/index.md
+  - Решения (ADR):
+      - adr/index.md
+      - ADR-0001 — Лицензия MIT: adr/0001-license.md
+      - ADR-0002 — Гибридное извлечение: adr/0002-extraction-hybrid.md
+      - ADR-0003 — Оркестрация агентов: adr/0003-agent-orchestration.md
+      - ADR-0004 — Векторное хранилище: adr/0004-vector-storage.md
+      - ADR-0005 — Поиск по нормативам: adr/0005-rag-normatives.md

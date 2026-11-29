@@ -2,6 +2,13 @@
 name = "edu-doc-agent"
 version = "0.1.0"
 description = "Агентная ИИ-система анализа и проверки учебно-методических документов"
+authors = [
+    { name = "Грязнов Эдуард", email = "eduard.gryaznov03@mail.ru" },
+    { name = "Подтуров Павел" },
+    { name = "Измайлов Никита" },
+    { name = "Мухсин Карим", email = "kareemtr25@gmail.com" },
+    { name = "Епишкин Роман", email = "epishkin06@gmail.com" },
+]
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -47,7 +54,6 @@ docs = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["notebooks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

@@ -16,7 +16,6 @@ COPY README.md ./
 COPY src ./src
 COPY ui ./ui
 COPY rules ./rules
-COPY prompts ./prompts
 RUN uv sync --locked --no-dev
 
 COPY alembic.ini ./
