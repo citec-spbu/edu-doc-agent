@@ -3,8 +3,9 @@
 import asyncio
 import importlib
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -26,6 +27,22 @@ def runner_module() -> ModuleType:
     return importlib.import_module("edu_doc_agent.worker.runner")
 
 
+def _worker_ctx(dao: InMemorySessionRunDAO, **extra: object) -> dict[str, object]:
+    return {
+        "dao": dao,
+        "graph": object(),
+        "document_dao": object(),
+        "message_dao": object(),
+        "storage": object(),
+        **extra,
+    }
+
+
+@asynccontextmanager
+async def _fake_postgres_graph(*args, **kwargs):
+    yield object()
+
+
 def test_task_waits_and_returns_identifiers(
     tasks: ModuleType,
     runner_module: ModuleType,
@@ -34,17 +51,17 @@ def test_task_waits_and_returns_identifiers(
 ) -> None:
     before_work: list[logging.LogRecord] = []
 
-    async def work(delay: float) -> None:
+    async def work(session_id: str) -> None:
         before_work.extend(caplog.records)
 
-    sleep = AsyncMock(side_effect=work)
-    monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=sleep))
+    logic = AsyncMock(side_effect=work)
+    monkeypatch.setattr(tasks, "GraphSessionAdapter", lambda **_: logic)
     dao = InMemorySessionRunDAO()
 
     async def scenario():
         run = await dao.create_queued_run("synthetic-session")
         result = await tasks.process_session_task(
-            {"dao": dao, "job_id": "synthetic-job"}, "synthetic-session", str(run.id)
+            _worker_ctx(dao, job_id="synthetic-job"), "synthetic-session", str(run.id)
         )
         return run, result
 
@@ -57,7 +74,7 @@ def test_task_waits_and_returns_identifiers(
         "run_id": str(run.id),
     }
     assert run.status == "completed"
-    sleep.assert_awaited_once_with(3)
+    logic.assert_awaited_once_with("synthetic-session")
     for phase in (before_work, caplog.records[len(before_work) :]):
         assert any(
             record.name == runner_module.__name__
@@ -81,14 +98,15 @@ def test_task_propagates_error_or_cancellation(
     error: BaseException,
     expected_status: str,
 ) -> None:
-    monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=AsyncMock(side_effect=error)))
+    logic = AsyncMock(side_effect=error)
+    monkeypatch.setattr(tasks, "GraphSessionAdapter", lambda **_: logic)
     dao = InMemorySessionRunDAO()
 
     async def scenario():
         run = await dao.create_queued_run("synthetic-session")
         # Ошибка/отмена должна выйти к ARQ, а не превратиться в completed.
         with pytest.raises(type(error)):
-            await tasks.process_session_task({"dao": dao}, "synthetic-session", str(run.id))
+            await tasks.process_session_task(_worker_ctx(dao), "synthetic-session", str(run.id))
         return run
 
     run = asyncio.run(scenario())
@@ -123,6 +141,7 @@ def test_worker_lifecycle_hooks_configure_logging(
 ) -> None:
     module = importlib.import_module("edu_doc_agent.worker.settings")
     monkeypatch.setattr(module, "get_settings", lambda: Settings(_env_file=None, log_level="DEBUG"))
+    monkeypatch.setattr(module, "postgres_graph", _fake_postgres_graph)
     basic_config = Mock()
     monkeypatch.setattr(module.logging, "basicConfig", basic_config)
     context = {"redis": "synthetic-pool"}
@@ -153,17 +172,24 @@ def test_api_provider_and_worker_startup_share_configured_storage(
     settings = Settings(_env_file=None, storage_dir=tmp_path / "configured-storage")
     monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
     monkeypatch.setattr(module, "get_settings", lambda: settings)
+    monkeypatch.setattr(module, "postgres_graph", _fake_postgres_graph)
 
     async def scenario() -> None:
         api_storage = dependencies.get_file_storage()
-        context = {}
+        context: dict[str, object] = {}
         await module.WorkerSettings.on_startup(context)
-        worker_storage = context["storage"]
-        key = await api_storage.save(
-            session_id="synthetic", doc_id="report", filename="report.docx", content=b"report"
-        )
+        try:
+            worker_storage = context["storage"]
+            key = await api_storage.save(
+                session_id="synthetic",
+                doc_id="report",
+                filename="report.docx",
+                content=b"report",
+            )
 
-        assert (settings.storage_dir / key).is_file()
-        assert await worker_storage.read(key) == b"report"
+            assert (settings.storage_dir / key).is_file()
+            assert await worker_storage.read(key) == b"report"
+        finally:
+            await module.WorkerSettings.on_shutdown(context)
 
     asyncio.run(scenario())
