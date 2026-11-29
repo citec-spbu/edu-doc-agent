@@ -425,10 +425,3 @@ class SessionRunner:
             "session_id": session_id,
             "run_id": str(run_uuid),
         }
-
-        logger.info("Выполнение сессии завершено: session_id=%s, run_id=%s", session_id, run_uuid)
-        return {
-            "status": "completed",
-            "session_id": session_id,
-            "run_id": str(run_uuid),
-        }
