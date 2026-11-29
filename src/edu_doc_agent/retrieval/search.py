@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Поиск по нормативам в базе RAG")
     parser.add_argument("query")
-    parser.add_argument("--direction", help="код направления: его ФГОС и нормы СПбГУ")
+    parser.add_argument("--direction", help="код направления: его ФГОС и общие документы")
     parser.add_argument("--doc-id", action="append", help="документ для поиска (можно повторять)")
     parser.add_argument(
         "--type",
