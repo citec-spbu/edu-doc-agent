@@ -7,6 +7,8 @@ from uuid import UUID
 from edu_doc_agent.dao.documents import OutputDocumentKind
 
 QuestionType = Literal["clarification", "missing_data", "confirmation"]
+_VALID_OUTPUT_KINDS = frozenset({"check_protocol", "corrected_document"})
+_VALID_QUESTION_TYPES = frozenset({"clarification", "missing_data", "confirmation"})
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,12 @@ class OutputFileSpec:
     doc_type: str | None = None
     derived_from: UUID | None = None
 
+    def __post_init__(self) -> None:
+        if self.kind not in _VALID_OUTPUT_KINDS:
+            raise ValueError(f"Unsupported output document kind: {self.kind!r}")
+        if self.size_bytes <= 0:
+            raise ValueError("OutputFileSpec.size_bytes must be positive")
+
 
 @dataclass(frozen=True)
 class PendingQuestion:
@@ -31,6 +39,12 @@ class PendingQuestion:
     question: str
     options: tuple[str, ...] = ()
     change_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.type not in _VALID_QUESTION_TYPES:
+            raise ValueError(f"Unsupported question type: {self.type!r}")
+        if not self.question or not self.question.strip() or "\x00" in self.question:
+            raise ValueError("PendingQuestion.question must be a non-empty string without NUL")
 
     def to_dict(self) -> dict[str, Any]:
         return {
