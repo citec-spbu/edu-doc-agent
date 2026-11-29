@@ -107,17 +107,25 @@ def disciplines_present(
 
 @register("plan_matches_characteristic", fields=("direction", "level", "study_form", "program"))
 def plan_matches_characteristic(program: ProgramDocuments) -> CheckOutcome:
-    """Реквизиты программы (направление, уровень, форма, срок, название) совпадают в учебном
-    плане и общей характеристике. Сверку выполняет модуль извлечения (`extraction/crossdoc.py`)."""
+    """Реквизиты программы (направление, уровень, форма, срок, название) совпадают в каждой
+    версии учебного плана и общей характеристике. Сверку выполняет модуль извлечения
+    (`extraction/crossdoc.py`)."""
     plan = _plan(program)
     if isinstance(plan, CheckOutcome):
         return plan
     if program.characteristic is None:
         return not_checked("нет общей характеристики")
-    differences = check_program_consistency(plan, program.characteristic)
-    if not differences:
+    versions = program.plans or (plan,)
+    lines = []
+    for version in versions:
+        differences = check_program_consistency(version, program.characteristic)
+        if differences and len(versions) > 1:
+            lines.append(f"{version.file}: {'; '.join(differences)}")
+        elif differences:
+            lines.append("; ".join(differences))
+    if not lines:
         return passed()
-    return violation("; ".join(differences), [])
+    return violation("\n".join(lines), [])
 
 
 @register("competence_names_match_plan", fields=("competences",))

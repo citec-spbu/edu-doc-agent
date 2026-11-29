@@ -5,19 +5,22 @@
 пользователя нельзя выбрать вид запроса, дисциплины или код направления для правил ФГОС, итог
 — `unclear` с вопросом: ответ приходит в диалог, и оркестратор решает заново. Инструмента
 `ask_user` у него нет: с ним модель начинает отвечать пользователю сама. Код проверяет итог по
-данным: дисциплины — среди загруженных документов, код направления — в документах или в
+данным: дисциплины — среди загруженных документов и только если пользователь назвал хотя бы
+одну, недостающие дисциплины — в репликах пользователя, код направления — в документах или в
 репликах пользователя и в каталоге правил. Если интерфейс задал `action` и код направления не
 нужен, LLM не вызывается.
 """
 
+import re
+from collections.abc import Sequence
 from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel, Field
 
 from edu_doc_agent.orchestration.agent import run_agent, to_json
-from edu_doc_agent.orchestration.check import course_matches
+from edu_doc_agent.orchestration.check import course_matches, course_mentioned
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.state import (
     Action,
@@ -142,6 +145,40 @@ def _from_user(code: str, history: list[BaseMessage]) -> bool:
     return any(code in str(m.content) for m in history if isinstance(m, HumanMessage))
 
 
+# просьба исправить: «исправь», «поправьте», «устранить», «внеси правки», «отредактируй»
+_FIX = re.compile(r"исправ|поправ|устран|правк|отредакт|скорректир", re.IGNORECASE)
+# отрицание просьбы: «ничего не исправляй», «без исправлений», «не надо править»
+_NO_FIX = re.compile(
+    r"\b(?:не|без|нельзя)\s+(?:\w+\s+){0,2}?\w*(?:исправ|поправ|устран|правк|правь|правит|"
+    r"отредакт|скорректир|меня|измен)\w*",
+    re.IGNORECASE,
+)
+
+
+def _asks_to_fix(dialog: Sequence[BaseMessage]) -> bool:
+    """Пользователь просит исправить в последней реплике диалога сессии или соглашается на
+    исправление, которое предложила система репликой раньше. Отрицание («ничего не
+    исправляй») — не просьба."""
+    humans = [i for i, m in enumerate(dialog) if isinstance(m, HumanMessage)]
+    if not humans:
+        return False
+    last = humans[-1]
+    text = str(dialog[last].content)
+    if _FIX.search(_NO_FIX.sub(" ", text)):
+        return True
+    if _NO_FIX.search(text):
+        return False
+    previous = dialog[last - 1] if last > 0 else None
+    return isinstance(previous, AIMessage) and bool(_FIX.search(str(previous.content)))
+
+
+def _named(course: str, history: list[BaseMessage]) -> bool:
+    """Дисциплину назвал пользователь: она есть в его репликах («химию» → «Химия»)."""
+    return any(
+        course_matches(course, str(m.content)) for m in history if isinstance(m, HumanMessage)
+    )
+
+
 def _code_problems(
     decision: OrchestratorDecision,
     state: GraphState,
@@ -204,6 +241,26 @@ async def decide(
         if result.kind == "unclear":
             return [] if result.question else ["при kind=unclear нужен question"]
         problems = _code_problems(result, state, codes, available, history)
+        if result.kind == "check_and_fix" and not _asks_to_fix(state["messages"]):
+            problems.append(
+                "пользователь не просил исправлять: kind=check_and_fix — только по явной просьбе "
+                "исправить («исправь», «поправь») или согласию на исправление, которое "
+                "предложила система. Просьба только проверить — kind=check"
+            )
+        if invented := [c for c in result.scope.missing_courses if not _named(c, history)]:
+            problems.append(
+                f"дисциплин {', '.join(invented)} пользователь не называл. В missing_courses — "
+                "только дисциплины, которые пользователь назвал в диалоге, а среди документов "
+                "их нет; название программы — не дисциплина. Если пользователь объём не "
+                "ограничивал, courses и missing_courses пустые"
+            )
+        said = [str(m.content) for m in history if isinstance(m, HumanMessage)]
+        named = [*titles, *result.scope.missing_courses]
+        if result.scope.courses and not any(course_mentioned(t, x) for t in named for x in said):
+            problems.append(
+                "пользователь не называл дисциплин — объём не ограничен: courses пустой, "
+                "проверяются все документы и правила программы"
+            )
         if unknown := unknown_courses(result.scope.courses, titles):
             loaded = ", ".join(f"«{t}»" for t in titles) or "нет ни одной"
             problems.append(

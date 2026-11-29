@@ -5,6 +5,7 @@
 - `program`: все документы программы (`ProgramDocuments`).
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,13 +28,14 @@ class CourseDoc:
 @dataclass(frozen=True)
 class ProgramDocuments:
     courses: tuple[CourseDoc, ...] = ()
-    plan: CurriculumPlan | None = None
+    plan: CurriculumPlan | None = None  # основная версия учебного плана (последняя загруженная)
+    plans: tuple[CurriculumPlan, ...] = ()  # все версии плана: выгрузка XLSX, отчёт DOCX
     characteristic: ProgramCharacteristic | None = None
     ckmv: CkmvDocument | None = None
     matrix: CompetenceMatrix | None = None
     texts: dict[str, str] = field(default_factory=dict)  # имя файла → Markdown
-    # файлы каждого вида документа программы («plan» → …): проверяется последний загруженный,
-    # несколько файлов одного вида — замечание
+    # файлы каждого вида документа программы («plan» → …): у плана сверяются все версии, у
+    # остальных видов проверяется последний загруженный, несколько файлов — замечание
     files_by_kind: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
@@ -66,7 +68,16 @@ def plan_entries_for(course: RPDExtraction, plan: CurriculumPlan | None) -> tupl
     if not course.title:
         return ()
     title = normalize(course.title)
-    return tuple(e for e in plan.entries if normalize(e.name).startswith(title))
+    return tuple(e for e in plan.entries if _same_course(normalize(e.name), title))
+
+
+# после названия дисциплины в строке плана: конец, пояснение в скобках или перевод — но не
+# продолжение названия («Физика» — не «Физика твёрдого тела»)
+_TITLE_TAIL = re.compile(r"^[\s,.;:–—-]*($|[(\[]|[A-Za-z])")
+
+
+def _same_course(name: str, title: str) -> bool:
+    return name.startswith(title) and bool(_TITLE_TAIL.match(name[len(title) :]))
 
 
 def _plan_file(program: ProgramDocuments) -> tuple[str, ...]:

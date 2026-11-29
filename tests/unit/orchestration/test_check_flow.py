@@ -507,7 +507,7 @@ def test_protocol_file_is_saved_and_returned(tmp_path: Path) -> None:
         p.text
         for p in Document(io.BytesIO(asyncio.run(storage.read(file["storage_key"])))).paragraphs
     ]
-    assert "Итог: есть нарушения. Без замечаний: 9, нарушений: 5, не проверено: 42." in text
+    assert "Итог: есть нарушения. Без замечаний: 10, нарушений: 5, не проверено: 44." in text
     assert "Физика (ошибок: 5)" in text  # нарушения по документам
     assert "коды не из перечня: УК-12" in text
 
@@ -571,3 +571,50 @@ def test_document_rule_without_plan_is_not_checked() -> None:
 
     assert verdict.outcome.status == "not_checked"
     assert verdict.outcome.message == "нет учебного плана"
+
+
+def test_checker_quotes_document_text_not_json() -> None:
+    from graph_helpers import RULES_DIR
+
+    from edu_doc_agent.extraction.source import SourceRef
+    from edu_doc_agent.orchestration.checker import (
+        CheckerAnswer,
+        _texts_for,
+        unit_fields,
+        verify_answer,
+    )
+    from edu_doc_agent.validation.catalog import load_rule_file
+    from edu_doc_agent.validation.units import CourseDoc, ProgramDocuments, units
+
+    course = rpd(title="Физика", competences=["УК-1"])
+    line = "| УК-1 | Способен осуществлять поиск |"
+    course.competences[0].source = SourceRef(file="rpd.md", line=1, quote=line)
+    program = ProgramDocuments(courses=(CourseDoc("d1", course, "rpd.md", line),))
+    (rule,) = [r for r in load_rule_file(RULES_DIR / "cross_check.yaml") if r.method == "llm"][:1]
+    rule = rule.model_copy(update={"fields": ["competences"]})
+    (unit,) = units(rule.applies_to, rule.doc_kinds, program)
+    fields = unit_fields(rule, unit)
+    texts = _texts_for(unit, {"rpd.md": line}, fields)
+
+    assert fields["rpd.md"]["competences"][0]["source"] == line  # строку документа можно цитировать
+
+    def problems(quote: str) -> list[str]:
+        quotes = [{"document": "rpd.md", "quote": quote}]
+        return verify_answer(
+            CheckerAnswer(satisfied=False, explanation="", quotes=quotes), unit, texts
+        )
+
+    assert problems("Способен осуществлять поиск") == []
+    assert problems('"code": "УК-1"') != []  # запись данных — не цитата документа
+
+
+def test_program_context_names_the_document_spelling_of_a_code() -> None:
+    from edu_doc_agent.orchestration.checker import program_context
+    from edu_doc_agent.validation.units import CourseDoc, ProgramDocuments, units
+
+    course = rpd(title="Физика", discipline_code="001863", competences=["ПКП-УНК-03"])
+    curriculum = plan(entry("Физика", "001863", 2, ["УНК-3"], semester=2))
+    program = ProgramDocuments(courses=(CourseDoc("d1", course, "a.md", ""),), plan=curriculum)
+    (unit,) = [u for u in units("course", ("discipline",), program)]
+
+    assert "- УНК-3 (в РПД — ПКП-УНК-03):" in program_context(unit, program)

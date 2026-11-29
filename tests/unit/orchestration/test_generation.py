@@ -40,6 +40,7 @@ from edu_doc_agent.validation.catalog import load_rules
 from edu_doc_agent.validation.findings import Finding
 
 FID = "cross-check-rpd-credits-vs-workload-table:doc:a.md"
+SRC_A = SourceRef(file="a.docx", line=1)
 
 
 def propose(value, **kw):
@@ -78,7 +79,7 @@ def test_get_and_apply_edits() -> None:
     assert changed.data.workload_table[2].credits == 5
 
     _, errors = apply_edits([doc], [ChangeEdit(document_id="d1", path="credits", new="много")])
-    assert "значение не подходит по типу" in errors[0]
+    assert errors[0].startswith("a.md: значение «трудоёмкость, з.е.» не подходит по типу: ")
     _, errors = apply_edits([doc], [ChangeEdit(document_id="d1", path="nope/1", new=1)])
     assert errors == ["a.md: нет значения по пути «nope/1»"]
 
@@ -96,7 +97,7 @@ def test_change_is_checked_confirmed_and_applied() -> None:
     pending = paused.interrupts[0].value
     assert pending["type"] == "confirmation"
     assert pending["options"] == ["Применить", "Отклонить"]
-    assert "Физика, «credits»: было «6», стало «4»" in pending["question"]
+    assert "Физика, трудоёмкость, з.е.: было «6», стало «4»" in pending["question"]
     assert (
         "будет снято замечание «Трудоёмкость дисциплины совпадает с итогом" in pending["question"]
     )
@@ -149,7 +150,7 @@ def test_question_at_confirmation_is_explained_and_asked_again() -> None:
     pending = again.interrupts[0].value
     assert pending["type"] == "confirmation"
     assert pending["question"].startswith("В таблице трудоёмкости итог — 4 з.е.\n\n")
-    assert "Физика, «credits»: было «6», стало «4»" in pending["question"]
+    assert "Физика, трудоёмкость, з.е.: было «6», стало «4»" in pending["question"]
     assert [c.status for c in changes(graph, deps)] == ["draft"]  # черновик тот же
     run(graph, Command(resume="Применить"))
     assert document(deps).data.credits == 4
@@ -276,11 +277,11 @@ def test_check_and_fix_confirms_each_document() -> None:
 
     # одно изменение на документ: сначала «Физика», потом «Химия»
     pending = first.interrupts[0].value
-    assert "Физика, «credits»: было «6», стало «4»" in pending["question"]
+    assert "Физика, трудоёмкость, з.е.: было «6», стало «4»" in pending["question"]
     assert "После этого документа к исправлению ещё: 1." in pending["question"]
     assert pending["options"] == ["Применить", "Отклонить", "Завершить исправления"]
     pending = second.interrupts[0].value
-    assert "Химия, «credits»" in pending["question"]
+    assert "Химия, трудоёмкость, з.е.:" in pending["question"]
     assert pending["options"] == ["Применить", "Отклонить"]  # документов больше нет
     reply = done.values["reply"]
     assert "Изменение: внесено в данные." in reply
@@ -297,6 +298,26 @@ def test_stop_finishes_check_and_fix() -> None:
     assert done.next == ()
     assert len(models.calls("generator")) == 1  # «Химию» не исправляли
     assert "Изменение: отклонено пользователем." in done.values["reply"]
+
+
+def test_stop_answers_a_generator_question_in_check_and_fix() -> None:
+    models = Models(
+        orchestrator=[decision(kind="check_and_fix")],
+        generator=[call("ask_user", question="Сколько з.е. верно?", options=["4", "6"])],
+    )
+    documents = {
+        "a.md": ("rpd", rpd(title="Физика", credits=6)),
+        "b.md": ("rpd", rpd(title="Химия", credits=6)),
+    }
+    graph, _ = make_graph(models, documents)
+    asked, _ = run(graph, make_input("r1", "найди ошибки и поправь", files=inputs("a.md", "b.md")))
+
+    done, _ = run(graph, Command(resume="Завершить исправления"))
+
+    assert asked.interrupts[0].value["options"] == ["4", "6", "Завершить исправления"]
+    assert done.next == ()
+    assert len(models.calls("generator")) == 1  # «Химию» не исправляли
+    assert done.values["fix_queue"] == []
 
 
 def test_applied_change_produces_corrected_document(tmp_path) -> None:
@@ -337,7 +358,7 @@ def test_whole_item_edit_shows_and_transfers_changed_fields() -> None:
     old = {"code": "УК-12", "name": "способен", "source": {"file": "a.docx"}}
     edit = ChangeEdit(document_id="d1", path="competences/0", old=old, new={**old, "code": "УК-1"})
 
-    assert edit_text(edit, {"d1": "Физика"}) == "Физика, «competences/0»: code: «УК-12» → «УК-1»"
+    assert edit_text(edit, {"d1": "Физика"}) == "Физика, компетенции, №1: код: «УК-12» → «УК-1»"
     src = SourceRef(file="a.docx", line=1, quote="| УК-12 способен")
     course = rpd(competences=["УК-12"])
     course.competences[0].source = src
@@ -543,7 +564,7 @@ def test_dropping_part_of_the_draft_keeps_the_rest() -> None:
     assert [e.path for e in new.edits] == ["title"]
     assert new.skipped_finding_ids == [FID] and new.finding_ids == []
     question = again.interrupts[0].value["question"]
-    assert "1. Физика, «title»" in question and "«credits»" not in question
+    assert "1. Физика, название" in question and "«credits»" not in question
     assert "останется замечание «Трудоёмкость дисциплины совпадает" in question
     run(graph, Command(resume="Применить"))
     assert (document(deps).data.credits, document(deps).data.title) == (6, "Физика (общая)")
@@ -827,3 +848,278 @@ def test_same_quote_in_two_profiles_edits_only_its_row() -> None:
     assert synced.text == "| СТАНДАРТ |\n| 1 | 34 | 45 |\n| ТОП |\n| 1 | 33 | 45 |"
     quotes = [r.source.quote for r in synced.data.workload_table]
     assert quotes == ["| 1 | 34 | 45 |", "| 1 | 33 | 45 |"]
+
+
+def test_new_competence_is_added_to_the_corrected_file(tmp_path) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    original = Document()
+    table = original.add_table(rows=0, cols=2)
+    for code, name in (("УК-1", "способен к поиску"), ("ОПК-1", "способен применять")):
+        cells = table.add_row().cells
+        cells[0].text, cells[1].text = code, name
+    original.add_paragraph("Цели: освоить физику.")
+    buffer = io.BytesIO()
+    original.save(buffer)
+    storage = LocalFileStorage(tmp_path)
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="a", filename="a.docx", content=buffer.getvalue())
+    )
+    text = "| УК-1 | способен к поиску |\n| ОПК-1 | способен применять |\nЦели: освоить физику."
+    course = rpd(title="Физика", competences=["УК-1", "ОПК-1"], goals="освоить физику.")
+    for i, (competence, name) in enumerate(
+        zip(course.competences, ("способен к поиску", "способен применять"), strict=True)
+    ):
+        competence.name = name
+        competence.source = SourceRef(file="a.docx", line=i + 1, quote=text.split("\n")[i])
+    course.sources["goals"] = SourceRef(file="a.docx", line=3, quote="Цели: освоить физику.")
+    _, deps = make_graph(Models(), storage=storage)
+    asyncio.run(
+        deps.stores.save_document(
+            StoredDocument("d1", "s1", "rpd", course, "a.docx", text=text, storage_key=key)
+        )
+    )
+    new = {"code": "ОПК-2", "name": "способен анализировать"}
+    edit = ChangeEdit(document_id="d1", path="competences", op="append", new=new)
+    change = Change(id="c1", session_id="s1", run_id="r1", goal="", edits=[edit])
+
+    _, files = asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+
+    content = asyncio.run(storage.read(files[0]["storage_key"]))
+    rows = [[c.text for c in r.cells] for r in Document(io.BytesIO(content)).tables[0].rows]
+    assert rows[-1] == ["ОПК-2", "способен анализировать"]
+    stored = asyncio.run(deps.stores.get_document("s1", "d1"))
+    assert stored.text.split("\n")[2] == "| ОПК-2 | способен анализировать |"
+    added = stored.data.competences[2].source
+    assert (added.line, added.quote) == (3, "| ОПК-2 | способен анализировать |")
+    assert stored.data.sources["goals"].line == 4  # строка ниже сдвинулась
+    note = asyncio.run(deps.stores.get_change("s1", "c1")).document_notes
+    assert note == ["a (исправлено).docx: перенесено правок 1 из 1"]
+
+
+def test_missing_section_is_added_from_the_user_text(tmp_path) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    original = Document()
+    original.add_heading("1. Цели и задачи", level=1)
+    original.add_paragraph("Освоить физику.")
+    original.add_heading("2. Литература", level=1)
+    original.add_paragraph("Учебник.")
+    buffer = io.BytesIO()
+    original.save(buffer)
+    storage = LocalFileStorage(tmp_path)
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="a", filename="a.docx", content=buffer.getvalue())
+    )
+    text = "# 1. Цели и задачи\n\nОсвоить физику.\n\n# 2. Литература\n\nУчебник."
+    course = rpd(title="Физика", goals="Освоить физику.")
+    course.sources["goals"] = SourceRef(file="a.docx", line=3, quote="Освоить физику.")
+    doc = StoredDocument("d1", "s1", "rpd", course, "a.docx", text=text, storage_key=key)
+    _, deps = make_graph(Models(), storage=storage)
+    asyncio.run(deps.stores.save_document(doc))
+    rules = [r for r in select_rules(RULES_DIR, None, empty_scope()) if r.method == "code"]
+    fid = "spbu-rpd-assessment:d1"
+    body = "Контрольная работа и экзамен.\nМетодические материалы — на странице курса."
+    section = {"title": "Оценочные средства и методические материалы", "text": body}
+    edit = ChangeEdit(
+        document_id="d1",
+        path="sections",
+        op="add_section",
+        new={**section, "after": "Цели и задачи"},
+    )
+
+    # текст раздела — авторский: только из ответа пользователя
+    (problem,) = unsupported_edits([edit], [None], {"d1": doc}, rules, [])
+    assert "sections: новый текст не придумывай" in problem
+    history = [answer_message("q1", body, [])]
+    assert unsupported_edits([edit], ["q1"], {"d1": doc}, rules, history) == []
+
+    review = asyncio.run(review_draft(deps, "s1", "r1", rules, [doc], [edit], [fid]))
+    assert review.problems == []
+    assert any(
+        "будет снято замечание «В РПД и РПП есть оценочные" in c for c in review.consequences
+    )
+
+    change = Change(id="c1", session_id="s1", run_id="r1", goal="", edits=[edit])
+    open_ids, files = asyncio.run(apply_draft(deps, "s1", "r1", change, None, [fid]))
+
+    assert fid not in open_ids
+    content = asyncio.run(storage.read(files[0]["storage_key"]))
+    paragraphs = [p.text for p in Document(io.BytesIO(content)).paragraphs]
+    assert paragraphs == [
+        "1. Цели и задачи",
+        "Освоить физику.",
+        "Оценочные средства и методические материалы",
+        "Контрольная работа и экзамен.",
+        "Методические материалы — на странице курса.",
+        "2. Литература",
+        "Учебник.",
+    ]
+    stored = asyncio.run(deps.stores.get_document("s1", "d1"))
+    assert "# Оценочные средства и методические материалы" in stored.text
+    assert stored.data.sources["goals"].line == 3  # раздел ниже цели: строка не сдвинулась
+
+
+def test_new_item_is_shown_with_field_titles() -> None:
+    new = {"name": "Петрова Анна", "degree": "к.т.н.", "position": "доцент", "source": {}}
+    added = ChangeEdit(document_id="d1", path="developers", op="append", new=new)
+    hours = ChangeEdit(document_id="d1", path="workload_table/0/semester", old=3, new=2)
+
+    assert edit_text(added, {"d1": "Физика"}) == (
+        "Физика, разработчики: добавить «ФИО: Петрова Анна; учёная степень: к.т.н.; "
+        "должность: доцент»"
+    )
+    assert edit_text(hours, {"d1": "Физика"}) == (
+        "Физика, таблица трудоёмкости, строка 1, семестр: было «3», стало «2»"
+    )
+
+
+def test_answer_ids_and_check_statuses_are_internal_names() -> None:
+    from edu_doc_agent.orchestration.draft import internal_names
+
+    text = "Текст пользователя (answer_id: chatcmpl-tool-a93); статус not_checked, fixable: false."
+
+    found = internal_names([text], [], [], ids=["chatcmpl-tool-a93"])
+
+    assert found == ["answer_id", "chatcmpl-tool-a93", "fixable", "not_checked"]
+
+
+def test_total_row_semester_is_not_changed() -> None:
+    course = rpd(workload_table=[row(3, 2, 30, 31), row(None, 2, 30, 31)])
+    documents = {"d1": StoredDocument("d1", "s1", "rpd", course, "a.docx")}
+
+    def problems(path: str) -> list[str]:
+        edit = ChangeEdit(document_id="d1", path=path, old=None, new=2)
+        return unsupported_edits([edit], [None], documents, [], [])
+
+    (problem,) = problems("workload_table/1/semester")
+    assert "итоговая строка таблицы трудоёмкости, семестра у неё нет" in problem
+    assert problems("workload_table/0/semester") == []
+
+
+def _two_competences(tmp_path):
+    """РПД с компетенциями УК-1 и ОПК-1 — каждая в своей строке таблицы DOCX."""
+    original = Document()
+    table = original.add_table(rows=0, cols=2)
+    for code, name in (("УК-1", "способен к поиску"), ("ОПК-1", "способен применять")):
+        cells = table.add_row().cells
+        cells[0].text, cells[1].text = code, name
+    buffer = io.BytesIO()
+    original.save(buffer)
+    storage = LocalFileStorage(tmp_path)
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="a", filename="a.docx", content=buffer.getvalue())
+    )
+    text = "| УК-1 | способен к поиску |\n| ОПК-1 | способен применять |"
+    course = rpd(competences=["УК-1", "ОПК-1"])
+    for i, competence in enumerate(course.competences):
+        competence.name = ("способен к поиску", "способен применять")[i]
+        competence.source = SourceRef(file="a.docx", line=i + 1, quote=text.split("\n")[i])
+    doc = StoredDocument("d1", "s1", "rpd", course, "a.docx", text=text, storage_key=key)
+    return storage, doc
+
+
+def test_replacing_an_item_by_remove_and_append(tmp_path) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    storage, doc = _two_competences(tmp_path)
+    _, deps = make_graph(Models(), storage=storage)
+    asyncio.run(deps.stores.save_document(doc))
+    edits = [
+        ChangeEdit(document_id="d1", path="competences/0", op="remove"),
+        ChangeEdit(
+            document_id="d1",
+            path="competences",
+            op="append",
+            new={"code": "ОПК-2", "name": "способен анализировать"},
+        ),
+    ]
+    change = Change(id="c1", session_id="s1", run_id="r1", goal="", edits=edits)
+
+    _, files = asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+
+    content = asyncio.run(storage.read(files[0]["storage_key"]))
+    rows = [[c.text for c in r.cells] for r in Document(io.BytesIO(content)).tables[0].rows]
+    assert rows == [["ОПК-1", "способен применять"], ["ОПК-2", "способен анализировать"]]
+    stored = asyncio.run(deps.stores.get_document("s1", "d1"))
+    assert [c.code for c in stored.data.competences] == ["ОПК-1", "ОПК-2"]
+    assert stored.data.competences[1].source.quote == "| ОПК-2 | способен анализировать |"
+
+
+def test_retry_after_a_failed_apply_does_not_apply_twice(tmp_path) -> None:
+    from edu_doc_agent.orchestration.corrected import apply_draft
+    from edu_doc_agent.orchestration.stores import Change
+
+    storage, doc = _two_competences(tmp_path)
+
+    class FailsOnce(LocalFileStorage):
+        failed = False
+
+        async def save(self, **kwargs):
+            if not FailsOnce.failed:
+                FailsOnce.failed = True
+                raise OSError("диск переполнен")
+            return await super().save(**kwargs)
+
+    flaky = FailsOnce(tmp_path)
+    _, deps = make_graph(Models(), storage=flaky)
+    asyncio.run(deps.stores.save_document(doc))
+    edits = [ChangeEdit(document_id="d1", path="competences/0", op="remove")]
+    change = Change(id="c1", session_id="s1", run_id="r1", goal="", edits=edits)
+    with pytest.raises(OSError):
+        asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+
+    # повтор (воркер упал): данные уже записаны первой попыткой, но удаление — одно
+    _, files = asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+    again, files_again = asyncio.run(apply_draft(deps, "s1", "r1", change, None, []))
+
+    stored = asyncio.run(deps.stores.get_document("s1", "d1"))
+    assert [c.code for c in stored.data.competences] == ["ОПК-1"]
+    assert files_again == files  # применённое изменение отдаёт сохранённый итог
+    assert asyncio.run(deps.stores.get_change("s1", "c1")).status == "applied"
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "op"),
+    [
+        ("/goals", "Придуманная цель.", "set"),  # путь с «/» — то же поле
+        ("goals", "", "set"),  # стереть авторский текст
+        ("learning_outcomes/0", None, "remove"),
+        ("learning_outcomes/0/competence_codes", "УК-9", "append"),
+        ("learning_outcomes/0/competence_codes", ["УК-9"], "set"),
+        ("assessments/0/competence_code", "УК-9", "set"),
+    ],
+)
+def test_edits_without_support_are_refused(path: str, value, op: str) -> None:
+    from edu_doc_agent.extraction.models import AssessmentLink
+
+    course = rpd(goals="Освоить физику.", competences=["УК-1"])
+    course.learning_outcomes = [
+        LearningOutcome(kind="знает", text="поиск", competence_codes=["УК-1"], source=SRC_A)
+    ]
+    course.assessments = [
+        AssessmentLink(competence_code="УК-1", materials_raw="Тест", source=SRC_A)
+    ]
+    documents = {"d1": StoredDocument("d1", "s1", "rpd", course, "a.docx")}
+    data = course.model_dump(mode="json")
+    old = None if op == "append" else get_value(data, path.strip("/"))
+    edit = ChangeEdit(document_id="d1", path=path, op=op, old=old, new=value)
+
+    assert unsupported_edits([edit], [None], documents, [], []) != []
+
+
+def test_plan_edit_needs_the_value_in_the_answer() -> None:
+    curriculum = StoredDocument(
+        "p1", "s1", "plan", plan(entry("Физика", "001863", 4, ["УК-1"])), "plan.docx"
+    )
+    edit = ChangeEdit(document_id="p1", path="entries/0/credits", old=4, new=5)
+    history = [
+        answer_message("q1", "цели оставьте как есть", []),
+        answer_message("q2", "в плане 5 з.е.", []),
+    ]
+
+    assert unsupported_edits([edit], ["q1"], {"p1": curriculum}, [], history) != []
+    assert unsupported_edits([edit], ["q2"], {"p1": curriculum}, [], history) == []

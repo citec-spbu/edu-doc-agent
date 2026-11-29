@@ -7,9 +7,11 @@
 """
 
 import asyncio
+import logging
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from edu_doc_agent.dao.storage import FileStorage
 from edu_doc_agent.extraction.characteristic import extract_characteristic
@@ -22,6 +24,8 @@ from edu_doc_agent.llm import LLMClient
 from edu_doc_agent.orchestration.state import InputFile
 from edu_doc_agent.orchestration.stores import StoredDocument
 from edu_doc_agent.parsing import parse_document
+
+logger = logging.getLogger(__name__)
 
 _TITLE_LINES = 40
 # признаки типа в титуле, по порядку проверки; пробелы убраны («р а б о ч а я»)
@@ -47,6 +51,18 @@ def detect_doc_type(markdown: str) -> str | None:
         if mark in title:
             return doc_type
     return None
+
+
+def _readable[T](name: str, read: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Чтение файла парсером. Битый файл (не ZIP, повреждённый PDF) — ошибка документа, а не
+    запуска: иначе каждый следующий запуск сессии падал бы на нём же."""
+    try:
+        return read(*args, **kwargs)
+    except UnknownDocumentError:
+        raise
+    except Exception as error:
+        logger.warning("не удалось разобрать %s: %r", name, error)
+        raise UnknownDocumentError(f"{name}: файл повреждён или не читается") from error
 
 
 class ExtractionIngestor:
@@ -83,10 +99,10 @@ class ExtractionIngestor:
 
     def _extract(self, path: Path, file: str, suffix: str):
         if suffix == ".xlsx":  # матрица компетенций или учебный план
-            matrix = extract_matrix(path, file=file)
+            matrix = _readable(file, extract_matrix, path, file=file)
             if matrix.rows:
                 return "matrix", matrix, ""
-            parsed = parse_document(path)
+            parsed = _readable(file, parse_document, path)
             plan = extract_plan(parsed, file=file)  # геометрия и координаты ячеек XLSX
             if not plan.entries:
                 raise UnknownDocumentError(
@@ -94,7 +110,7 @@ class ExtractionIngestor:
                 )
             return "plan", plan, parsed.to_markdown()
         # Markdown — уже разобранный документ (так хранятся тестовые документы)
-        parsed = None if suffix == ".md" else parse_document(path)
+        parsed = None if suffix == ".md" else _readable(file, parse_document, path)
         text = parsed.to_markdown() if parsed else path.read_text(encoding="utf-8")
         doc_type = detect_doc_type(text)
         if doc_type == "rpd":

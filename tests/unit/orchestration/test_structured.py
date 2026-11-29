@@ -100,6 +100,9 @@ def test_user_error_hides_provider_details() -> None:
     assert user_error(upstream) == "модель временно недоступна"
     assert user_error(openai.APITimeoutError(request)) == "модель не ответила вовремя"
     assert user_error(AgentLimitError("10 шагов")) == "агент не дал ответ за отведённое число шагов"
+    # замечания кода к итогу — подсказки модели со служебными именами: пользователю не видны
+    refused = AgentLimitError("не принят", ["credits: новый текст не придумывай (ask_user)"])
+    assert user_error(refused) == "результат агента не прошёл проверку данных"
 
 
 def test_model_busy_429_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:

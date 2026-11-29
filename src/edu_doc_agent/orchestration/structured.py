@@ -86,6 +86,10 @@ def user_error(error: BaseException) -> str:
     if isinstance(error, StructuredOutputError):
         return "модель отвечала не по формату"
     if type(error).__name__ == "AgentLimitError":  # agent.py импортирует этот модуль
+        # замечания кода к итогу — подсказки модели (пути полей, ID): пользователю — суть,
+        # подробности — в логе
+        if getattr(error, "problems", None):
+            return "результат агента не прошёл проверку данных"
         return "агент не дал ответ за отведённое число шагов"
     return "внутренняя ошибка"
 

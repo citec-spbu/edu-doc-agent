@@ -62,6 +62,7 @@ from edu_doc_agent.validation.checks import (  # noqa: E402, F401
     competences,
     coverage,
     documents,
+    plan_versions,
     practice,
     program,
     structure,

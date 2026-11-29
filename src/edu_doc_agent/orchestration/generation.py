@@ -18,13 +18,14 @@ from hashlib import sha256
 from typing import Annotated, Any, Literal, TypedDict
 
 import openai
-from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 
+from edu_doc_agent.generation.document import section_place
 from edu_doc_agent.orchestration.agent import (
     AgentLimitError,
     AgentTurn,
@@ -36,11 +37,12 @@ from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.draft import (
     internal_names,
+    normal_path,
     review_draft,
     unsupported_edits,
     user_paths,
 )
-from edu_doc_agent.orchestration.edits import get_value
+from edu_doc_agent.orchestration.edits import get_value, section_value
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import session_id_of
 from edu_doc_agent.orchestration.state import (
@@ -84,7 +86,11 @@ GENERATOR_PROMPT = """\
 «workload_table/2/credits», «practice/type», «goals». Номера элементов списков — с нуля.
 - Вид правки (op): set — заменить значение; remove — удалить элемент списка (path — путь к \
 элементу, «competences/5», value не нужен); append — добавить элемент в конец списка (path — \
-путь к списку). Не переписывай список целиком, чтобы удалить или добавить один элемент.
+путь к списку, value — элемент с теми же полями, что у элементов списка); add_section — \
+добавить недостающий раздел документа (path «sections», value: title — заголовок, text — \
+текст раздела, after — заголовок раздела из get_document_outline, после которого вставить \
+новый; без after — в конец). Не переписывай список целиком, чтобы удалить или добавить один \
+элемент.
 - Чтобы изменить поле элемента списка, укажи путь до поля: «competences/0/code», а не весь \
 элемент «competences/0» — иначе пропадут остальные поля и источник значения. Замену \
 значения не делай удалением и добавлением: измени поле (set).
@@ -103,11 +109,11 @@ GENERATOR_PROMPT = """\
 результатом вызова с его answer_id. Если вместо ответа пользователь спросил о чём-то, ответь \
 ему в comment следующего ask_user и спроси снова. Если код не принял правку по ответу \
 пользователя, объясни в comment, почему.
-- Новый текст целей, миссии, аннотации и результатов обучения не придумывай: он берётся из \
-ответа пользователя. Если пользователь поручает составить текст тебе, подготовь его для этой \
-дисциплины и предложи пользователю: ask_user, текст целиком — в draft (кнопку «Принять \
-текст» добавит код). В правке укажи answer_id ответа, в \
-котором пользователь дал или принял этот текст; текст правки — ровно этот ответ.
+- Новый текст целей, миссии, аннотации, результатов обучения и нового раздела не \
+придумывай: он берётся из ответа пользователя. Если пользователь поручает составить текст \
+тебе, подготовь его для этой дисциплины и предложи пользователю: ask_user, текст целиком — \
+в draft (кнопку «Принять текст» добавит код). В правке укажи answer_id ответа, в котором \
+пользователь дал или принял этот текст; текст правки — ровно этот ответ.
 - Новый код компетенции — из строк учебного плана этой дисциплины или код, формулировка \
 которого во ФГОС совпадает с формулировкой компетенции в документе. Иначе спроси код у \
 пользователя (ask_user) и укажи answer_id ответа. Компетенцию не удаляй, если пользователь \
@@ -129,12 +135,13 @@ GENERATOR_PROMPT = """\
 class Edit(BaseModel):
     course_id: str = Field(description="ID документа")
     path: str = Field(description="путь к значению: «credits», «workload_table/2/credits»")
-    op: Literal["set", "remove", "append"] = Field("set", description="вид правки")
-    value: Any = Field(None, description="новое значение (для set и append)")
+    op: Literal["set", "remove", "append", "add_section"] = Field("set", description="вид правки")
+    value: Any = Field(None, description="новое значение (для set, append и add_section)")
     answer_id: str | None = Field(
         None,
         description="answer_id ответа пользователя (ask_user), в котором он дал или одобрил "
-        "это значение: для текста целей и результатов, нового кода, удаления компетенции",
+        "это значение: для текста целей, результатов и раздела, нового кода, удаления "
+        "компетенции",
     )
 
 
@@ -386,7 +393,8 @@ async def _prepare(
     history: list[BaseMessage],
 ) -> tuple[list[str], dict[str, Any]]:
     """Проверка итога генератора кодом: проблемы для агента или поля нового черновика."""
-    if leaked := internal_names(_user_texts(result), rules, documents):
+    ids = [c["id"] for m in history if isinstance(m, AIMessage) for c in m.tool_calls]
+    if leaked := internal_names(_user_texts(result), rules, documents, ids):
         return [
             "в тексте для пользователя служебные имена: " + ", ".join(leaked) + ". Пиши без "
             "них: правило — по сути, значение — по разделу документа и названию по-русски"
@@ -490,14 +498,27 @@ def _change_edits(raw: list[Edit], documents: dict[str, StoredDocument]) -> list
         document = documents.get(e.course_id)
         if document is None:
             return f"нет документа {e.course_id}"
+        if e.op == "add_section":
+            section = section_value(e.value)
+            if isinstance(section, str):
+                return f"{document.filename}: {section}"
+            place = section_place(document.text, section["after"], section["title"])
+            if isinstance(place, str):
+                return f"{document.filename}: {place}"
+            section["after"] = place[2]  # нумерованный раздел — после предыдущего по номеру
+            edits.append(
+                ChangeEdit(document_id=e.course_id, path="sections", op="add_section", new=section)
+            )
+            continue
+        path = normal_path(e.path)  # «/goals» и «goals» — одно поле, для проверок кодом тоже
         try:
-            old = get_value(document.data.model_dump(mode="json"), e.path)
+            old = get_value(document.data.model_dump(mode="json"), path)
         except (KeyError, IndexError, TypeError):
             return f"{document.filename}: нет значения по пути «{e.path}»"
         edits.append(
             ChangeEdit(
                 document_id=e.course_id,
-                path=e.path,
+                path=path,
                 op=e.op,
                 old=None if e.op == "append" else old,
                 new=None if e.op == "remove" else e.value,

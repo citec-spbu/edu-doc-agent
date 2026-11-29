@@ -40,6 +40,16 @@
   severity: error
   fixable: true
 
+- id: cross-check-workload-plan-vs-rpd
+  title: Семестры и часы в РПД совпадают с учебным планом
+  rule_set: cross_check
+  applies_to: documents
+  doc_kinds: [discipline, practice]
+  method: code
+  check: workload_matches_plan
+  severity: error
+  fixable: true
+
 - id: cross-check-plan-vs-characteristic
   title: Реквизиты программы совпадают в учебном плане и общей характеристике
   rule_set: cross_check
@@ -167,8 +177,18 @@
   severity: warning
   fixable: true
 
+- id: cross-check-plan-versions
+  title: Версии учебного плана (выгрузка и отчёт) совпадают
+  rule_set: cross_check
+  applies_to: program
+  doc_kinds: [curriculum]
+  method: code
+  check: plan_versions_match
+  severity: error
+  fixable: false
+
 - id: cross-check-single-document-per-kind
-  title: Учебный план, характеристика, ЦКМВ и матрица загружены по одному файлу
+  title: Характеристика, ЦКМВ и матрица загружены по одному файлу
   rule_set: cross_check
   applies_to: program
   doc_kinds: [curriculum, characteristic, ckmv, matrix]

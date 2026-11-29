@@ -76,19 +76,28 @@ async def _ask_user(state: GraphState) -> Command:
         "options": pending["options"],
         "change_id": pending["change_id"],
     }
+    if _can_stop(state, pending["resume_to"]):  # вопрос генератора в проверке с исправлением
+        payload["options"] = [*pending["options"], _STOP]
     answer = str(interrupt(payload))
     update: dict = {
         "messages": question_turn(
-            pending["question"], pending["options"], answer, _AUTHORS[pending["resume_to"]]
+            pending["question"], payload["options"], answer, _AUTHORS[pending["resume_to"]]
         ),
         "answer": answer,
         "resumes": state["resumes"] + 1,
         "pending": None,
     }
+    if answer == _STOP and _can_stop(state, pending["resume_to"]):
+        return Command(goto="apply_change", update=update)  # черновик отклоняется, отчёт
     if pending["call_id"]:
         reply = answer_message(pending["call_id"], answer, pending["options"], pending.get("draft"))
         update["work"] = [*state["work"], reply]
     return Command(goto=pending["resume_to"], update=update)
+
+
+def _can_stop(state: GraphState, resume_to: str) -> bool:
+    """На вопрос генератора в проверке с исправлением можно ответить «Завершить исправления»."""
+    return resume_to == "generate" and state["kind"] == "check_and_fix"
 
 
 def _next_document(state: GraphState, *, stop: bool = False, update: dict | None = None) -> Command:
@@ -157,6 +166,7 @@ def build_graph(
                 document = await deps.ingestor.ingest(session_id, file)
             except (UnknownDocumentError, ValueError, OSError, FileStorageError) as error:
                 errors.append(str(error) or file["filename"])
+                ingested.append(file["storage_key"])  # сообщается один раз, не на каждом запуске
                 continue
             for old in await deps.stores.list_documents(session_id):
                 if old.filename == document.filename and old.document_id != document.document_id:
@@ -235,10 +245,13 @@ def build_graph(
 
     async def apply(state: GraphState, config: RunnableConfig) -> Command:
         session_id = session_id_of(config)
-        change = await deps.stores.get_change(session_id, state["change_id"])
-        assert change is not None
         answer = state["answer"]
         assert answer is not None
+        if state["change_id"] is None:  # «Завершить исправления» на вопрос генератора
+            assert answer == _STOP
+            return _next_document(state, stop=True)
+        change = await deps.stores.get_change(session_id, state["change_id"])
+        assert change is not None
         if answer in (_REJECT, _STOP):
             await deps.stores.save_change(change.model_copy(update={"status": "rejected"}))
             return _next_document(state, stop=answer == _STOP)

@@ -39,7 +39,12 @@ MAX_TOOL_RESULT = 12_000  # символов результата инструм
 
 
 class AgentLimitError(RuntimeError):
-    """Агент не дал итог за отведённое число шагов или ответов не по схеме."""
+    """Агент не дал итог за отведённое число шагов или ответов не по схеме. `problems` —
+    почему код не принял последний итог агента, если дело в этом."""
+
+    def __init__(self, message: str, problems: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.problems = problems or []
 
 
 def to_json(value: Any) -> str:
@@ -291,7 +296,9 @@ async def run_agent_turn(
                 if problems:
                     rejected += 1
                     if rejected > MAX_SCHEMA_RETRIES:
-                        raise AgentLimitError(f"{name}: не принят после исправлений: {problems}")
+                        raise AgentLimitError(
+                            f"{name}: не принят после исправлений: {problems}", problems
+                        )
                     content = (
                         "Не принято:\n- " + "\n- ".join(problems) + "\nИсправь и вызови ещё раз."
                     )

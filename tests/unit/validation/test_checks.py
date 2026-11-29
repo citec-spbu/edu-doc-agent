@@ -6,12 +6,16 @@ import pytest
 from rpd_samples import row, rpd
 
 from edu_doc_agent.extraction.curriculum import CurriculumPlan, FinalAttestation, PlanEntry
-from edu_doc_agent.extraction.models import PracticeInfo
+from edu_doc_agent.extraction.models import Attestation, ControlForm, PracticeInfo
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.validation.catalog import load_catalog
 from edu_doc_agent.validation.checks import CHECKS, run_check
 from edu_doc_agent.validation.checks.competences import codes_in_list
-from edu_doc_agent.validation.checks.documents import competences_match_plan, credits_match_plan
+from edu_doc_agent.validation.checks.documents import (
+    competences_match_plan,
+    credits_match_plan,
+    workload_matches_plan,
+)
 from edu_doc_agent.validation.checks.practice import practice_type_allowed
 from edu_doc_agent.validation.checks.program import (
     block_credits_at_least,
@@ -157,6 +161,67 @@ def course_docs(course, *entries: PlanEntry) -> CourseDocuments:
     return CourseDocuments(course, plan, tuple(entries))
 
 
+def control(semester: int, line: int) -> ControlForm:
+    return ControlForm(
+        semester=semester,
+        intermediate=[Attestation(kind="зачёт")],
+        source=SourceRef(file="rpd.md", line=line),
+    )
+
+
+def workload_course(*semesters: int, lectures: float = 36, forms: list[ControlForm] = ()):
+    return rpd(
+        workload_table=[row(s, 2, lectures, 36) for s in semesters],
+        control_forms=list(forms),
+    )
+
+
+def test_workload_matches_plan_passes_when_semesters_and_hours_agree() -> None:
+    course = workload_course(1, 2, forms=[control(1, 10), control(2, 11)])
+    plan_rows = [entry("1", 2, [], semester=s, contact_hours={"Лекции": 36.0}) for s in (1, 2)]
+
+    assert workload_matches_plan(course_docs(course, *plan_rows)).status == "passed"
+
+
+def test_workload_matches_plan_cites_every_place_of_a_wrong_semester() -> None:
+    course = workload_course(1, 4, forms=[control(1, 20), control(4, 21), control(4, 22)])
+    plan_rows = [entry("1", 2, [], semester=s) for s in (1, 2)]
+
+    result = workload_matches_plan(course_docs(course, *plan_rows))
+
+    assert result.status == "violation"
+    assert result.message == (
+        "- в РПД семестр 4 (мест: 3), в учебном плане у дисциплины семестры 1, 2"
+    )
+    # строка трудоёмкости семестра 4 (строка 10) и обе его формы контроля
+    assert [s.line for s in result.sources if s.file == "rpd.md"] == [10, 21, 22]
+
+
+def test_workload_matches_plan_compares_hours_with_the_closest_variant() -> None:
+    course = workload_course(3, lectures=30)
+    plan_rows = [
+        entry("1", 2, [], semester=3, profile="А", contact_hours={"лекции": 36.0}),
+        entry("1", 2, [], semester=3, profile="Б", contact_hours={"лекции": 32.0}),
+    ]
+    one_matches = [
+        entry("1", 2, [], semester=3, profile="А", contact_hours={"лекции": 30.0}),
+        *plan_rows,
+    ]
+
+    result = workload_matches_plan(course_docs(course, *plan_rows))
+
+    assert result.message == "- семестр 3: лекции 30 ч, в плане 36 ч"
+    assert workload_matches_plan(course_docs(course, *one_matches)).status == "passed"
+
+
+def test_workload_matches_plan_without_semesters_is_not_checked() -> None:
+    course = rpd(workload_table=[row(None, 4, 72, 72)])
+
+    result = workload_matches_plan(course_docs(course, entry("1", 4, [], semester=1)))
+
+    assert result.status == "not_checked"
+
+
 def test_credits_match_plan_per_profile() -> None:
     course = rpd(credits=6)
     split = course_docs(course, entry("1", 3, [], semester=1), entry("1", 3, [], semester=2))
@@ -292,3 +357,22 @@ def test_practice_type_allowed(type_: str | None, status: str) -> None:
     assert outcome.status == status
     if status == "violation":
         assert "«кулинарная»" in outcome.message
+
+
+def test_plan_rows_by_title_do_not_take_a_longer_course_name() -> None:
+    from edu_doc_agent.validation.units import plan_entries_for
+
+    plan = CurriculumPlan(
+        file="plan.md",
+        entries=[
+            entry("", 4, [], name="Физика"),
+            entry("", 3, [], name="Физика твёрдого тела"),
+            entry("", 2, [], name="Физика (часть 2)"),
+            entry("", 2, [], name="Физика Physics"),
+        ],
+    )
+    course = rpd(title="Физика", discipline_code=None)
+
+    names = [e.name for e in plan_entries_for(course, plan)]
+
+    assert names == ["Физика", "Физика (часть 2)", "Физика Physics"]

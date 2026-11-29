@@ -26,6 +26,8 @@ from edu_doc_agent.validation.checks.coverage import (
     rpd_covers_plan,
     single_document_per_kind,
 )
+from edu_doc_agent.validation.checks.plan_versions import plan_versions_match
+from edu_doc_agent.validation.checks.program import plan_matches_characteristic
 from edu_doc_agent.validation.checks.structure import (
     characteristic_fields_present,
     plan_blocks_present,
@@ -43,7 +45,11 @@ OPK2 = (
 
 def entry(name: str, competences: list[str], **kw) -> PlanEntry:
     return PlanEntry(
-        name=name, competences=competences, block=kw.pop("block", "Блок.1.дисц"), source=SRC, **kw
+        name=name,
+        competences=competences,
+        block=kw.pop("block", "Блок.1.дисц"),
+        source=kw.pop("source", SRC),
+        **kw,
     )
 
 
@@ -332,7 +338,10 @@ def test_no_duplicate_codes() -> None:
 
 def test_single_document_per_kind() -> None:
     program = ProgramDocuments(
-        files_by_kind={"plan": ("plan.docx",), "characteristic": ("char.docx", "char_corr.docx")}
+        files_by_kind={
+            "plan": ("report.docx", "plan.xlsx"),  # версии плана сверяет plan_versions_match
+            "characteristic": ("char.docx", "char_corr.docx"),
+        }
     )
 
     result = single_document_per_kind(program)
@@ -340,4 +349,111 @@ def test_single_document_per_kind() -> None:
     assert result.message == (
         "загружено 2 общих характеристики: char.docx, char_corr.docx; "
         "проверяется последний — char_corr.docx"
+    )
+
+
+# --- версии учебного плана ------------------------------------------------------------------
+
+
+def version(file: str, *entries: PlanEntry) -> CurriculumPlan:
+    return CurriculumPlan(file=file, entries=list(entries))
+
+
+def row(**kw) -> PlanEntry:
+    fields = {
+        "code": "000777",
+        "semester": 2,
+        "credits": 4.0,
+        "control": ["экзамен"],
+        "active_hours": 10.0,
+        "contact_hours": {"лекции": 32.0},
+    }
+    competences = kw.pop("competences", ["УК-1", "ОПК-1"])
+    return entry("Теория графов", competences, **{**fields, **kw})
+
+
+def test_plan_versions_match_single_version_has_nothing_to_compare() -> None:
+    xlsx = version("plan.xlsx", row())
+
+    assert plan_versions_match(ProgramDocuments(plan=xlsx, plans=(xlsx,))).status == "passed"
+
+
+def test_plan_versions_match_equal_versions() -> None:
+    report = version("report.docx", row(competences=["ОПК-1", "УК-1"], control=["Экзамен"]))
+    xlsx = version("plan.xlsx", row())
+
+    result = plan_versions_match(ProgramDocuments(plan=xlsx, plans=(report, xlsx)))
+
+    assert result.status == "passed"
+
+
+def test_plan_versions_match_reports_every_differing_value_with_both_sources() -> None:
+    report_src = SourceRef(file="report.docx", line=7)
+    report = version(
+        "report.docx",
+        row(
+            active_hours=12.0,
+            credits=5.0,
+            control=["зачёт"],
+            contact_hours={"лекции": 30.0},
+            competences=["УК-1", "ОПК-2"],
+            source=report_src,
+        ),
+    )
+    xlsx = version("plan.xlsx", row())
+
+    result = plan_versions_match(ProgramDocuments(plan=xlsx, plans=(report, xlsx)))
+
+    assert result.status == "violation"
+    assert result.message == (
+        "- «Теория графов» (код 000777, семестр 2): з.е. 4, в «report.docx» — 5; "
+        "контроль экзамен, в «report.docx» — зачёт; "
+        "компетенции только здесь: ОПК-1; только в «report.docx»: ОПК-2; "
+        "часы активных и интерактивных форм 10, в «report.docx» — 12; "
+        "лекции 32 ч, в «report.docx» — 30 ч"
+    )
+    assert list(result.sources) == [SRC, report_src]
+
+
+def test_plan_versions_match_compares_rows_of_the_same_semester_and_profile() -> None:
+    report = version(
+        "report.docx",
+        row(semester=1, active_hours=99.0),  # другой семестр: не сравнивается со строкой 2
+        row(profile="Профиль СТАНДАРТ"),
+    )
+    xlsx = version("plan.xlsx", row(profile="Профиль Стандарт"))
+
+    result = plan_versions_match(ProgramDocuments(plan=xlsx, plans=(report, xlsx)))
+
+    assert result.status == "not_checked"
+    assert result.message == (
+        "не сопоставлены строки версий плана (1): "
+        "«Теория графов» (код 000777, семестр 1): нет в «plan.xlsx»"
+    )
+
+
+def test_plan_versions_match_lists_all_differences() -> None:
+    codes = [f"{n:06d}" for n in range(30)]
+    report = version("report.docx", *(row(code=c, active_hours=11.0) for c in codes))
+    xlsx = version("plan.xlsx", *(row(code=c) for c in codes))
+
+    result = plan_versions_match(ProgramDocuments(plan=xlsx, plans=(report, xlsx)))
+
+    assert result.message.count("\n") == 29
+
+
+def test_plan_matches_characteristic_names_each_plan_version() -> None:
+    char = ProgramCharacteristic(file="char.docx", study_form="заочная")
+    report = CurriculumPlan(file="report.docx", study_form="очная")
+    xlsx = CurriculumPlan(file="plan.xlsx", study_form="очная")
+
+    one = plan_matches_characteristic(ProgramDocuments(plan=xlsx, characteristic=char))
+    both = plan_matches_characteristic(
+        ProgramDocuments(plan=xlsx, plans=(report, xlsx), characteristic=char)
+    )
+
+    assert one.message == "форма обучения: в плане «очная», в характеристике «заочная»"
+    assert both.message == (
+        "report.docx: форма обучения: в плане «очная», в характеристике «заочная»\n"
+        "plan.xlsx: форма обучения: в плане «очная», в характеристике «заочная»"
     )

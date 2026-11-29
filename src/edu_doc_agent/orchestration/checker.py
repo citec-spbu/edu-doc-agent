@@ -13,6 +13,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -22,6 +23,8 @@ from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.llm_extract import quote_in_text
 from edu_doc_agent.extraction.md_utils import split_sections
 from edu_doc_agent.extraction.models import RPDExtraction
+from edu_doc_agent.extraction.source import SourceRef
+from edu_doc_agent.orchestration.fields import field_title
 from edu_doc_agent.orchestration.structured import StructuredOutputError, invoke_structured
 from edu_doc_agent.orchestration.tools import plain_data
 from edu_doc_agent.validation.catalog import Rule
@@ -49,7 +52,9 @@ CHECKER_PROMPT = """\
 на оценочное средство с текстом задания), укажи not_checked_reason с причиной, satisfied \
 = false. Недостаток данных не означает ни выполнение, ни нарушение правила.
 - При нарушении приведи дословные цитаты из документов (поле quotes): документ — имя файла \
-из списка, quote — фрагмент текста документа без изменений. Если значения в документах \
+из списка, quote — фрагмент текста документа без изменений: из строки документа (поле \
+source у значения) или из текста значения, но не запись данных JSON с именами полей. Если \
+значения в документах \
 расходятся, нужна цитата из каждого документа. Если чего-то не хватает, приведи одну цитату \
 и назови документ, где этого нет.
 - Цитата — один непрерывный фрагмент текста документа. Не добавляй к ней пометки («знает:», \
@@ -122,9 +127,12 @@ def program_context(unit: Unit, program: ProgramDocuments | None) -> str:
     names = {canonical_code(c.code): c.name for c in plan.competences}
     ckmv = {canonical_code(c.code): c for c in program.ckmv.competences} if program.ckmv else {}
     lines.append("Компетенции, закреплённые за дисциплиной в учебном плане:")
+    # запись кода в документах разная («УНК-3» в плане — «ПКП-УНК-03» в РПД): одна компетенция
+    in_rpd = {canonical_code(c.code): c.code for c in data.competences}
     for code in dict.fromkeys(c for e in entries for c in e.competences):
         key = canonical_code(code)
-        lines.append(f"- {code}: {names.get(key, '')}")
+        alias = f" (в РПД — {in_rpd[key]})" if in_rpd.get(key, code) != code else ""
+        lines.append(f"- {code}{alias}: {names.get(key, '')}")
         for indicator in ckmv[key].indicators if key in ckmv else []:
             outcomes = "; ".join(o.text for o in indicator.outcomes)
             lines.append(f"  - индикатор ЦКМВ {indicator.code} {indicator.name}: {outcomes}")
@@ -142,7 +150,24 @@ def _rule_text(rule: Rule) -> str:
 
 
 def _fields(data: object, fields: list[str]) -> dict:
-    return {f: plain_data(getattr(data, f)) for f in fields if hasattr(data, f)}
+    return {f: _with_lines(getattr(data, f)) for f in fields if hasattr(data, f)}
+
+
+def _with_lines(value: Any) -> Any:
+    """Данные для чекера: источник значения — сама строка документа, её можно цитировать."""
+    if isinstance(value, SourceRef):
+        return value.quote or plain_data(value)
+    if isinstance(value, BaseModel):
+        return {
+            k: _with_lines(v)
+            for k, v in value
+            if v not in (None, [], {}, "") and k not in ("sources", "warnings")
+        }
+    if isinstance(value, list | tuple):
+        return [_with_lines(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _with_lines(v) for k, v in value.items()}
+    return value
 
 
 def unit_fields(rule: Rule, unit: Unit) -> dict[str, dict]:
@@ -151,7 +176,7 @@ def unit_fields(rule: Rule, unit: Unit) -> dict[str, dict]:
     if isinstance(data, CourseDocuments):
         out = {data.course.file: _fields(data.course, rule.fields)}
         if data.plan is not None:
-            out[data.plan.file] = {"строки учебного плана": plain_data(list(data.plan_entries))}
+            out[data.plan.file] = {"строки учебного плана": _with_lines(list(data.plan_entries))}
         return out
     if isinstance(data, ProgramDocuments):
         docs = [data.plan, data.characteristic, data.ckmv, data.matrix]
@@ -203,24 +228,12 @@ def closest_fragment(quote: str, text: str) -> str | None:
     return found[0] if found else None
 
 
-_FIELD_TITLES = {
-    "goals": "цели дисциплины",
-    "learning_outcomes": "результаты обучения",
-    "practice": "сведения о практике",
-    "competences": "компетенции",
-    "assessments": "связи с оценочными средствами",
-    "control_materials": "тексты оценочных материалов",
-}
-
-
 def missing_fields(rule: Rule, unit: Unit) -> list[str]:
     """Поля из `rule.fields`, которых нет в документе дисциплины (не извлечены)."""
     data = unit.data.course if isinstance(unit.data, CourseDocuments) else unit.data
     if isinstance(data, ProgramDocuments):
         return []
-    return [
-        _FIELD_TITLES.get(f, f) for f in rule.fields if getattr(data, f, None) in (None, [], "")
-    ]
+    return [field_title(f) for f in rule.fields if getattr(data, f, None) in (None, [], "")]
 
 
 def _sections_with(quotes: list[Quote], texts: dict[str, str]) -> str:
@@ -238,11 +251,19 @@ def _sections_with(quotes: list[Quote], texts: dict[str, str]) -> str:
 
 
 def _texts_for(unit: Unit, texts: dict[str, str], fields: dict[str, dict]) -> dict[str, str]:
-    """Текст для сверки цитат: Markdown документа и значения переданных полей."""
-    return {
-        f: "\n".join([texts.get(f, ""), json.dumps(fields.get(f, {}), ensure_ascii=False)])
-        for f in unit.files
-    }
+    """Текст для сверки цитат: Markdown документа и текстовые значения переданных полей (цитата
+    из записи JSON с именами полей — не цитата документа)."""
+    return {f: "\n".join([texts.get(f, ""), *_strings(fields.get(f, {}))]) for f in unit.files}
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
 
 
 @dataclass

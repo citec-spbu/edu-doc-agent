@@ -50,3 +50,37 @@ def test_qa_without_regulations_component() -> None:
     state, _ = run(graph, make_input("r1", "?", action="qa"))
 
     assert state.values["reply"] == "ok"
+
+
+def test_internal_names_are_refused_in_the_answer() -> None:
+    models = Models(
+        qa=[
+            call("QAAnswer", answer="Замечание not_checked: поле credits пустое."),
+            call("QAAnswer", answer="Трудоёмкость в РПД не указана, правило не проверено."),
+        ]
+    )
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd())})
+
+    state, _ = run(
+        graph, make_input("r1", "что с трудоёмкостью?", action="qa", files=inputs("a.md"))
+    )
+
+    refused = models.calls("qa")[1][-1].content
+    assert "в ответе служебные имена: credits, not_checked" in refused
+    assert state.values["reply"] == "Трудоёмкость в РПД не указана, правило не проверено."
+
+
+def test_missing_clause_tells_the_agent_how_to_ask() -> None:
+    import asyncio
+
+    from edu_doc_agent.orchestration.regulations import NOT_FOUND, _logged
+
+    async def get_spbu_clause(id: str, edition: str):
+        return None if edition != "11144/1 от 24.08.2026" else {"id": id}
+
+    clause = _logged("get_spbu_clause", get_spbu_clause)
+
+    assert asyncio.run(clause(id="spbu-os:2.2.4.3", edition="11144/1")) == NOT_FOUND
+    assert asyncio.run(clause(id="spbu-os:2.2.4.3", edition="11144/1 от 24.08.2026")) == {
+        "id": "spbu-os:2.2.4.3"
+    }

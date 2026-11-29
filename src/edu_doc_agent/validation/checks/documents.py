@@ -2,6 +2,8 @@
 
 from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.curriculum import PlanEntry
+from edu_doc_agent.extraction.llm_extract import normalize
+from edu_doc_agent.extraction.models import WorkloadRow
 from edu_doc_agent.validation.checks import (
     CheckOutcome,
     not_checked,
@@ -99,3 +101,65 @@ def competences_match_plan(unit: CourseDocuments) -> CheckOutcome:
         parts.append(f"только {where}: {', '.join(only_plan)}")
     sources = [in_rpd[c].source for c in only_rpd] + [e.source for e in rows]
     return violation("; ".join(parts), sources)
+
+
+def _hours(hours: dict[str, float]) -> dict[str, float]:
+    return {normalize(k): v for k, v in hours.items() if v is not None}
+
+
+def _hour_differences(row: WorkloadRow, entry: PlanEntry) -> list[str]:
+    """Часы строки РПД, которые расходятся с той же строкой плана (по общим видам работы)."""
+    out = []
+    for in_rpd, in_plan in (
+        (_hours(row.contact_hours), _hours(entry.contact_hours)),
+        (_hours(row.self_study_hours), _hours(entry.self_study_hours)),
+    ):
+        for kind in sorted(set(in_rpd) & set(in_plan)):
+            if abs(in_rpd[kind] - in_plan[kind]) > _EPS:
+                out.append(f"{kind} {_fmt(in_rpd[kind])} ч, в плане {_fmt(in_plan[kind])} ч")
+    return out
+
+
+@register("workload_matches_plan", fields=("workload_table", "control_forms"))
+def workload_matches_plan(unit: CourseDocuments) -> CheckOutcome:
+    """Семестры таблицы трудоёмкости и форм контроля РПД есть у дисциплины в учебном плане, а
+    часы по видам работы совпадают с часами плана того же семестра (хотя бы одной строки, если
+    у семестра несколько вариантов освоения). Замечание ссылается на каждое место в РПД."""
+    entries = _entries(unit)
+    if isinstance(entries, CheckOutcome):
+        return entries
+    rows = [r for r in unit.course.workload_table if not r.is_total and r.semester is not None]
+    forms = unit.course.control_forms
+    if not rows and not forms:
+        return not_checked("в РПД не прочитаны семестры таблицы трудоёмкости и форм контроля")
+    by_semester: dict[int, list[PlanEntry]] = {}
+    for e in entries:
+        if e.semester is not None:
+            by_semester.setdefault(e.semester, []).append(e)
+    if not by_semester:
+        return not_checked("в учебном плане не прочитаны семестры дисциплины")
+    lines, sources = [], []
+    extra = sorted(({r.semester for r in rows} | {f.semester for f in forms}) - set(by_semester))
+    for semester in extra:
+        places = [r.source for r in rows if r.semester == semester]
+        places += [f.source for f in forms if f.semester == semester]
+        in_plan = ", ".join(str(s) for s in sorted(by_semester))
+        lines.append(
+            f"в РПД семестр {semester} (мест: {len(places)}), в учебном плане у дисциплины "
+            f"семестры {in_plan}"
+        )
+        sources += places
+    for row in rows:
+        plan_rows = by_semester.get(row.semester, [])
+        if not plan_rows:
+            continue
+        variants = [_hour_differences(row, e) for e in plan_rows]
+        if all(variants):
+            closest = min(variants, key=len)
+            lines.append(f"семестр {row.semester}: {'; '.join(closest)}")
+            sources += [row.source, *(e.source for e in plan_rows)]
+    if extra:
+        sources += [e.source for e in entries]
+    if not lines:
+        return passed()
+    return violation("\n".join(f"- {line}" for line in lines), sources)

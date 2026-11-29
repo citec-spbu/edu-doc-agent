@@ -9,13 +9,27 @@ from pydantic import BaseModel
 
 from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.extraction.source import SourceRef
-from edu_doc_agent.generation.document import Patch, patch_docx, patched_quote, source_for
+from edu_doc_agent.generation.document import (
+    REPLACED,
+    Patch,
+    filled_quote,
+    patch_docx,
+    patched_quote,
+    section_place,
+    source_for,
+)
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.deps import GraphDeps
-from edu_doc_agent.orchestration.edits import apply_edits
+from edu_doc_agent.orchestration.edits import apply_edits, get_value, section_value
 from edu_doc_agent.orchestration.program import invalidate, load_program
 from edu_doc_agent.orchestration.state import OutputFile, empty_scope
-from edu_doc_agent.orchestration.stores import Change, ChangeEdit, StoredDocument
+from edu_doc_agent.orchestration.stores import (
+    Change,
+    ChangeEdit,
+    StoredDocument,
+    document_from,
+    document_value,
+)
 from edu_doc_agent.validation.runner import check_with_code
 
 
@@ -71,23 +85,35 @@ async def save_corrected(
 
 
 _SHARED = "место в документе общее с другими значениями: удалите вручную"
-_REPLACED = "элемент заменён другим: удалите старый и добавьте новый вручную"
+_SHARED_TEMPLATE = "место последнего элемента списка общее с другими: добавьте вручную"
 
 
 def _document_patches(document: StoredDocument, edits: list[ChangeEdit]) -> list[Patch]:
     """Правки для файла документа. Удаление переносится, только если документ не потеряет
-    другое содержимое: в том же списке нет добавления (это замена элемента), и место (строка,
-    абзац) не общее с элементами, которые остаются, в том числе с теми, чьё удаление само
-    не переносится."""
-    appended = {e.path for e in edits if e.op == "append"}
+    другое содержимое: место (строка, абзац) не общее с элементами, которые остаются, в том
+    числе с теми, чьё удаление само не переносится. Новый элемент — копия места последнего
+    элемента списка (образца), если это место только его."""
     places = _places(document.data)
 
     def quote(path: str) -> str | None:
         source = source_for(document.data, path)
         return source.quote if source else None
 
+    additions: dict[int, Patch] = {}
+    count: dict[str, int] = {}  # список → сколько элементов в нём уже добавлено
+    # удаления в списке сдвигают номера: новый элемент — после оставшихся
+    for i, e in enumerate(edits):
+        if e.op == "append":
+            # удаления в том же списке сдвигают номер нового элемента в данных после правок
+            removed = sum(
+                1 for r in edits if r.op == "remove" and r.path.rsplit("/", 1)[0] == e.path
+            )
+            additions[i] = _append_patch(document, e, count.get(e.path, 0), places, removed)
+            count[e.path] = count.get(e.path, 0) + 1
+    # новый элемент не переносится — удаление прежнего в том же списке тоже (замена элемента)
+    lost = {e.path for i, e in enumerate(edits) if i in additions and not additions[i].quote}
     removals = {e.path for e in edits if e.op == "remove"}
-    reasons = {p: _REPLACED for p in removals if p.rsplit("/", 1)[0] in appended}
+    reasons = {p: REPLACED for p in removals if p.rsplit("/", 1)[0] in lost}
     while True:  # отказ от одного удаления может сделать место общим для других
         effective = removals - set(reasons)
         shared = {p for p in effective if (q := quote(p)) and set(places.get(q, [])) - effective}
@@ -95,12 +121,65 @@ def _document_patches(document: StoredDocument, edits: list[ChangeEdit]) -> list
             break
         reasons |= dict.fromkeys(shared, _SHARED)
     patches = []
-    for e in edits:
-        if e.op == "remove" and e.path in reasons:
+    for i, e in enumerate(edits):
+        if e.op == "add_section":
+            patches.append(_section_patch(document, e))
+        elif e.op == "remove" and e.path in reasons:
             patches.append(Patch(e.path, e.op, e.old, e.new, None, reasons[e.path]))
+        elif i in additions:
+            patches.append(additions[i])
         else:
             patches += _patches(document, e)
     return patches
+
+
+def _section_patch(document: StoredDocument, edit: ChangeEdit) -> Patch:
+    """Новый раздел: после раздела `after`, перед следующим за ним заголовком (`quote`)."""
+    section = section_value(edit.new)
+    if isinstance(section, str):
+        return Patch("раздел", "add_section", None, edit.new, None, section)
+    label = f"раздел «{section['title']}»"
+    place = section_place(document.text, section["after"], section["title"])
+    if isinstance(place, str):
+        return Patch(label, "add_section", section["after"], section, None, place)
+    index, _, after = place
+    lines = document.text.split("\n")
+    following = lines[index].lstrip("#").strip() if index < len(lines) else None
+    return Patch(label, "add_section", after, section, following)
+
+
+def _append_patch(
+    document: StoredDocument,
+    edit: ChangeEdit,
+    earlier: int,
+    places: dict[str, list[str]],
+    removed: int = 0,
+) -> Patch:
+    """Добавление элемента: образец — последний элемент списка до правок. `earlier` —
+    добавленных перед ним, `removed` — удалённых из этого списка."""
+    try:
+        items = get_value(document.data.model_dump(mode="json"), edit.path)
+    except (KeyError, IndexError, TypeError):
+        items = None
+    label = f"{edit.path}/{len(items) + earlier}" if isinstance(items, list) else edit.path
+    if not isinstance(items, list) or not items:
+        return Patch(label, "append", None, edit.new, None)
+    template = f"{edit.path}/{len(items) - 1}"
+    source = source_for(document.data, template)
+    if source is None or not source.quote:
+        return Patch(label, "append", None, edit.new, None)
+    if len(places.get(source.quote, [])) > 1:
+        return Patch(label, "append", None, edit.new, None, _SHARED_TEMPLATE)
+    return Patch(
+        label,
+        "append",
+        items[-1],
+        edit.new,
+        source.quote,
+        occurrence=_occurrence(document.text, source),
+        line=source.line,
+        target=f"{edit.path}/{len(items) + earlier - removed}",
+    )
 
 
 def _places(data: BaseModel) -> dict[str, list[str]]:
@@ -144,7 +223,8 @@ def _synced(document: StoredDocument, patches: list[Patch], applied: list[str]) 
     """Текст и цитаты источников как в исправленном файле: следующая правка ищет место
     значения по ним."""
     text = document.text
-    for patch in (p for p in patches if p.label in applied):
+    # новый раздел уже в тексте: его добавляет `apply_edits`, правила проверяют черновик по нему
+    for patch in (p for p in patches if p.label in applied and p.op in ("set", "remove")):
         if patch.op == "set" and isinstance(patch.old, str) and "\n" in patch.old.strip():
             text = text.replace(patch.old, str(patch.new), 1)  # многострочный текст: блок
             continue
@@ -154,7 +234,52 @@ def _synced(document: StoredDocument, patches: list[Patch], applied: list[str]) 
         if new is not None:  # удалённая строка остаётся пустой: номера строк не сдвигаются
             text = _replace_line(text, patch.quote, new, patch.line)
             _requote(document.data, patch.quote, new, patch.line)
+    # новые элементы — строкой после образца; снизу вверх, чтобы номера строк выше не менялись
+    added = [p for p in patches if p.label in applied and p.op == "append"]
+    for patch in sorted(added, key=lambda p: (p.line or 0, p.label), reverse=True):
+        text = _add_line(document, text, patch)
     return replace(document, text=text)
+
+
+def _add_line(document: StoredDocument, text: str, patch: Patch) -> str:
+    """Строка нового элемента в тексте документа и его источник; источники ниже сдвигаются."""
+    quote = filled_quote(patch)
+    lines = text.split("\n")
+    line = patch.line
+    placed = quote is not None and line is not None and 0 < line <= len(lines)
+    if placed:
+        assert quote is not None and line is not None
+        lines.insert(line, quote)
+        _shift_lines(document.data, line + 1)
+    item = _item(document.data, patch.target or patch.label)
+    if hasattr(item, "source"):
+        item.source = SourceRef(
+            file=document.filename, line=line + 1 if placed else None, quote=quote
+        )
+    return "\n".join(lines)
+
+
+def _item(data: BaseModel, path: str) -> object:
+    value: object = data
+    for part in path.split("/"):
+        value = value[int(part)] if part.isdigit() else getattr(value, part)  # type: ignore[index]
+    return value
+
+
+def _shift_lines(value: object, start: int) -> None:
+    """Номера строк источников с `start` и ниже — на одну вниз."""
+    if isinstance(value, SourceRef):
+        if value.line is not None and value.line >= start:
+            value.line += 1
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            _shift_lines(getattr(value, name), start)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _shift_lines(item, start)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _shift_lines(item, start)
 
 
 def _replace_line(text: str, old: str, new: str, line: int | None) -> str:
@@ -202,7 +327,24 @@ async def apply_draft(
     finding_ids: list[str],
 ) -> tuple[list[str], list[OutputFile]]:
     """Правки черновика в данные и файлы документов, затронутые документы перепроверяются
-    правилами `method: code`. Возвращает открытые замечания сессии и исправленные файлы."""
+    правилами `method: code`. Возвращает открытые замечания сессии и исправленные файлы.
+
+    Повтор после сбоя не применяет правки второй раз: применённое изменение отдаёт сохранённый
+    итог, а начатое (`applying`) — сначала возвращает документы к снимку до применения. Все
+    остальные записи — по тем же ключам, их повтор ничего не меняет."""
+    change = await deps.stores.get_change(session_id, change.id) or change  # статус — из хранилища
+    if change.status == "applied":
+        return change.open_finding_ids, [OutputFile(**f) for f in change.files]
+    affected = {e.document_id for e in change.edits}
+    if change.status == "applying":
+        for value in change.snapshot:
+            await deps.stores.save_document(document_from(session_id, value))
+        invalidate(deps, session_id)
+    else:
+        current = await deps.stores.list_documents(session_id)
+        snapshot = [document_value(d) for d in current if d.document_id in affected]
+        change = change.model_copy(update={"status": "applying", "snapshot": snapshot})
+        await deps.stores.save_change(change)
     before = await deps.stores.list_documents(session_id)
     after, errors = apply_edits(before, change.edits)
     if errors:
@@ -210,7 +352,6 @@ async def apply_draft(
             change.model_copy(update={"status": "failed", "problems": errors})
         )
         return finding_ids, []
-    affected = {e.document_id for e in change.edits}
     changed = [d for d in after if d.document_id in affected]
     for d in changed:
         await deps.stores.save_document(d)
@@ -233,6 +374,14 @@ async def apply_draft(
     open_ids = [i for i in finding_ids if i not in evaluated] + [f.id for f in results.findings]
     files, notes = await save_corrected(deps, session_id, change, before, changed)
     await deps.stores.save_change(
-        change.model_copy(update={"status": "applied", "document_notes": notes})
+        change.model_copy(
+            update={
+                "status": "applied",
+                "document_notes": notes,
+                "snapshot": [],
+                "open_finding_ids": open_ids,
+                "files": [dict(f) for f in files],
+            }
+        )
     )
     return open_ids, files

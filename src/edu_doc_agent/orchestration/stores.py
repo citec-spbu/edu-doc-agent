@@ -54,8 +54,9 @@ class StoredDocument:
 class ChangeEdit(BaseModel):
     document_id: str
     path: str  # путь к значению в данных документа: «credits», «workload_table/2/credits»
-    # set — заменить значение; remove — удалить элемент списка; append — добавить в список
-    op: Literal["set", "remove", "append"] = "set"
+    # set — заменить значение; remove — удалить элемент списка; append — добавить в список;
+    # add_section — добавить раздел в текст документа (path «sections», new: title, text, after)
+    op: Literal["set", "remove", "append", "add_section"] = "set"
     old: Any = None
     new: Any = None
 
@@ -75,9 +76,14 @@ class Change(BaseModel):
     # замечания правил `method: llm`, выполненных на черновике: применение их снимает
     verified_finding_ids: list[str] = []
     consequences: list[str] = []
-    status: Literal["draft", "applied", "rejected", "superseded", "failed"] = "draft"
+    # applying — применение начато: при повторе после сбоя документы восстанавливаются из
+    # snapshot, и изменение применяется заново
+    status: Literal["draft", "applying", "applied", "rejected", "superseded", "failed"] = "draft"
     problems: list[str] = []  # при status=failed: что не удалось исправить
     document_notes: list[str] = []  # перенос правок в файлы документов: что внести вручную
+    snapshot: list[dict] = []  # затронутые документы до применения (`document_value`)
+    open_finding_ids: list[str] = []  # итог применения: открытые замечания сессии
+    files: list[dict] = []  # итог применения: исправленные файлы (OutputFile)
 
 
 @dataclass
@@ -91,14 +97,7 @@ class SessionStores:
         await self.store.aput(
             ("documents", document.session_id),
             document.document_id,
-            {
-                "doc_type": document.doc_type,
-                "filename": document.filename,
-                "text": document.text,
-                "storage_key": document.storage_key,
-                "file_key": document.file_key,
-                "data": document.data.model_dump(mode="json"),
-            },
+            document_value(document),
             index=False,
         )
 
@@ -159,6 +158,24 @@ class SessionStores:
                 break
             offset += _PAGE
         return sorted(items, key=lambda i: (i.created_at, i.key))
+
+
+def document_value(document: StoredDocument) -> dict:
+    """Документ для хранилища (без ID и сессии — это ключ записи)."""
+    return {
+        "document_id": document.document_id,
+        "doc_type": document.doc_type,
+        "filename": document.filename,
+        "text": document.text,
+        "storage_key": document.storage_key,
+        "file_key": document.file_key,
+        "data": document.data.model_dump(mode="json"),
+    }
+
+
+def document_from(session_id: str, value: dict) -> StoredDocument:
+    """Документ из `document_value`."""
+    return _document(session_id, value["document_id"], value)
 
 
 def _document(session_id: str, key: str, value: dict) -> StoredDocument:

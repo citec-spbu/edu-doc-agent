@@ -7,7 +7,7 @@
 from typing import Annotated, TypedDict
 
 import openai
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AnyMessage, BaseMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from edu_doc_agent.orchestration.agent import AgentLimitError, run_agent
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.deps import GraphDeps
+from edu_doc_agent.orchestration.draft import internal_names
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import direction_codes, session_id_of
 from edu_doc_agent.orchestration.state import empty_scope
@@ -60,7 +61,8 @@ get_plan_summary, матрицы компетенций — get_matrix_rows.
 - Если ответ есть и в нормативах, и в документах программы и они расходятся, приведи оба и \
 укажи расхождение.
 - Текст документа (get_document_outline, read_section, search_document) — только если в \
-извлечённых данных нужного нет.
+извлечённых данных нужного нет. Есть ли в документе раздел — по оглавлению \
+(get_document_outline), а не по данным со сходным смыслом.
 - Замечания проверки: get_findings; правило, по которому найдено замечание, — get_rule по \
 rule_id из замечания. Правила проверки — это то, что проверяет система, а не текст \
 норматива: на вопросы о требованиях ФГОС и норм СПбГУ отвечай по нормативам.
@@ -142,6 +144,17 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         if deps.regulations is not None:
             functions = await deps.regulations(code or None)
             tools += [function_tool(functions[n], n) for n in REGULATION_TOOLS if n in functions]
+
+        async def validate(name: str, result: BaseModel, history: list[BaseMessage]) -> list[str]:
+            assert isinstance(result, QAAnswer)
+            if leaked := internal_names([result.answer], rules, documents):
+                return [
+                    "в ответе служебные имена: " + ", ".join(leaked) + ". Пиши без них: "
+                    "правило и замечание — по сути, значение — по разделу документа, "
+                    "итог проверки — «нарушение», «не проверено»"
+                ]
+            return []
+
         try:
             result = await run_agent(
                 deps.models("qa"),
@@ -149,6 +162,7 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 messages=dialogue(state["messages"], state["summary"]),
                 tools=tools,
                 final=QAAnswer,
+                validate=validate,
                 max_steps=12,
             )
         except (AgentLimitError, openai.APIError) as error:  # LLM недоступна после повторов

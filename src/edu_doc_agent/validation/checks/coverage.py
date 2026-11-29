@@ -225,13 +225,14 @@ def no_duplicate_codes(program: ProgramDocuments) -> CheckOutcome:
 
 @register("single_document_per_kind")
 def single_document_per_kind(program: ProgramDocuments) -> CheckOutcome:
-    """Учебный план, общая характеристика, ЦКМВ и матрица загружены по одному файлу: при
-    нескольких проверяется только последний загруженный."""
+    """Общая характеристика, ЦКМВ и матрица загружены по одному файлу: при нескольких
+    проверяется только последний загруженный. Версии учебного плана (XLSX и отчёт DOCX)
+    сверяются между собой правилом `plan_versions_match`."""
     lines = [
         f"загружено {len(files)} {_KIND_TITLES[kind]}: {', '.join(files)}; "
         f"проверяется последний — {files[-1]}"
         for kind, files in program.files_by_kind.items()
-        if len(files) > 1
+        if len(files) > 1 and kind != "plan"
     ]
     if not lines:
         return passed()

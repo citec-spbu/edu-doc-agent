@@ -240,3 +240,17 @@ def test_ingest_routes_xlsx_plan_and_matrix(tmp_path) -> None:
     assert document.doc_type == "plan"
     assert document.data.entries
     assert document.text.startswith("# ")  # текст для цитат и поиска — Markdown листа
+
+
+@pytest.mark.parametrize("name", ["broken.docx", "broken.xlsx", "broken.pdf"])
+def test_broken_file_is_a_document_error(tmp_path, name: str) -> None:
+    from edu_doc_agent.orchestration.ingest import UnknownDocumentError
+
+    storage = LocalFileStorage(tmp_path)
+    key = asyncio.run(
+        storage.save(session_id="s1", doc_id="d1", filename=name, content=b"not a file")
+    )
+    file = {"document_id": "d1", "storage_key": key, "filename": name}
+
+    with pytest.raises(UnknownDocumentError, match=f"{name}: файл повреждён или не читается"):
+        asyncio.run(ExtractionIngestor(storage).ingest("s1", file))

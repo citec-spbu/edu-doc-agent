@@ -79,6 +79,13 @@ def _stems(text: str) -> set[str]:
     return {w[: min(5, len(w) - 1)] for w in re.findall(r"\w{4,}", normalize(text))}
 
 
+def course_mentioned(title: str, text: str) -> bool:
+    """В тексте есть хотя бы одно слово названия дисциплины («РПД по архитектуре» →
+    «Архитектура вычислительных систем»)."""
+    words = re.findall(r"\w+", normalize(text))
+    return any(w.startswith(s) for s in _stems(title) for w in words)
+
+
 def course_matches(title: str, query: str) -> bool:
     """Название из запроса подходит к дисциплине: вхождение или каждая основа слова названия
     начинает слово запроса («РПД по машинному обучению» → «Машинное обучение», «химию» →
@@ -160,9 +167,14 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                         {"node": "checker", "rule_id": rule.id, "unit_id": unit.document_id}
                     )
         results = []
-        if _fgos_wanted(scope) and not state["direction_code"]:
-            f = _fgos_not_checked(session_id, state["run_id"])
-            results.append({"id": f.id, "finding": f.model_dump(mode="json")})
+        if _fgos_wanted(scope):
+            # «не указан код» — только если код неизвестен: отказ от ФГОС («») — не пропуск;
+            # если код уже есть, прежнее «не указан код» снимается
+            fgos = _fgos_not_checked(session_id, state["run_id"])
+            unknown = state["direction_code"] is None
+            results.append(
+                {"id": fgos.id, "finding": fgos.model_dump(mode="json") if unknown else None}
+            )
         return {"work": work, "results": results}
 
     def fan_out(state: CheckState) -> list[Send] | str:
@@ -253,12 +265,22 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             by_id[r["id"]] = r["finding"]
         findings = [Finding.model_validate(f) for f in by_id.values() if f is not None]
         passed_ids = [fid for fid, f in by_id.items() if f is None]
-        await deps.stores.delete_findings(session_id, passed_ids)
-        await deps.stores.save_findings(session_id, findings)
-
         rules = select_rules(
             deps.rules_dir, state["direction_code"], state["scope"] or empty_scope()
         )
+        # замечания ФГОС прежнего кода направления (или до отказа от ФГОС) больше не относятся
+        # к программе: их правил в этой проверке нет
+        current = {r.id for r in rules}
+        stale = [
+            i
+            for i in state["finding_ids"]
+            if _fgos_wanted(state["scope"] or empty_scope())
+            and (rule := i.split(":", 1)[0]).startswith("fgos-")
+            and rule not in current
+        ]
+        await deps.stores.delete_findings(session_id, [*passed_ids, *stale])
+        await deps.stores.save_findings(session_id, findings)
+
         editions = sorted(
             {
                 f"{r.requirement.clause_id.split(':')[0]}: {r.requirement.edition}"
@@ -271,7 +293,8 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         summary: CheckSummary = {
             "rules": len(rules),
             "rule_sets": scope["rule_sets"],
-            "passed": len(passed_ids),
+            # снятое «не указан код» — не правило, в число выполненных не входит
+            "passed": len([i for i in passed_ids if i != finding_id("fgos", None)]),
             "finding_ids": new_ids,
             "missing": _missing(scope, state["direction_code"], fgos_codes(deps.rules_dir)),
             "direction_code": state["direction_code"],
@@ -283,7 +306,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             "catalog_version": catalog_version(deps.rules_dir),
             "editions": editions,
         }
-        evaluated = set(by_id)
+        evaluated = set(by_id) | set(stale)
         return {
             "finding_ids": [i for i in state["finding_ids"] if i not in evaluated] + new_ids,
             "check_summary": summary,

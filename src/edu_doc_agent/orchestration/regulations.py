@@ -15,8 +15,17 @@ from edu_doc_agent.orchestration.deps import RegulationTools
 logger = logging.getLogger(__name__)
 
 
+# пункт ищется по точной паре (id, edition): модель сокращает редакцию («11144/1» вместо
+# «11144/1 от 24.08.2026») и получает пустой ответ, не понимая почему
+NOT_FOUND = (
+    "пункт не найден: id и edition передавай точно как в результате поиска, без сокращений; "
+    "если пункта нет в результатах поиска, найди его поиском"
+)
+
+
 def _logged(name: str, function: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-    """Пишет в лог запрос и ID найденных пунктов: по логу видно, что нашёл поиск."""
+    """Пишет в лог запрос и ID найденных пунктов: по логу видно, что нашёл поиск. Пустой ответ
+    на запрос пункта — с подсказкой, как его запросить."""
 
     @functools.wraps(function)
     async def call(*args: Any, **kwargs: Any) -> Any:
@@ -24,6 +33,8 @@ def _logged(name: str, function: Callable[..., Awaitable[Any]]) -> Callable[...,
         hits = result if isinstance(result, list) else [result] if result else []
         found = [getattr(h, "id", h) for h in hits] or "ничего"
         logger.info("RAG %s %s: %s", name, kwargs or args, found)
+        if result is None and name.startswith("get_"):
+            return NOT_FOUND
         return result
 
     return call

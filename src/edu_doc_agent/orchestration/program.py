@@ -46,6 +46,7 @@ def program_documents(documents: list[StoredDocument]) -> tuple[ProgramDocuments
     program = ProgramDocuments(
         courses=courses,
         plan=_first(documents, CurriculumPlan),
+        plans=tuple(d.data for d in documents if isinstance(d.data, CurriculumPlan)),
         characteristic=_first(documents, ProgramCharacteristic),
         ckmv=_first(documents, CkmvDocument),
         matrix=_first(documents, CompetenceMatrix),

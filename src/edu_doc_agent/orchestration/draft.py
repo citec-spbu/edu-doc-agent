@@ -1,8 +1,9 @@
 """Проверка черновика изменения: правила по данным после правки и опора правок.
 
 Черновик проверяют правила `method: code`, затем `method: llm`, которые используют изменённые
-поля. Опора правки — данные или ответ пользователя: текст целей, миссии, аннотации и
-результатов обучения, новый код компетенции и удаление компетенции генератор не придумывает.
+поля. Опора правки — данные или ответ пользователя: текст целей, миссии, аннотации, результатов
+обучения и нового раздела, новый код компетенции и удаление компетенции генератор не
+придумывает.
 """
 
 import asyncio
@@ -38,8 +39,19 @@ from edu_doc_agent.validation.units import plan_entries_for, units
 
 # поля, текст которых пишет автор документа
 _AUTHORED = re.compile(r"^(goals|mission|annotation|learning_outcomes(/\d+(/text)?)?)$")
-_CODE_PATH = re.compile(r"^(competences/\d+/code|learning_outcomes/\d+/competence_codes/\d+)$")
+_CODE_PATH = re.compile(r"^competences/\d+/code$")
+# ссылки на компетенцию: код должен быть у одной из компетенций дисциплины или иметь опору
+_LINK_PATH = re.compile(
+    r"^(learning_outcomes/\d+/competence_codes(/\d+)?|assessments/\d+/competence_code"
+    r"|indicators/\d+/competence_code)$"
+)
 _COMPETENCE = re.compile(r"^competences/(\d+)$")
+_OUTCOME = re.compile(r"^learning_outcomes/(\d+)$")
+
+
+def normal_path(path: str) -> str:
+    """Путь правки в одной записи: «/goals/» и «goals» — одно поле."""
+    return "/".join(str(p) for p in path_parts(path))
 
 
 @dataclass
@@ -172,17 +184,20 @@ def unsupported_edits(
     wordings = fgos_wordings(rules)
     problems = []
     for whole, answer_id in zip(edits, answer_ids, strict=True):
+        whole = whole.model_copy(update={"path": normal_path(whole.path)})
         answer = user_answer(history, answer_id)
         given = answer["answer"].strip() if answer else None
-        if isinstance(documents[whole.document_id].data, CurriculumPlan) and answer is None:
+        plan_edit = isinstance(documents[whole.document_id].data, CurriculumPlan)
+        if plan_edit and (answer is None or not _value_in(whole.new, given or "")):
             problems.append(
                 f"{whole.path}: учебный план — источник истины, его не меняй: исправь документ, "
                 "который с ним расходится; менять план можно, только если об этом попросил "
-                "пользователь (укажи answer_id ответа)"
+                "пользователь и новое значение есть в его ответе (укажи answer_id ответа)"
             )
         for e in _elements(whole):
             problems += _edit_problems(e, whole is not e, given, answer is not None, answer_id)
             problems += _grounding_problems(e, documents, plan, wordings, given)
+            problems += _total_row_problem(e, documents[e.document_id])
     return problems
 
 
@@ -210,14 +225,44 @@ def _edit_problems(
     """Авторский текст и удаление компетенции — только по ответу пользователя. `part` —
     элемент списка, который правка заменяет целиком."""
     problems = []
-    if e.op != "remove" and _AUTHORED.match(e.path):
+    if e.op == "add_section" or (e.op != "remove" and _AUTHORED.match(e.path)):
         problems += _authored_problem(e, given, answer_id, part)
     if e.op == "remove" and _COMPETENCE.match(e.path) and not answered:
         problems.append(
             f"{e.path}: компетенцию не удаляй без согласия пользователя — спроси его "
             "(ask_user) и укажи answer_id ответа; если код ошибочный, исправь код"
         )
+    if e.op == "remove" and _OUTCOME.match(e.path) and not answered:
+        problems.append(
+            f"{e.path}: результат обучения — текст автора документа, не удаляй его без "
+            "согласия пользователя (ask_user, answer_id ответа)"
+        )
     return problems
+
+
+def _value_in(value: object, answer: str) -> bool:
+    """Новое значение правки названо в ответе пользователя: число или текст целиком."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return True  # составное значение: достаточно ответа пользователя
+    if isinstance(value, int | float):
+        text = f"{value:g}"
+        forms = {text, text.replace(".", ",")}
+        return any(re.search(rf"(?<![\d.,]){re.escape(f)}(?![\d]|[.,]\d)", answer) for f in forms)
+    return " ".join(value.split()).casefold() in " ".join(answer.split()).casefold()
+
+
+def _total_row_problem(e: ChangeEdit, document: StoredDocument) -> list[str]:
+    """У итоговой строки таблицы трудоёмкости семестра нет (`WorkloadRow.semester`)."""
+    m = re.match(r"^workload_table/(\d+)/semester$", e.path)
+    rows = getattr(document.data, "workload_table", None) or []
+    if e.op != "set" or m is None or int(m.group(1)) >= len(rows):
+        return []
+    if not rows[int(m.group(1))].is_total or e.new is None:
+        return []
+    return [
+        f"{e.path}: это итоговая строка таблицы трудоёмкости, семестра у неё нет — не меняй "
+        "её семестр, исправь строки семестров"
+    ]
 
 
 def _grounding_problems(
@@ -260,8 +305,13 @@ def _authored_problem(
 ) -> list[str]:
     """Текст правки — ответ пользователя как есть; у элемента списка, заменённого целиком,
     — часть ответа."""
-    new = _text_of(e.new)
-    if new is None or not new.strip() or new.split() == (_text_of(e.old) or "").split():
+    new, old = _text_of(e.new), _text_of(e.old) or ""
+    if new is not None and not new.strip() and old.strip() and given is None:
+        return [
+            f"{e.path}: текст автора документа не стирай без согласия пользователя — спроси "
+            "его (ask_user) и укажи answer_id ответа"
+        ]
+    if new is None or not new.strip() or new.split() == old.split():
         return []
     if given is None:
         return [
@@ -287,8 +337,12 @@ def _code_grounded(
     wordings: dict[str, str],
     given: str | None,
 ) -> bool:
-    """Код из строк учебного плана дисциплины, по формулировке ФГОС или от пользователя."""
+    """Код из строк учебного плана дисциплины, по формулировке ФГОС или от пользователя;
+    у ссылки на компетенцию — ещё и код компетенции этой дисциплины."""
     key = canonical_code(code)
+    own = {canonical_code(c.code) for c in getattr(course.data, "competences", None) or []}
+    if _LINK_PATH.match(e.path) and key in own:
+        return True
     rows = plan_entries_for(course.data, plan) if isinstance(course.data, RPDExtraction) else ()
     if key in {canonical_code(c) for row in rows for c in row.competences}:
         return True
@@ -302,7 +356,7 @@ def _new_code(e: ChangeEdit) -> str | None:
     """Новый код компетенции, если правка его вводит."""
     if e.op == "remove":
         return None
-    if _CODE_PATH.match(e.path) and isinstance(e.new, str):
+    if (_CODE_PATH.match(e.path) or _LINK_PATH.match(e.path)) and isinstance(e.new, str):
         return e.new
     if isinstance(e.new, dict) and (e.path == "competences" or _COMPETENCE.match(e.path)):
         old = e.old.get("code") if isinstance(e.old, dict) else None
@@ -338,12 +392,20 @@ def _model_fields(model: type[BaseModel], seen: set[type]) -> set[str]:
     return names
 
 
+# служебные слова итогов проверки: в тексте пользователю — «нарушение», «не проверено»
+_STATUS_NAMES = {"violation", "not_checked", "passed", "fixable", "needs_human", "answer_id"}
+
+
 def internal_names(
-    texts: list[str], rules: list[Rule], documents: list[StoredDocument]
+    texts: list[str],
+    rules: list[Rule],
+    documents: list[StoredDocument],
+    ids: Sequence[str] = (),
 ) -> list[str]:
-    """Служебные имена в текстах для пользователя: ID правил и документов, поля данных."""
+    """Служебные имена в текстах для пользователя: ID правил, документов и вызовов (`ids`),
+    поля данных, служебные слова итогов проверки."""
     seen: set[type] = set()
-    names = {r.id for r in rules} | {d.document_id for d in documents}
+    names = {r.id for r in rules} | {d.document_id for d in documents} | set(ids) | _STATUS_NAMES
     for d in documents:
         names |= _model_fields(type(d.data), seen)
     text = "\n".join(texts)

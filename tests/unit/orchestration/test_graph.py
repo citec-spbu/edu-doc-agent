@@ -380,11 +380,12 @@ def test_scope_passed_as_json_string_is_decoded() -> None:
 
 def test_scope_courses_must_be_session_documents() -> None:
     """Код не читает запрос: он проверяет итог оркестратора по загруженным документам."""
-    program = {"courses": ["Программирование и информационные технологии"]}
+    name = "Программирование и информационные технологии"
     models = Models(
         orchestrator=[
-            decision(kind="question", scope=program),  # название программы — не дисциплина
-            decision(kind="question", scope={"missing_courses": ["Химия"]}),
+            decision(kind="question", scope={"courses": [name]}),  # программа — не дисциплина
+            decision(kind="question", scope={"missing_courses": [name]}),  # и не «нет в документах»
+            decision(kind="question"),
         ],
         qa=[call("QAAnswer", answer="ok")],
     )
@@ -395,7 +396,9 @@ def test_scope_courses_must_be_session_documents() -> None:
     refused = models.calls("orchestrator")[1][-1]
     assert "среди документов нет дисциплин: Программирование и информационные" in (refused.content)
     assert "Загружены: «Физика»" in refused.content
-    assert state.values["scope"]["courses"] == ["Химия"]
+    invented = models.calls("orchestrator")[2][-1]
+    assert f"дисциплин {name} пользователь не называл" in invented.content
+    assert state.values["scope"]["courses"] == []
 
 
 def test_unknown_courses() -> None:
@@ -617,3 +620,81 @@ def test_new_version_of_a_file_replaces_the_document() -> None:
     assert not any(i.endswith(":d-old") for i in second.values["finding_ids"])
     stored = asyncio.run(deps.stores.list_documents("s1"))
     assert [d.document_id for d in stored] == ["d-new"]
+
+
+def test_course_scope_needs_a_course_named_by_the_user() -> None:
+    models = Models(
+        orchestrator=[
+            decision(kind="check", scope={"courses": ["Физика"]}),  # объём не просили
+            decision(kind="check"),
+        ]
+    )
+    graph, _ = make_graph(models, RPD_FILES)
+
+    state, _ = run(graph, make_input("r1", "проверь документы", files=inputs("a.md")))
+
+    refused = models.calls("orchestrator")[1][-1]
+    assert "пользователь не называл дисциплин — объём не ограничен" in refused.content
+    assert state.values["scope"]["courses"] == []
+
+
+@pytest.mark.parametrize("request_text", ["сверь документы с ФГОС", "только проверь, без правок"])
+def test_check_and_fix_needs_an_explicit_request_to_fix(request_text: str) -> None:
+    models = Models(orchestrator=[decision(kind="check_and_fix"), decision(kind="check")])
+    graph, _ = make_graph(models, RPD_FILES)
+
+    state, _ = run(graph, make_input("r1", request_text, files=inputs("a.md")))
+
+    refused = models.calls("orchestrator")[1][-1]
+    assert "пользователь не просил исправлять" in refused.content
+    assert state.values["kind"] == "check"
+
+
+def test_one_word_of_the_title_names_the_course() -> None:
+    files = {"a.md": ("rpd", rpd(title="Архитектура вычислительных систем"))}
+    scope = {"courses": ["Архитектура вычислительных систем"]}
+    graph, _ = make_graph(Models(orchestrator=[decision(kind="check", scope=scope)]), files)
+
+    state, _ = run(graph, make_input("r1", "проверь РПД по архитектуре", files=inputs("a.md")))
+
+    assert state.values["scope"]["courses"] == ["Архитектура вычислительных систем"]
+
+
+def test_broken_file_is_reported_once_and_the_session_keeps_working() -> None:
+    from edu_doc_agent.orchestration.ingest import UnknownDocumentError
+
+    class Broken(Ingestor):
+        async def ingest(self, session_id, file):
+            if file["filename"] == "broken.docx":
+                raise UnknownDocumentError("broken.docx: файл повреждён или не читается")
+            return await super().ingest(session_id, file)
+
+    models = Models(orchestrator=[decision(kind="check"), decision(kind="check")])
+    ingestor = Broken(RPD_FILES)
+    graph, _ = make_graph(models, ingestor=ingestor)
+    files = inputs("a.md", "broken.docx")
+
+    first, _ = run(graph, make_input("r1", "проверь", action="check", files=files))
+    second, _ = run(graph, make_input("r2", "проверь", action="check", files=files))
+
+    assert "broken.docx: файл повреждён" in first.values["reply"]
+    assert "broken.docx" not in second.values["reply"]  # битый файл не разбирается заново
+    assert second.values["document_ids"] == ["doc:a.md"]
+
+
+def test_declined_fgos_is_not_a_missing_code_and_old_fgos_findings_go() -> None:
+    from edu_doc_agent.orchestration.check import _fgos_not_checked
+
+    models = Models(orchestrator=[decision(kind="check", skip_fgos=True)])
+    graph, deps = make_graph(models, RPD_FILES)
+    # прежний запуск проверил программу без кода: «не указан код» и замечание ФГОС
+    stale = ["fgos:program", "fgos-02.03.02-uk-codes:doc:a.md"]
+    asyncio.run(deps.stores.save_findings("s1", [_fgos_not_checked("s1", "r0")]))
+    asyncio.run(graph.aupdate_state(config(), {"finding_ids": stale}))
+
+    declined, _ = run(graph, make_input("r1", "проверь без ФГОС", files=inputs("a.md")))
+
+    reply = declined.values["reply"]
+    assert "проверка по ФГОС отменена пользователем" in reply
+    assert "не указан код направления" not in reply
+    assert not set(stale) & set(declined.values["finding_ids"])
