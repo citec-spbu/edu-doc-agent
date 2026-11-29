@@ -8,18 +8,20 @@ from edu_doc_agent.llm import FakeEmbedder, LLMError
 from edu_doc_agent.retrieval.search import RegulationSearch
 from edu_doc_agent.retrieval.tools import RegulationTools
 
-FGOS, OS = "fgos-02.03.02", "spbu-os"
+FGOS, OS, LAW, ORDER, PS = "fgos-02.03.02", "spbu-os", "273-fz", "order-245", "ps-06.001"
 ED = "808"
 
 
 def row(id: str, text: str, *, part: int = 0, kind: str = "clause", doc_id: str = FGOS) -> dict:
     return {
         "id": id,
-        "number": id.split(":")[1],
+        "number": id.split(":", 1)[1],
         "edition": ED,
         "part": part,
         "doc_id": doc_id,
-        "doc_type": "fgos" if doc_id == FGOS else "spbu_standard",
+        "doc_type": {FGOS: "fgos", OS: "spbu_standard", PS: "prof_standard"}.get(
+            doc_id, "federal_act"
+        ),
         "kind": kind,
         "path": f"путь › {id}",
         "text": text,
@@ -37,6 +39,12 @@ ROWS = [
     row(f"{OS}:2.2.4", "2.2.4. рабочие программы, содержащие:", doc_id=OS),
     row(f"{OS}:2.2.4.2", "2.2.4.2. фонд оценочных средств;", doc_id=OS),
     row(f"{OS}:2.2.4.1", "2.2.4.1. цели и задачи;", doc_id=OS),
+    *(row(f"{LAW}:ст.13:ч.{n}", f"{n}. Часть статьи.", doc_id=LAW) for n in (1, 2, 10)),
+    row(f"{LAW}:ст.2:п.9", "9) образовательная программа", doc_id=LAW),
+    row(f"{ORDER}:15", "15. Пункт приказа.", doc_id=ORDER),
+    row(f"{ORDER}:17(1)", "17(1). Пункт приказа.", doc_id=ORDER),
+    row("order-1061:02.03.02", "02.03.02 Информатика", kind="direction", doc_id="order-1061"),
+    row(f"{PS}:A/01.3", "Трудовая функция A/01.3", kind="labor_function", doc_id=PS),
 ]
 
 
@@ -92,6 +100,8 @@ class FakeDAO:
             {"doc_id": FGOS, "doc_type": "fgos", "direction_code": "02.03.02"},
             {"doc_id": "fgos-01.03.02", "doc_type": "fgos", "direction_code": "01.03.02"},
             {"doc_id": OS, "doc_type": "spbu_standard", "direction_code": None},
+            {"doc_id": LAW, "doc_type": "federal_act", "direction_code": None},
+            {"doc_id": "ps-06.001", "doc_type": "prof_standard", "direction_code": None},
         ]
 
 
@@ -169,12 +179,14 @@ def test_tools_pass_program_documents_and_types_to_queries() -> None:
     run(tools.search_spbu_regulations("структура программы", top_k=3))
     run(tools.search_fgos("структура программы"))
     run(tools.search_prof_standards("программист"))
+    run(tools.search_federal_acts("сетевая форма"))
     run(tools.search_all_regulations("структура программы"))
     calls = [kwargs for name, kwargs in dao.calls if name == "full_text"]
     assert [(c["doc_types"], c["kinds"]) for c in calls] == [
         (["spbu_standard"], None),
         (["fgos"], None),
-        (None, ["prof_standard_ref"]),
+        (None, ["prof_standard_ref", "prof_standard", "generalized_function", "labor_function"]),
+        (["federal_act"], None),
         (None, None),
     ]
     assert all(c["doc_ids"] == [FGOS, OS] for c in calls)
@@ -185,7 +197,18 @@ def test_get_clause_and_documents_for_direction() -> None:
     clause = run(search.get_clause(f"{FGOS}:4.1", ED))
     assert clause is not None and clause.text == "Первая часть. Вторая часть."
     assert run(search.get_clause(f"{FGOS}:9.9", ED)) is None
-    assert run(search.documents_for_direction("02.03.02")) == [FGOS, OS]
+    # ФГОС своего направления и документы, общие для всех программ; чужого ФГОС — нет
+    assert run(search.documents_for_direction("02.03.02")) == [FGOS, OS, LAW, "ps-06.001"]
+
+
+def test_article_parts_in_number_order() -> None:
+    parts = [f"{LAW}:ст.13:ч.10", f"{LAW}:ст.13:ч.2", f"{LAW}:ст.13:ч.1"]
+    dao = FakeDAO(numbers=parts)
+    hits = run(RegulationSearch(dao).search("ст. 13", top_k=3))
+    assert dao.calls[0][1]["numbers"] == ("ст.13",)
+    assert "limit" not in dao.calls[0][1]  # лимит кандидатов не отрезает части до сортировки
+    # «ч.10» в базе раньше «ч.2» по алфавиту, в выдаче — по номерам
+    assert [h.id for h in hits] == [f"{LAW}:ст.13:ч.1", f"{LAW}:ст.13:ч.2", f"{LAW}:ст.13:ч.10"]
 
 
 def test_list_item_returns_whole_list() -> None:
@@ -239,3 +262,81 @@ def test_nested_list_preserves_exact_match(exact_number, monkeypatch) -> None:
         f"{OS}:2.2.4.2",
     ]
     assert hits[0].similarity is not None
+
+
+def test_exact_matches_from_law_order_and_fgos_in_one_query() -> None:
+    # точные совпадения из документов, чьи id начинаются с числа (273-fz) и с буквы:
+    # раньше сортировка смешанной выдачи падала с TypeError
+    dao = FakeDAO(numbers=[f"{ORDER}:15", f"{LAW}:ст.13:ч.10", f"{FGOS}:1.9"])
+    hits = run(RegulationSearch(dao).search("ч. 10 ст. 13 и п. 15 приказа 245, п. 1.9 ФГОС"))
+    assert set(dao.calls[0][1]["numbers"]) == {"ст.13:ч.10", "15", "1.9"}
+    assert [(h.id, h.method) for h in hits] == [
+        (f"{LAW}:ст.13:ч.10", "exact"),
+        (f"{FGOS}:1.9", "exact"),
+        (f"{ORDER}:15", "exact"),
+    ]
+
+
+# точные совпадения из всех видов документов сразу: что бы ни нашлось по запросу
+EVERY_KIND = [
+    f"{ORDER}:17(1)",
+    f"{PS}:A/01.3",
+    f"{LAW}:ст.2:п.9",
+    "order-1061:02.03.02",
+    f"{OS}:2.3",
+    f"{ORDER}:15",
+    f"{FGOS}:3.2:УК-1",
+    f"{LAW}:ст.13:ч.10",
+    f"{OS}:2.2.4.1",
+    f"{FGOS}:1.9",
+    f"{LAW}:ст.13:ч.1",
+]
+
+# запросы, в которых встречаются ссылки разных документов, повторы и обрывки ссылок
+MIXED_QUERIES = [
+    "ч. 5 ст. 13 и п. 15 приказа 245",
+    "п. 15 Порядка и ч. 10 ст. 13",
+    "ст. 13 и п. 17(1)",
+    "Сравни п. 1.9 ФГОС и ч. 10 ст. 13 закона",
+    "УК-1 и ч. 5 ст. 13",
+    "УК-1, п. 2.3 ОС и п. 15 приказа 245",
+    "06.001 A/01.3 и ст. 13",
+    "06.001 ОТФ D, УК-1.2 и п. 9 ст. 2",
+    "квалификация по 02.03.02 и ст. 13",
+    "п. 9 ст. 2 и п. 2.2.4.1",
+    "пункт 2.3 и 2.4, ст. 13 ч. 10, п. 15",
+    "ст. 71.1 ч. 6 и п. 3 приказа 885/390",
+    "п. 15 п. 15 п. 15",
+    "ст. 13, ст. 2, ст. 13",
+    "часть 10 статьи 13 и пункт 17(1)",
+    "п. 8.1 ст. 2 закона и п. 2.3",
+    "ст.",
+    "п. ч. ст.",
+    "",
+]
+
+
+@pytest.mark.parametrize("query", MIXED_QUERIES)
+@pytest.mark.parametrize("embedder", [FakeEmbedder(), BrokenEmbedder(), None])
+def test_mixed_references_never_break_search(query, embedder) -> None:
+    dao = FakeDAO(codes=EVERY_KIND, numbers=EVERY_KIND, full_text=[f"{OS}:2.3"],
+                  nearest=[f"{FGOS}:4.1"])  # fmt: skip
+    hits = run(RegulationSearch(dao, embedder).search(query, top_k=20))
+    ids = [h.id for h in hits]
+    assert len(ids) == len(set(ids))
+    methods = [h.method for h in hits]
+    assert methods == sorted(methods, key=lambda m: m != "exact")  # точные — первыми
+
+
+@pytest.mark.parametrize("query", MIXED_QUERIES)
+def test_mixed_references_never_break_agent_tools(query) -> None:
+    dao = FakeDAO(codes=EVERY_KIND, numbers=EVERY_KIND)
+    tools = run(RegulationTools.for_program(RegulationSearch(dao, FakeEmbedder()), "02.03.02"))
+    for search in (
+        tools.search_fgos,
+        tools.search_spbu_regulations,
+        tools.search_federal_acts,
+        tools.search_prof_standards,
+        tools.search_all_regulations,
+    ):
+        run(search(query))

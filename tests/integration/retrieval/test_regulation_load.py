@@ -123,13 +123,18 @@ def test_reload_of_same_corpus_writes_nothing(
     migrated_database: Database, dao: RegulationDAO
 ) -> None:
     engine = migrated_database.engine
-    load(dao, [corpus()], FakeEmbedder())
+    lines: list[str] = []
+    load(dao, [corpus()], FakeEmbedder(), progress=lines.append)
+    assert lines[0] == "[1/1] fgos-02.03.02: эмбеддинги для 4 фрагментов…"
+    assert lines[1].startswith("[1/1] fgos-02.03.02: записано 4 фрагментов, эмбеддингов 4, ")
     with engine.connect() as connection:
         loaded_at = connection.scalar(select(RegulationDocument.loaded_at))
 
     embedder = FakeEmbedder()
-    result = load(dao, [corpus()], embedder)
+    lines.clear()
+    result = load(dao, [corpus()], embedder, progress=lines.append)
     assert result.unchanged == ["fgos-02.03.02"] and result.loaded == []
+    assert lines == ["[1/1] fgos-02.03.02: без изменений"]
     assert embedder.calls == []
     with engine.connect() as connection:
         assert connection.scalar(select(RegulationDocument.loaded_at)) == loaded_at

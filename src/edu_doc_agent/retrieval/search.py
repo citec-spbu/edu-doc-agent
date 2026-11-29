@@ -35,11 +35,19 @@ from pydantic import BaseModel
 from edu_doc_agent.dao.regulations import ClauseKey, RegulationDAO, TextMatch
 from edu_doc_agent.llm.embeddings import Embedder
 from edu_doc_agent.llm.openai_compat import LLMError
-from edu_doc_agent.retrieval.ranking import collapse_lists, number_order, query_keys, rrf
+from edu_doc_agent.retrieval.ranking import (
+    collapse_lists,
+    natural_key,
+    number_order,
+    query_keys,
+    rrf,
+)
 
 logger = logging.getLogger(__name__)
 
 Method = Literal["exact", "hybrid", "fts", "vector"]
+# документы, применимые к любой программе (в отличие от ФГОС — у каждого направления свой)
+COMMON_DOC_TYPES = ("spbu_standard", "federal_act", "prof_standard")
 # auto — как описано выше; fts / vector — один способ после точного (для оценки качества)
 Mode = Literal["auto", "fts", "vector"]
 CANDIDATES = 50  # сколько кандидатов берёт каждый способ поиска до слияния
@@ -106,8 +114,12 @@ class RegulationSearch:
         exact: list[ClauseKey] = []
         if keys.codes:
             exact += await self._dao.find_by_codes(keys.codes, **filters)
-        if keys.numbers:
-            exact += await self._dao.find_by_numbers(keys.numbers, **filters)
+        if keys.numbers:  # части статьи — по порядку номеров: ч. 2 раньше ч. 10
+            # без лимита кандидатов: SQL отдаёт пункты в строковом порядке id, и лимит отрезал
+            # бы «ч.6»–«ч.9» длинной статьи (они идут после «ч.50») до сортировки по номерам
+            scope = {k: v for k, v in filters.items() if k != "limit"}
+            found = await self._dao.find_by_numbers(keys.numbers, **scope)
+            exact += sorted(found, key=lambda key: natural_key(key[0]))
 
         embedding = await self._embed(query) if mode != "fts" else None
         method: Method
@@ -130,13 +142,18 @@ class RegulationSearch:
         hits = await self._hits([((id, edition), False, "exact")])
         return hits[0] if hits else None
 
+    async def document_types(self) -> dict[str, str]:
+        """Загруженные документы: doc_id -> doc_type."""
+        return {d["doc_id"]: d["doc_type"] for d in await self._dao.list_documents()}
+
     async def documents_for_direction(self, direction_code: str) -> list[str]:
-        """Документы, применимые к программе направления: её ФГОС и нормы СПбГУ."""
+        """Документы, применимые к программе направления: её ФГОС, нормы СПбГУ, федеральные
+        акты и профстандарты (ФГОС других направлений — нет: их тексты почти совпадают)."""
         documents = await self._dao.list_documents()
         return [
             d["doc_id"]
             for d in documents
-            if d["direction_code"] == direction_code or d["doc_type"] == "spbu_standard"
+            if d["direction_code"] == direction_code or d["doc_type"] in COMMON_DOC_TYPES
         ]
 
     # --- внутреннее
@@ -242,7 +259,9 @@ async def _cli(args) -> int:
         doc_ids = args.doc_id or None
         if args.direction:
             doc_ids = [*(doc_ids or []), *await search.documents_for_direction(args.direction)]
-        hits = await search.search(args.query, doc_ids=doc_ids, top_k=args.top_k)
+        hits = await search.search(
+            args.query, doc_ids=doc_ids, doc_types=args.type, top_k=args.top_k
+        )
     finally:
         await engine.dispose()
     for hit in hits:
@@ -259,13 +278,23 @@ def main(argv: list[str] | None = None) -> int:
     """Поиск из терминала — проверить выдачу на загруженном корпусе:
 
     uv run python -m edu_doc_agent.retrieval.search "объем программы" --direction 02.03.02
+    uv run python -m edu_doc_agent.retrieval.search "ч. 5 ст. 13" --type federal_act
     """
     import argparse
 
+    from edu_doc_agent.retrieval.corpus.models import DOC_TYPES
+
     parser = argparse.ArgumentParser(description="Поиск по нормативам в базе RAG")
     parser.add_argument("query")
-    parser.add_argument("--direction", help="код направления: его ФГОС и нормы СПбГУ")
+    parser.add_argument("--direction", help="код направления: его ФГОС и общие документы")
     parser.add_argument("--doc-id", action="append", help="документ для поиска (можно повторять)")
+    parser.add_argument(
+        "--type",
+        action="append",
+        choices=DOC_TYPES,
+        help="тип документа, как у инструментов агента: fgos — search_fgos и т. д. "
+        "(можно повторять)",
+    )
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--full", action="store_true", help="печатать текст пунктов целиком")
     parser.add_argument("--no-embeddings", action="store_true", help="только полнотекстовый")
