@@ -127,11 +127,16 @@ def test_failed_enqueue_restores_question_only_before_claim(
         if claimed:
             assert current.status == "queued"
             assert current.pending_question is None
-            assert [(message.sequence, message.content) for message in messages] == [(seq, "2026")]
+            assert [(message.sequence, message.content) for message in messages] == [
+                (seq - 1, _QUESTION["question"]),
+                (seq, "2026"),
+            ]
         else:
             assert current.status == "waiting_for_input"
             assert current.pending_question == {**_QUESTION, "question_id": str(question_id)}
-            assert messages == []
+            assert [(message.sequence, message.content) for message in messages] == [
+                (seq - 1, _QUESTION["question"])
+            ]
             retry = await dao.resume_waiting_run(
                 _SESSION_ID, run.id, question_id=question_id, answer="2026"
             )

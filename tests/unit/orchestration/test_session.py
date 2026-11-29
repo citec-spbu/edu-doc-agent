@@ -3,9 +3,11 @@
 import asyncio
 
 import pytest
-from graph_helpers import Models, decision, inputs, make_graph, rpd
-from langgraph.types import Interrupt
+from graph_helpers import Models, config, decision, inputs, make_graph, rpd, run
+from langchain_core.messages import HumanMessage
+from langgraph.types import Command, Interrupt
 
+from edu_doc_agent.orchestration import graph as graph_module
 from edu_doc_agent.orchestration.session import RunStateError, Turn, _turn, run_turn
 
 FILES = {"a.md": ("rpd", rpd(title="Физика"))}
@@ -19,7 +21,8 @@ def turn(graph, run_id: str, message: str, resume_seq: int = 0, **kw) -> Turn:
     return asyncio.run(run_turn(graph, "s1", run_id, message, resume_seq=resume_seq, **kw))
 
 
-def test_answer_and_repeated_calls_do_not_redo_work() -> None:
+@pytest.mark.parametrize("resume_seq", [1, 2])
+def test_answer_and_repeated_calls_do_not_redo_work(resume_seq: int) -> None:
     models = Models(orchestrator=[unclear(), decision(kind="check")])
     graph, _ = make_graph(models, FILES)
 
@@ -34,11 +37,93 @@ def test_answer_and_repeated_calls_do_not_redo_work() -> None:
     assert turn(graph, "r1", "проверь", files=inputs("a.md")) == paused
     assert len(models.calls("orchestrator")) == 1
 
-    done = turn(graph, "r1", "Все", resume_seq=1)
+    done = turn(graph, "r1", "Все", resume_seq=resume_seq)
     assert done.question is None and "Итог:" in (done.reply or "")
     # повтор ответа: готовый итог, ответ второй раз не принимается
-    assert turn(graph, "r1", "Все", resume_seq=1) == done
+    assert turn(graph, "r1", "Все", resume_seq=resume_seq) == done
     assert len(models.calls("orchestrator")) == 2
+
+
+def test_repeated_answer_with_sequence_gap_preserves_next_question() -> None:
+    models = Models(
+        orchestrator=[
+            unclear(),
+            decision(kind="unclear", question="Какие правила применить?"),
+            decision(kind="check"),
+        ],
+    )
+    graph, _ = make_graph(models, FILES)
+    turn(graph, "r1", "проверь", files=inputs("a.md"))
+
+    paused = turn(graph, "r1", "Все", resume_seq=2)
+    assert paused.question and paused.question["question"] == "Какие правила применить?"
+    assert turn(graph, "r1", "Все", resume_seq=2) == paused
+    assert len(models.calls("orchestrator")) == 2
+
+    done = turn(graph, "r1", "Все правила", resume_seq=4)
+    assert done.question is None and done.reply
+
+
+def test_retry_of_accepted_answer_continues_from_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decide = graph_module.decide
+    fail = False
+
+    async def fail_once(*args, **kwargs) -> dict:
+        nonlocal fail
+        if fail:
+            fail = False
+            raise RuntimeError("сбой после сохранения ответа")
+        return await decide(*args, **kwargs)
+
+    monkeypatch.setattr(graph_module, "decide", fail_once)
+    graph, _ = make_graph(Models(orchestrator=[unclear(), decision(kind="check")]), FILES)
+    turn(graph, "r1", "проверь", files=inputs("a.md"))
+    fail = True
+
+    with pytest.raises(RuntimeError, match="сбой после сохранения ответа"):
+        turn(graph, "r1", "Все", resume_seq=2)
+    state = asyncio.run(graph.aget_state(config()))
+    assert state.next == ("orchestrator",)
+
+    done = turn(graph, "r1", "Все", resume_seq=2)
+
+    assert done.question is None and done.reply
+    state = asyncio.run(graph.aget_state(config()))
+    assert [m.content for m in state.values["messages"] if isinstance(m, HumanMessage)] == [
+        "проверь",
+        "Все",
+    ]
+
+
+def test_legacy_checkpoint_uses_count_of_answers() -> None:
+    models = Models(
+        orchestrator=[
+            unclear(),
+            decision(kind="unclear", question="Какие правила применить?"),
+            decision(kind="check"),
+        ],
+    )
+    graph, _ = make_graph(models, FILES)
+    turn(graph, "r1", "проверь", files=inputs("a.md"))
+    paused, _ = run(graph, Command(resume="Все"))
+
+    # Старый checkpoint содержит счётчик ответов без номера последнего шага.
+    saver = graph.checkpointer
+    saved = saver.get_tuple(config())
+    assert saved is not None and saved.parent_config
+    saved.checkpoint["channel_values"].pop("last_resume_seq")
+    saved.checkpoint["channel_versions"].pop("last_resume_seq")
+    saver.put(saved.parent_config, saved.checkpoint, saved.metadata, {})
+
+    repeated = turn(graph, "r1", "Все", resume_seq=1)
+    assert repeated.question == paused.interrupts[0].value
+    assert len(models.calls("orchestrator")) == 2
+
+    done = turn(graph, "r1", "Все правила", resume_seq=3)
+    assert done.question is None and done.reply
+    assert turn(graph, "r1", "Все правила", resume_seq=3) == done
 
 
 def test_new_run_drops_the_unanswered_question() -> None:

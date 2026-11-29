@@ -114,6 +114,7 @@ class GraphSessionAdapter:
             str(run_id),
             message,
             files=input_files,
+            files_are_snapshot=input_files is not None,
             action=action,
             resume_seq=resume_seq,
         )

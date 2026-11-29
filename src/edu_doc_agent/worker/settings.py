@@ -50,16 +50,13 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["exit_stack"] = exit_stack
     try:
         ctx["graph"] = await exit_stack.enter_async_context(
-            postgres_graph(
-                deps=lambda store: default_deps(store, storage=storage),
-                setup=True,
-            )
+            postgres_graph(deps=lambda store: default_deps(store, storage=storage))
         )
     except BaseException:
         await exit_stack.aclose()
         raise
 
-    logger.info("Worker is starting up. Connected to Redis and LangGraph PostgreSQL store.")
+    logger.info("Worker is starting up. LangGraph PostgreSQL pool opened.")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:

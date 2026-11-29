@@ -172,7 +172,8 @@ def test_api_provider_and_worker_startup_share_configured_storage(
     settings = Settings(_env_file=None, storage_dir=tmp_path / "configured-storage")
     monkeypatch.setattr(dependencies, "get_settings", lambda: settings)
     monkeypatch.setattr(module, "get_settings", lambda: settings)
-    monkeypatch.setattr(module, "postgres_graph", _fake_postgres_graph)
+    graph_factory = Mock(side_effect=_fake_postgres_graph)
+    monkeypatch.setattr(module, "postgres_graph", graph_factory)
 
     async def scenario() -> None:
         api_storage = dependencies.get_file_storage()
@@ -193,3 +194,5 @@ def test_api_provider_and_worker_startup_share_configured_storage(
             await module.WorkerSettings.on_shutdown(context)
 
     asyncio.run(scenario())
+    graph_factory.assert_called_once()
+    assert not graph_factory.call_args.kwargs.get("setup", False)

@@ -78,13 +78,21 @@ async def _ask_user(state: GraphState) -> Command:
     }
     if _can_stop(state, pending["resume_to"]):  # вопрос генератора в проверке с исправлением
         payload["options"] = [*pending["options"], _STOP]
-    answer = str(interrupt(payload))
+    response = interrupt(payload)
+    resumes = state["resumes"] + 1
+    if isinstance(response, dict) and {"message", "resume_seq"} <= response.keys():
+        answer = response["message"]
+        resume_seq = response["resume_seq"]
+    else:
+        answer = str(response)
+        resume_seq = state.get("last_resume_seq", state["resumes"]) + 1
     update: dict = {
         "messages": question_turn(
             pending["question"], payload["options"], answer, _AUTHORS[pending["resume_to"]]
         ),
         "answer": answer,
-        "resumes": state["resumes"] + 1,
+        "resumes": resumes,
+        "last_resume_seq": resume_seq,
         "pending": None,
     }
     if answer == _STOP and _can_stop(state, pending["resume_to"]):
@@ -137,6 +145,7 @@ def build_graph(
             "pending": None,
             "answer": None,
             "resumes": 0,
+            "last_resume_seq": 0,
             "work": [],
             "work_agent": None,
             "ingest_errors": [],
@@ -159,7 +168,32 @@ def build_graph(
         finding_ids = list(state["finding_ids"])
         ingested = list(state["ingested"])
         errors = []
-        for file in state["input_files"]:
+        files = state.get("input_files")
+        if files is not None and state.get("files_are_snapshot", False):
+            keys = {file["storage_key"] for file in files}
+            if set(ingested) - keys:
+                removed = [
+                    d
+                    for d in await deps.stores.list_documents(session_id)
+                    if d.storage_key not in keys
+                ]
+                for document in removed:
+                    await deps.stores.delete_document(session_id, document.document_id)
+                live_ids = {file["document_id"] for file in files}
+                document_ids = [i for i in document_ids if i in live_ids]
+                # Program-wide findings can also depend on removed documents.
+                await deps.stores.delete_findings(session_id, finding_ids)
+                finding_ids = []
+                # A previously superseded version becomes live when the latest is deleted.
+                latest = {file["filename"]: file for file in files}
+                restore = {
+                    f["storage_key"]
+                    for f in latest.values()
+                    if f["document_id"] not in document_ids
+                }
+                ingested = [key for key in ingested if key not in restore]
+            ingested = [key for key in ingested if key in keys]
+        for file in files or []:
             if file["storage_key"] in ingested:
                 continue
             try:
@@ -186,8 +220,15 @@ def build_graph(
         }
 
     def after_start(state: GraphState) -> str:
-        new = [f for f in state["input_files"] if f["storage_key"] not in state["ingested"]]
-        return "ingest" if new else "orchestrator"
+        files = state.get("input_files")
+        if files is None:
+            return "orchestrator"
+        keys = {f["storage_key"] for f in files}
+        ingested = set(state["ingested"])
+        changed = (
+            keys != ingested if state.get("files_are_snapshot", False) else bool(keys - ingested)
+        )
+        return "ingest" if changed else "orchestrator"
 
     async def session_tools(state: GraphState, config: RunnableConfig) -> SessionTools:
         rules = select_rules(deps.rules_dir, state["direction_code"], empty_scope())
