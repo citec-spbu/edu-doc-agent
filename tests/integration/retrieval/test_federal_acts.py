@@ -170,3 +170,17 @@ def test_direction_row_is_found_by_code_in_list_question(tools) -> None:
     assert (row.id, row.kind, row.method) == (f"{LIST}:02.03.02", "direction", "exact")
     hits = run(tools.search_all_regulations("Объем программы 02.03.02"))
     assert all(h.method != "exact" for h in hits)  # код направления без вопроса о перечне
+
+
+def test_long_article_starts_from_its_first_parts(dao: RegulationDAO) -> None:
+    """В строковом порядке id «ч.6»–«ч.9» идут после «ч.50»: лимит выборки в SQL не должен
+    отрезать их до сортировки по номерам."""
+    law = document(
+        "99-fz",
+        "federal_act",
+        None,
+        [clause("99-fz", f"ст.7:ч.{n}", f"{n}. Часть статьи {n}.") for n in range(1, 61)],
+    )
+    run(load_documents(dao, [law], FakeEmbedder()))
+    hits = run(RegulationSearch(dao, FakeEmbedder()).search("ст. 7", doc_ids=["99-fz"], top_k=10))
+    assert [h.id for h in hits] == [f"99-fz:ст.7:ч.{n}" for n in range(1, 11)]

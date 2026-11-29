@@ -163,17 +163,23 @@ class RegulationDAO:
         doc_ids: Sequence[str] | None = None,
         doc_types: Sequence[str] | None = None,
         kinds: Sequence[str] | None = None,
-        limit: int = 50,
+        limit: int = 1000,
     ) -> list[ClauseKey]:
-        """Пункты с указанными номерами: «2.3», «15», «ст.13:ч.5»; «ст.13» — все части статьи."""
+        """Пункты с указанными номерами: «2.3», «15», «ст.13:ч.5»; «ст.13» — все части статьи.
+
+        Пункт — одна строка, без частей. Порядок по номерам («ч. 2» раньше «ч. 10») задаёт
+        вызывающий код, поэтому лимит не должен отрезать пункты до сортировки: он с
+        запасом больше любой статьи (в 273-ФЗ — до нескольких десятков частей и пунктов).
+        """
         f = _FRAGMENTS.c
         match = f.number.in_(list(numbers))
         for article in (n for n in numbers if n.startswith("ст.") and ":" not in n):
             match = match | f.number.startswith(f"{article}:", autoescape=True)
         query = (
             select(f.id, f.edition)
+            .distinct()
             .where(match, f.kind == "clause")
-            .order_by(f.doc_id, f.id, f.part)
+            .order_by(f.id, f.edition)
             .limit(limit)
         )
         return await self._keys(_filtered(query, doc_ids, doc_types, kinds))

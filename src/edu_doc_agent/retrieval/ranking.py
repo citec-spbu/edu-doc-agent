@@ -42,10 +42,13 @@ _LAW_REFS: tuple[tuple[re.Pattern[str], tuple[int, ...], str], ...] = (
 _ORDER_POINT = re.compile(
     r"(?:\bп\.|\bпункт[а-я]*)\s*(\d+(?:\(\d+\))?)(?!\d)(?!\.\d)(?!\s*\))", re.I
 )
-# трудовая функция профстандарта «A/01.3» и обобщённая «A.3», «ОТФ A»
-_LABOR_FUNCTION = re.compile(r"(?<![\wЁё])([A-ZА-ЯЁ])\s*/\s*(\d{2}\.\d(?:\.\d)?)(?!\d)")
+# трудовая функция профстандарта «A/01.3» (в чате и строчными: «а/01.3») и обобщённая
+# «A.3», «ОТФ A»; «A.3» — только заглавной: «п.3» и «ч.5» не обобщённые функции
+_LABOR_FUNCTION = re.compile(
+    r"(?<![\wЁё])([A-ZА-ЯЁ])\s*/\s*(\d{2}\.\d(?:\.\d)?)(?!\d)", re.IGNORECASE
+)
 _GENERALIZED_FUNCTION = re.compile(
-    r"(?<![\wЁё.])([A-ZА-ЯЁ])\.\d(?![\d.])|\bОТФ\s*[«\"]?([A-ZА-ЯЁ])\b"
+    r"(?<![\wЁё.])([A-ZА-ЯЁ])\.\d(?![\d.])|\b(?i:ОТФ)\s*[«\"]?((?i:[A-ZА-ЯЁ]))\b"
 )
 _LATIN = str.maketrans("АВСЕНКМОРТХ", "ABCEHKMOPTX")
 # код направления «02.03.02» — точный ключ строки перечня (приказ 1061), только в вопросе
@@ -83,13 +86,14 @@ def query_keys(query: str) -> QueryKeys:
     codes = [*competencies, *_prof_standard_codes(query)]
     if _ABOUT_LIST.search(query):
         codes += _DIRECTION_CODE.findall(query)
+    # сначала ссылки на закон: «п. 8.1 ст. 2» — пункт статьи, а не пункт 8.1 ФГОС или ОС
+    laws, rest = _law_numbers(query)
     numbers = [
         number
-        for match in _CLAUSE_NUMBERS.findall(query)
+        for match in _CLAUSE_NUMBERS.findall(rest)
         for number in re.findall(_NUMBER_IN_QUERY, match)
         if not number.startswith("0")  # «02.03.02» в перечне — код направления, не пункт
     ]
-    laws, rest = _law_numbers(query)
     numbers += laws + _ORDER_POINT.findall(rest)
     return QueryKeys(tuple(dict.fromkeys(codes)), tuple(dict.fromkeys(numbers)))
 
@@ -109,18 +113,36 @@ def _law_numbers(query: str) -> tuple[list[str], str]:
 
 
 def _prof_standard_codes(query: str) -> list[str]:
-    """Коды профстандартов; с кодом функции — «06.001:A/01.3», «06.001:A» вместо «06.001»."""
-    standards = PROF_STANDARD_CODE.findall(query)
+    """Коды профстандартов; с кодом функции — «06.001:A/01.3», «06.001:A» вместо «06.001».
+
+    Функция относится к ближайшему коду профстандарта перед ней (до первого кода — к
+    первому): «06.001 A/01.3 и 06.002 B/01.6» -> «06.001:A/01.3», «06.002:B/01.6», без
+    пар, которых пользователь не называл. Профстандарт без функций остаётся кодом.
+    """
+    standards = [(m.start(), m.group(0)) for m in PROF_STANDARD_CODE.finditer(query)]
+    if not standards:
+        return []
     functions = [
-        f"{letter.translate(_LATIN)}/{number}" for letter, number in _LABOR_FUNCTION.findall(query)
+        (m.start(), f"{_latin(m.group(1))}/{m.group(2)}") for m in _LABOR_FUNCTION.finditer(query)
     ]
+    blanked = _LABOR_FUNCTION.sub(lambda m: " " * len(m.group(0)), query)  # позиции те же
     functions += [
-        (dotted or named).translate(_LATIN)
-        for dotted, named in _GENERALIZED_FUNCTION.findall(_LABOR_FUNCTION.sub(" ", query))
+        (m.start(), _latin(m.group(1) or m.group(2)))
+        for m in _GENERALIZED_FUNCTION.finditer(blanked)
     ]
-    if not standards or not functions:
-        return standards
-    return [f"{standard}:{function}" for standard in standards for function in functions]
+    paired: dict[str, list[str]] = {code: [] for _, code in standards}
+    for position, function in sorted(functions):
+        before = [code for start, code in standards if start < position]
+        paired[before[-1] if before else standards[0][1]].append(function)
+    return [
+        f"{code}:{function}" if function else code
+        for code, functions_of in paired.items()
+        for function in (functions_of or [""])
+    ]
+
+
+def _latin(letter: str) -> str:
+    return letter.upper().translate(_LATIN)
 
 
 def natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
