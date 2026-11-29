@@ -97,7 +97,7 @@ flowchart TB
 - **Streamlit UI** — чат-интерфейс в браузере. Общается только с API.
 - **API-сервис (FastAPI + Uvicorn)** отвечает за диалоги, загрузку/выдачу документов сессии, статусы и постановку задач. Через общий модуль Data Access он работает с PostgreSQL (`SessionRunDAO`, `DocumentDAO`, `MessageDAO`) и файловым хранилищем (`get_file_storage()`).
 - **Redis** служит исключительно транспортным слоем (очередь задач ARQ и доставка событий). Он не является источником истины: при его рестарте система восстанавливает каноническое состояние из PostgreSQL.
-- **Воркер (ARQ)** запускает граф бизнес-логики на LangGraph в среде выполнения Runner. Он читает и пишет данные в PostgreSQL, читает каталог правил (YAML) и обращается к LLM-провайдеру. При запуске воркера `FileStorage` добавляется в контекст ARQ под ключом `storage`.
+- **Воркер (ARQ)** запускает граф бизнес-логики на LangGraph в среде выполнения Runner через `GraphSessionAdapter`. Он читает и пишет данные в PostgreSQL, читает каталог правил (YAML) и обращается к LLM-провайдеру. При старте воркер инициализирует пул PostgreSQL и таблицы LangGraph (`AsyncPostgresSaver` и `AsyncPostgresStore` через `postgres_graph(..., setup=True)`) и кладёт в контекст ARQ `dao`, `document_dao`, `message_dao`, `storage` и `graph`, а при остановке корректно закрывает пул. Служебные таблицы LangGraph исключены из `alembic/env.py`, чтобы `--autogenerate` не пытался их удалить.
 - **PostgreSQL с pgvector** — хранит диалоги, канонические статусы задач, модель ОП, несоответствия, состояние графа и векторы нормативов.
 - **Локальное хранилище** использует общий каталог на хосте Compose. Файловые операции выполняет `LocalFileStorage` из Data Access.
 - **Скрипт загрузки нормативов** запускается вручную один раз. Использует предметные модули (`parsing/` и `retrieval/`) для парсинга текстов и получения векторов, которые, в свою очередь, работают строго через инфраструктурные адаптеры (DAO и LLM Gateway).
@@ -343,7 +343,7 @@ flowchart TB
 
 Для предотвращения блокировки API-сервера при долгих задачах (парсинг РПД, запросы к LLM), обработка сессий вынесена в фоновые воркеры с использованием Redis и библиотеки ARQ.
 
-**Текущее поведение.** Контур FastAPI → PostgreSQL → Redis → ARQ worker работает со статусами в БД. Бизнес-логика пока заглушка, граф LangGraph подключается позже.
+**Текущее поведение.** Контур FastAPI → PostgreSQL → Redis → ARQ worker работает с реальным графом LangGraph: `process_session_task` вызывает `GraphSessionAdapter`, который запускает `orchestration.session.run_turn()` поверх `AsyncPostgresSaver` и `AsyncPostgresStore`.
 
 Запуск обработки: `POST /api/v1/sessions/{session_id}/process`.
 
@@ -368,7 +368,7 @@ flowchart TB
 - Читает данные из PostgreSQL через `SessionRunDAO`, `MessageDAO` и `DocumentDAO` строго по паре `(session_id, run_id)`, Redis не используется. Эндпоинт предназначен для поллинга со стороны UI.
 - **`200 OK`** — тело `RunStatusResponse`: `run_id`, `session_id`, `status` (`queued`, `running`, `waiting_for_input`, `completed`, `failed`, `cancelled`), `created_at`, `updated_at`, `question`, `reply`, `files`, `error_message`.
   - `question` — сохранённый вопрос при `status=waiting_for_input`. Содержит `question_id` (UUID для отправки ответа), `type` (`clarification`, `missing_data`, `confirmation`), `question`, `options` (по умолчанию `[]`) и `change_id` (по умолчанию `null`). При отсутствии сохранённого вопроса и в остальных статусах поле равно `null`.
-  - `reply` — финальный ответ `assistant` данного `run_id` из `messages` при `status=completed` (иначе `null`).
+  - `reply` — финальный ответ `assistant` данного `run_id` с `sequence == run.resume_seq` из `messages` при `status=completed` (иначе `null`; промежуточные вопросы шагов `waiting_for_input` сюда не попадают).
   - `files` — список доступных выходных `DocumentResponse` данной сессии и `run_id` независимо от статуса запуска, без `kind=input` и `deletion_pending=true`. Сохранённые артефакты остаются видны при `failed` и `cancelled`, а также при `queued` и `running`; пустой список означает отсутствие доступных выходных документов. Ошибка чтения DAO не подменяется пустым списком.
   - `error_message` — безопасное сообщение из `runs.error_message` при `status=failed` (иначе `null`). Обработчики ошибок сохраняют фиксированный публичный текст, без стектрейса, DSN, токенов или сырого ответа LLM; GET возвращает сохранённое значение, поэтому вызывающий DAO код обязан соблюдать этот контракт.
 - `updated_at` — время последнего перехода в статус. Heartbeat, подтверждение доставки и обход очереди сохраняют его. Служебные поля восстановления (`reconcile_*`, `last_queue_check_at`) и `resume_seq` не входят в HTTP-ответ.
@@ -391,13 +391,20 @@ flowchart TB
 - **`404 Not Found`** — run не существует либо принадлежит другой сессии.
 - **`409 Conflict`** — run находится в статусе `running` либо уже в терминальном статусе (`completed`, `failed`, `cancelled`).
 
-**Worker и `SessionRunner`.** `process_session_task` — тонкая точка входа: берёт `SessionRunDAO` из `ctx` и вызывает `SessionRunner.execute()`. Вся работа со статусами внутри `SessionRunner`:
+**Worker, `SessionRunner` и `GraphSessionAdapter`.** `process_session_task` — тонкая точка входа: собирает `GraphSessionAdapter` из `ctx` (`graph`, `dao`, `document_dao`, `message_dao`, `storage`) и передаёт его в `SessionRunner.execute()`.
+
+`GraphSessionAdapter` связывает БД и граф:
+- на исходном шаге (`resume_seq == 0`) читает `input_message`, `action` и передаёт в `run_turn()` только входные документы сессии (`kind == "input"`);
+- на возобновлении (`is_resume=True` / `resume_seq > 0`) читает ответ пользователя из `messages` через `MessageDAO.get_message_content(role="user", sequence=resume_seq)`;
+- преобразует `Turn` в `WaitingForInputOutcome` или `CompletedOutcome`, вычисляя `content_type`, `size_bytes` и проверяя существование исходника `derived_from_id` в `documents`.
+
+Вся работа со статусами внутри `SessionRunner`:
 
 1. Атомарный переход `queued → running` сверяет `(reconcile_attempts, resume_seq)` со значениями из job. У исходной задачи оба счётчика равны нулю. При несовпадении статуса или пары Runner возвращает `skipped` без вызова бизнес-функции. Та же пара проверяется при heartbeat и всех последующих записях Runner.
-2. Бизнес-функция возвращает `Awaitable`, включая `Future`. Для исходного шага поддерживается вызов с одним `session_id`, а явно объявленные параметры `is_resume` и `resume_seq` передаются при любом шаге. На resume адаптер должен принимать оба именованных параметра, напрямую или через `**kwargs`. Исключение при вызове, исключение при ожидании и неподдерживаемый тип результата обрабатываются как ошибки бизнес-функции. Транзакция PostgreSQL открывается только для операций с состоянием run.
-3. Типизированный исход бизнес-функции (`RunOutcome`: `CompletedOutcome(reply, files)` или `WaitingForInputOutcome(question)` из `worker/outcomes.py`) при действующем lease:
-   - при `CompletedOutcome` (или `None` для обратной совместимости) сразу инициируется `running → completed` с проверкой поколения в одной короткой транзакции: фиксируется статус `completed`, сохраняется `reply` в `messages` (идемпотентно по `(run_id, role, sequence)`) и регистрируются `files` в `documents` через `DocumentDAO` (соблюдая порядок блокировок `Session → Document`). Подтверждённый переход останавливает таймер lease; ошибка записи распространяется, не переклассифицируя успешную операцию в `failed`;
-   - при `WaitingForInputOutcome` Runner сохраняет `pending_question` с новым `question_id` в той же транзакции, что и переход в `waiting_for_input`. Вопрос хранится в run, heartbeat останавливается, а ARQ job успешно завершается. Слот `uq_runs_active_session` остаётся занятым.
+2. Бизнес-функция возвращает `Awaitable`, включая `Future`. Для исходного шага поддерживается вызов с одним `session_id`; явно объявленный `run_id` (`UUID`), а также `is_resume` и `resume_seq` передаются при любом шаге. На resume адаптер должен принимать `is_resume` и `resume_seq`, напрямую или через `**kwargs`. Исключение при вызове, исключение при ожидании и неподдерживаемый тип результата обрабатываются как ошибки бизнес-функции. Транзакция PostgreSQL открывается только для операций с состоянием run.
+3. Типизированный исход бизнес-функции (`RunOutcome`: `CompletedOutcome(reply, files)` или `WaitingForInputOutcome(question, files)` из `worker/outcomes.py`) при действующем lease:
+  - при `CompletedOutcome` (или `None` для обратной совместимости) сразу инициируется `running → completed` с проверкой поколения в одной короткой транзакции (с порядком блокировок `Session → Run → Document/Message`): фиксируется статус `completed`, сохраняется `reply` в `messages` (идемпотентно по `(run_id, role, sequence)`) и регистрируются `files` в `documents` через `DocumentDAO`. Подтверждённый переход останавливает таймер lease; ошибка записи распространяется, не переклассифицируя успешную операцию в `failed`;
+  - при `WaitingForInputOutcome` в одной короткой транзакции (с тем же порядком блокировок `Session → Run → Document/Message`) фиксируются статус `waiting_for_input`, `pending_question` с новым `question_id`, текст вопроса в `messages` (`role='assistant'`, `sequence=resume_seq`, идемпотентно по `(run_id, role, sequence)`) и уже сформированные до паузы выходные `files` в `documents`. Таким образом вопросы сохраняются в истории диалога после `/reply` и `/cancel`, а промежуточные артефакты не теряются при отмене. Heartbeat останавливается, ARQ job успешно завершается, слот `uq_runs_active_session` остаётся занятым.
 4. Необработанное исключение: `queued|running → failed`, затем исключение пробрасывается в ARQ.
 5. `asyncio.CancelledError`: Runner дожидается начатой операции смены статуса, включая закрытие её DB-сессии. Hook `on_job_start` заранее сохраняет монотонный срок выполнения из `WorkerSettings.job_timeout` — той же настройки, которую использует ARQ. Если срок истёк, ещё выполняющийся run переводится в `failed`. При остановке worker до этого срока Runner возвращает захваченный run в `queued`, а на последней попытке переводит в `failed`. Уже записанный терминальный статус сохраняется; run, захваченный другим выполнением, не меняется. Повторная отмена не прерывает запись. Затем отмена пробрасывается в ARQ.
 
