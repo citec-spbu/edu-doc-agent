@@ -41,6 +41,7 @@ class Finding(BaseModel):
     status: FindingStatus
     message: str
     sources: list[SourceRef] = []
+    missing_rpds: list[str] = []
     evidence: list[Evidence] = []
     requirement: Requirement | None = None
     needs_human: bool = False  # чекер и ревьюер не согласились за 3 раунда

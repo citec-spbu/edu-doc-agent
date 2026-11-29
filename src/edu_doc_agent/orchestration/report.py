@@ -23,10 +23,12 @@ from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
 from edu_doc_agent.orchestration.stores import Change
 from edu_doc_agent.orchestration.structured import invoke_structured
 from edu_doc_agent.reporting.protocol import (
+    MISSING_DOCUMENTS,
     ProtocolHeader,
     by_document,
     counts,
     located,
+    missing_rpd_items,
     order,
     protocol_docx,
     rule_name,
@@ -41,6 +43,7 @@ MAX_CHAT_FINDINGS = 10  # нарушений в чате, остальные —
 MAX_CHAT_UNCHECKED = 5
 MAX_CHAT_DOCUMENTS = 10  # строк «По документам» в чате
 MAX_MESSAGE_LINES = 5  # строк сообщения одного нарушения в чате
+MAX_CHAT_MISSING_RPDS = 5
 _CHANGE_STATUS = {
     "draft": "ожидает подтверждения",
     "applied": "внесено в данные",
@@ -70,7 +73,9 @@ def _finding_lines(i: int, f: Finding) -> list[str]:
     заголовком в один абзац. Отступ вложенного списка — под текст пункта («10. » шире «1. »).
     """
     head = f"{i}. "
-    details = [line.removeprefix("- ") for line in f.message.splitlines() if line.strip()]
+    details = []
+    if not f.missing_rpds:
+        details = [line.removeprefix("- ") for line in f.message.splitlines() if line.strip()]
     shown = details[:MAX_MESSAGE_LINES]
     if len(details) > MAX_MESSAGE_LINES:
         shown.append(f"…и ещё строк: {len(details) - MAX_MESSAGE_LINES} (в полном протоколе)")
@@ -142,6 +147,15 @@ def check_report(
         lines.append("Не найдены дисциплины: " + ", ".join(summary["unknown_courses"]) + ".")
     elif summary["rules"] and not findings and not summary["passed"]:
         lines.append("Нет загруженных документов для проверки.")
+    rpds = missing_rpd_items(violations)
+    missing_documents = [
+        *summary.get("missing_program_documents", []),
+        *rpds[:MAX_CHAT_MISSING_RPDS],
+    ]
+    if len(rpds) > MAX_CHAT_MISSING_RPDS:
+        missing_documents.append(f"и ещё {len(rpds) - MAX_CHAT_MISSING_RPDS} РПД/РПП")
+    if missing_documents:
+        lines += ["", f"{MISSING_DOCUMENTS}:", "", *(f"- {name}" for name in missing_documents)]
     lines += _document_lines(violations) + _violation_lines(violations)
     if unchecked:
         grouped = _unchecked_lines(unchecked)
@@ -205,7 +219,12 @@ async def save_protocol(
     )
     filename = f"Протокол проверки {created:%Y-%m-%d %H-%M}.docx"
     try:
-        content = await asyncio.to_thread(protocol_docx, header, findings)
+        content = await asyncio.to_thread(
+            protocol_docx,
+            header,
+            findings,
+            missing_program_documents=summary.get("missing_program_documents", []),
+        )
         key = await deps.storage.save(
             session_id=session_id, doc_id=f"protocol-{run_id}", filename=filename, content=content
         )

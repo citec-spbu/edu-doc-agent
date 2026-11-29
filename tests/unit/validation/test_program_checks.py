@@ -203,6 +203,7 @@ def test_rpd_covers_plan_by_code_and_name_across_semesters() -> None:
     result = rpd_covers_plan(program)
     assert result.status == "violation"
     assert result.message == "не загружены РПД/РПП для строк плана: «Химия» (семестр 3)"
+    assert result.missing_rpds == ("«Химия»",)
     assert result.sources == (SRC,)
     curriculum.entries.pop()
     assert rpd_covers_plan(program).status == "passed"

@@ -5,7 +5,7 @@
 """
 
 import io
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -14,6 +14,7 @@ from docx import Document
 from edu_doc_agent.validation.findings import Finding
 
 PROGRAM = "Программа"
+MISSING_DOCUMENTS = "Недостающие документы"
 SEVERITY = {"error": "ошибка", "warning": "предупреждение"}
 
 
@@ -76,6 +77,10 @@ def counts(findings: list[Finding]) -> str:
     return ", ".join(parts + ([f"предупреждений: {warnings}"] if warnings else []))
 
 
+def missing_rpd_items(findings: Iterable[Finding]) -> list[str]:
+    return list(dict.fromkeys(f"РПД/РПП {name}" for f in findings for name in f.missing_rpds))
+
+
 @dataclass(frozen=True)
 class ProtocolHeader:
     program: str  # название программы и направление
@@ -86,7 +91,12 @@ class ProtocolHeader:
     created: datetime
 
 
-def protocol_docx(header: ProtocolHeader, findings: list[Finding]) -> bytes:
+def protocol_docx(
+    header: ProtocolHeader,
+    findings: list[Finding],
+    *,
+    missing_program_documents: Sequence[str] = (),
+) -> bytes:
     violations = [f for f in findings if f.status == "violation"]
     unchecked = [f for f in findings if f.status == "not_checked"]
     doc = Document()
@@ -97,6 +107,12 @@ def protocol_docx(header: ProtocolHeader, findings: list[Finding]) -> bytes:
     doc.add_paragraph(f"Каталог правил: версия {header.catalog_version}.")
     if header.editions:
         doc.add_paragraph("Редакции нормативов: " + "; ".join(header.editions) + ".")
+
+    missing_documents = [*missing_program_documents, *missing_rpd_items(violations)]
+    if missing_documents:
+        doc.add_heading(MISSING_DOCUMENTS, 1)
+        for name in missing_documents:
+            doc.add_paragraph(name, "List Bullet")
 
     groups = by_document(violations)
     if groups:
@@ -131,9 +147,10 @@ def protocol_docx(header: ProtocolHeader, findings: list[Finding]) -> bytes:
 def _finding(doc, f: Finding) -> None:
     title = doc.add_paragraph()
     title.add_run(violation_title(f, with_course=False)).bold = True
-    for line in f.message.splitlines():
-        if line.strip():
-            doc.add_paragraph(line.removeprefix("- "), "List Bullet")
+    if not f.missing_rpds:
+        for line in f.message.splitlines():
+            if line.strip():
+                doc.add_paragraph(line.removeprefix("- "), "List Bullet")
     for e in f.evidence:
         doc.add_paragraph(f"Цитата ({e.document}): «{e.quote}»")
     for opinion in f.opinions:

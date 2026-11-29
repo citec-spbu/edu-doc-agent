@@ -47,6 +47,13 @@ logger = logging.getLogger(__name__)
 # (таймаут клиента × повторы — до 15 минут) иначе держит всю проверку
 LLM_RULE_TIMEOUT = 300.0
 
+_PROGRAM_DOCUMENTS = {
+    "plan": "Учебный план",
+    "characteristic": "Общая характеристика образовательной программы",
+    "ckmv": "ЦКМВ",
+    "matrix": "Матрица компетенций",
+}
+
 
 class CheckInput(TypedDict):
     run_id: str
@@ -303,6 +310,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 for c in scope["courses"]
                 if not any(course_matches(d.data.title or "", c) for d in program.courses)
             ],
+            "missing_program_documents": _missing_program_documents(program, scope["courses"]),
             "catalog_version": catalog_version(deps.rules_dir),
             "editions": editions,
         }
@@ -327,6 +335,14 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
 
 def _fgos_wanted(scope: Scope) -> bool:
     return not scope["rule_sets"] or "fgos" in scope["rule_sets"]
+
+
+def _missing_program_documents(program: ProgramDocuments, courses: list[str]) -> list[str]:
+    if courses:
+        return []
+    return [
+        title for kind, title in _PROGRAM_DOCUMENTS.items() if kind not in program.files_by_kind
+    ]
 
 
 def _missing(scope: Scope, direction_code: str | None, available: list[str]) -> list[str]:

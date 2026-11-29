@@ -9,7 +9,7 @@
 - поля запуска: узел `start` сбрасывает их в начале каждого запуска.
 """
 
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
@@ -61,6 +61,7 @@ class CheckSummary(TypedDict):
     missing: list[str]  # почему правила ФГОС не применялись: direction_code, fgos_rules, …
     direction_code: str | None  # код направления проверки
     unknown_courses: list[str]  # дисциплины из запроса, которых нет среди документов
+    missing_program_documents: NotRequired[list[str]]
     catalog_version: str
     editions: list[str]  # редакции нормативов в правилах проверки
 

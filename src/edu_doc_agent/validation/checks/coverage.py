@@ -162,8 +162,15 @@ def rpd_covers_plan(program: ProgramDocuments) -> CheckOutcome:
     if not missing:
         return passed()
     names = dict.fromkeys(_entry_title(e) for e in missing)
+    documents: dict[tuple[str | None, str], str] = {}
+    for entry in missing:
+        key = (entry.code, "" if entry.code else normalize(entry.name))
+        code = f" (код {entry.code})" if entry.code else ""
+        documents.setdefault(key, f"«{entry.name}»{code}")
     return violation(
-        "не загружены РПД/РПП для строк плана: " + "; ".join(names), [e.source for e in missing]
+        "не загружены РПД/РПП для строк плана: " + "; ".join(names),
+        [e.source for e in missing],
+        missing_rpds=tuple(documents.values()),
     )
 
 

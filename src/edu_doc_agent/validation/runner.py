@@ -59,6 +59,7 @@ def make_result(
         status=outcome.status,
         message=outcome.message,
         sources=list(outcome.sources),
+        missing_rpds=list(outcome.missing_rpds),
         evidence=evidence or [],
         requirement=rule.requirement,
         needs_human=needs_human,

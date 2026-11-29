@@ -2,11 +2,13 @@
 
 import asyncio
 import io
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from docx import Document
 from graph_helpers import (
+    RULES_DIR,
     Models,
     call,
     decision,
@@ -25,8 +27,16 @@ from edu_doc_agent.orchestration import check as check_module
 from edu_doc_agent.orchestration import make_input
 from edu_doc_agent.orchestration.check import course_matches
 from edu_doc_agent.orchestration.report import MAX_CHAT_FINDINGS, _unchecked_lines, check_report
-from edu_doc_agent.reporting.protocol import unchecked_line, violation_title
+from edu_doc_agent.orchestration.state import CheckSummary, empty_scope
+from edu_doc_agent.reporting.protocol import (
+    ProtocolHeader,
+    protocol_docx,
+    unchecked_line,
+    violation_title,
+)
 from edu_doc_agent.validation.findings import Finding
+from edu_doc_agent.validation.runner import check_with_code
+from edu_doc_agent.validation.units import CourseDoc, ProgramDocuments
 
 
 def broken_rpd():
@@ -514,6 +524,72 @@ def test_protocol_file_is_saved_and_returned(tmp_path: Path) -> None:
     assert "Итог: есть нарушения. Без замечаний: 10, нарушений: 5, не проверено: 44." in text
     assert "Физика (ошибок: 5)" in text  # нарушения по документам
     assert "коды не из перечня: УК-12" in text
+
+
+@pytest.mark.parametrize(
+    "missing_count", [None, 0, 4, 5, 6, 8], ids=["no-plan", "0", "4", "5", "6", "8"]
+)
+def test_missing_documents_are_listed_in_chat_and_protocol(missing_count: int | None) -> None:
+    names = [f"Дисциплина {i}" for i in range(1, (missing_count or 0) + 1)]
+    if names:
+        names[0] = "Учебная практика"
+    entries = [entry(name, f"{i:06}", 4, ["УК-1"], semester=1) for i, name in enumerate(names, 1)]
+    if entries:
+        entries.append(entries[0].model_copy(update={"semester": 2}))
+    program = ProgramDocuments(
+        plan=plan(entry("Физика", "000000", 4, ["УК-1"]), *entries)
+        if missing_count is not None
+        else None,
+        courses=(CourseDoc("d1", rpd(title="Физика"), "rpd.md"),),
+        files_by_kind={"plan": ("plan.md",)} if missing_count is not None else {},
+    )
+    (rule,) = [
+        rule
+        for rule in check_module.select_rules(RULES_DIR, None, empty_scope())
+        if rule.check == "rpd_covers_plan"
+    ]
+    found = check_with_code([rule], program, session_id="s1", run_id="r1").findings
+    summary: CheckSummary = {
+        "rules": 1,
+        "rule_sets": ["cross_check"],
+        "passed": int(not found),
+        "finding_ids": [f.id for f in found],
+        "missing": [],
+        "direction_code": None,
+        "unknown_courses": [],
+        "missing_program_documents": check_module._missing_program_documents(program, []),
+        "catalog_version": "v1",
+        "editions": [],
+    }
+    reply = check_report(summary, found)
+
+    program_docs = ["Общая характеристика образовательной программы", "ЦКМВ", "Матрица компетенций"]
+    if missing_count is None:
+        program_docs.insert(0, "Учебный план")
+    rpds = [f"РПД/РПП «{name}» (код {i:06})" for i, name in enumerate(names, 1)]
+    chat_items = program_docs + rpds[:5]
+    if len(rpds) > 5:
+        chat_items.append(f"и ещё {len(rpds) - 5} РПД/РПП")
+    missing_section = reply.split("Недостающие документы:\n\n")[1].split("\n\n")[0]
+    assert missing_section.splitlines() == [f"- {item}" for item in chat_items]
+    assert "не загружены РПД/РПП для строк плана:" not in reply
+
+    header = ProtocolHeader("Программа", "Итог", "", "v1", [], datetime(2026, 1, 1))
+    content = protocol_docx(
+        header, found, missing_program_documents=summary["missing_program_documents"]
+    )
+    paragraphs = Document(io.BytesIO(content)).paragraphs
+    start = next(i for i, p in enumerate(paragraphs) if p.text == "Недостающие документы") + 1
+    items = program_docs + rpds
+    assert [(p.text, p.style.name) for p in paragraphs[start : start + len(items)]] == [
+        (item, "List Bullet") for item in items
+    ]
+    assert all(p.style.name != "List Bullet" for p in paragraphs[start + len(items) :][:1])
+    assert not any(p.text.startswith("не загружены РПД/РПП для строк плана:") for p in paragraphs)
+
+
+def test_course_check_does_not_list_program_documents() -> None:
+    assert check_module._missing_program_documents(ProgramDocuments(), ["Химия"]) == []
 
 
 def test_chat_shows_most_important_findings_first() -> None:

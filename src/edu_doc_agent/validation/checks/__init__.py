@@ -20,14 +20,17 @@ class CheckOutcome:
     status: CheckStatus
     message: str = ""
     sources: tuple[SourceRef, ...] = ()
+    missing_rpds: tuple[str, ...] = ()
 
 
 def passed() -> CheckOutcome:
     return CheckOutcome("passed")
 
 
-def violation(message: str, sources: list[SourceRef]) -> CheckOutcome:
-    return CheckOutcome("violation", message, tuple(sources))
+def violation(
+    message: str, sources: list[SourceRef], *, missing_rpds: tuple[str, ...] = ()
+) -> CheckOutcome:
+    return CheckOutcome("violation", message, tuple(sources), missing_rpds)
 
 
 def not_checked(reason: str) -> CheckOutcome:
