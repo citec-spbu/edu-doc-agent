@@ -25,6 +25,18 @@ from tests.fakes import InMemorySessionRunDAO
 _PROCESS_PAYLOAD = {"message": "Проверь документы"}
 
 
+@pytest.mark.parametrize("question_fields", [{}, {"question_id": "invalid"}])
+def test_reply_requires_question_id(client, redis_pool, question_fields) -> None:
+    response = client.post(
+        f"/api/v1/sessions/unit-reply/runs/{uuid4()}/reply",
+        json={"answer": "2026", **question_fields},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "question_id"]
+    redis_pool.enqueue_job.assert_not_awaited()
+
+
 @pytest.mark.parametrize("status", ["queued", "failed", "cancelled"])
 def test_get_reads_run_documents_without_redis(
     client, dao, run_document_dao, redis_pool, status

@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import httpx
 import pytest
@@ -333,6 +333,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                 "updated_at": iso(8),
                 "files": files,
                 "question": {
+                    "question_id": str(uuid5(R2, "0")),
                     "type": "clarification",
                     "question": "Какой план?",
                     "options": ["2025", "2026"],

@@ -26,6 +26,7 @@ from edu_doc_agent.api.schemas import (
     PendingQuestionResponse,
     ProcessRequest,
     ProcessResponse,
+    ReplyRequest,
     RunStatusResponse,
     SessionListResponse,
     SessionResponse,
@@ -38,12 +39,15 @@ from edu_doc_agent.dao import (
     ActiveRunConflictError,
     Document,
     DocumentDAO,
+    InvalidRunStateError,
     Message,
     MessageDAO,
+    PendingQuestionMismatchError,
     Run,
     SessionAlreadyExistsError,
     SessionRunDAO,
 )
+from edu_doc_agent.job_ids import process_session_job_id
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +70,10 @@ def _build_run_status_response(
 ) -> RunStatusResponse:
     """Собирает RunStatusResponse по единому контракту для /runs/{run_id} и снимка сессии."""
     question: PendingQuestionResponse | None = None
-    if run.status == "waiting_for_input" and run.pending_question is not None:
-        question = PendingQuestionResponse.model_validate(run.pending_question)
+    if run.status == "waiting_for_input":
+        question_payload = run.pending_question_with_id
+        if question_payload is not None:
+            question = PendingQuestionResponse.model_validate(question_payload)
 
     files = [DocumentResponse.model_validate(doc) for doc in output_docs]
     error_message = run.error_message if run.status == "failed" else None
@@ -134,6 +140,31 @@ async def _compensate_failed_enqueue(
     except Exception:
         logger.exception(
             "Failed to compensate queued run after enqueue error. session_id=%s, run_id=%s",
+            session_id,
+            run_id,
+        )
+
+
+async def _compensate_failed_resume(
+    dao: SessionRunDAO,
+    session_id: str,
+    run_id: UUID,
+    *,
+    expected_resume_seq: int,
+    expected_reconcile_attempts: int,
+    pending_question: dict[str, Any],
+) -> None:
+    """Возвращает Run в 'waiting_for_input' после сбоя постановки resume-job в Redis."""
+    try:
+        await dao.compensate_failed_resume(
+            run_id,
+            expected_resume_seq=expected_resume_seq,
+            expected_reconcile_attempts=expected_reconcile_attempts,
+            pending_question=pending_question,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to compensate resumed run after enqueue error. session_id=%s, run_id=%s",
             session_id,
             run_id,
         )
@@ -293,6 +324,142 @@ async def create_session(
         created_at=session.created_at,
         updated_at=session.updated_at,
     )
+
+
+@router.post(
+    "/{session_id}/runs/{run_id}/reply",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=RunStatusResponse,
+)
+async def reply_to_run(
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
+    body: ReplyRequest,
+    redis_pool: Annotated[ArqRedis, Depends(get_arq_pool)],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+) -> RunStatusResponse:
+    """Передаёт ответ пользователя и возобновляет приостановленный запуск."""
+    validate_session_id(session_id)
+
+    try:
+        resumed = await dao.resume_waiting_run(
+            session_id=session_id,
+            run_id=run_id,
+            question_id=body.question_id,
+            answer=body.answer,
+        )
+    except PendingQuestionMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Ответ относится к другому вопросу. Получите актуальный статус запуска.",
+        ) from exc
+    except InvalidRunStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Запуск не ожидает ответа пользователя.",
+        ) from exc
+
+    if resumed is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    run = resumed.run
+    run_id_str = str(run_id)
+    job_id = process_session_job_id(
+        run_id_str, resume_seq=run.resume_seq, reconcile_attempts=run.reconcile_attempts
+    )
+
+    async def _compensate() -> None:
+        await _compensate_failed_resume(
+            dao,
+            session_id,
+            run_id,
+            expected_resume_seq=run.resume_seq,
+            expected_reconcile_attempts=run.reconcile_attempts,
+            pending_question=resumed.previous_pending_question,
+        )
+
+    try:
+        job = await run_with_deadline(
+            redis_pool.enqueue_job(
+                "process_session_task",
+                session_id=session_id,
+                run_id=run_id_str,
+                expected_reconcile_attempts=run.reconcile_attempts,
+                is_resume=True,
+                resume_seq=run.resume_seq,
+                _job_id=job_id,
+            ),
+            ENQUEUE_DEADLINE_SECONDS,
+        )
+    except asyncio.CancelledError:
+        await asyncio.shield(_compensate())
+        raise
+    except TimeoutError as exc:
+        await _compensate()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Очередь задач временно недоступна. Повторите отправку ответа позже.",
+        ) from exc
+    except RedisError as exc:
+        logger.error("Redis connection error on reply for session %s: %s", session_id, exc)
+        await _compensate()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Сервис очередей недоступен. Повторите отправку ответа позже.",
+        ) from exc
+    except Exception as exc:
+        logger.error("Failed to enqueue resume job for session %s: %s", session_id, exc)
+        await _compensate()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Внутренняя ошибка при постановке задачи возобновления в очередь.",
+        ) from exc
+
+    if job is None:
+        await _compensate()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Постановка задания возобновления не подтверждена. Повторите попытку.",
+        )
+
+    output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
+    return _build_run_status_response(run, reply=None, output_docs=output_docs)
+
+
+@router.post(
+    "/{session_id}/runs/{run_id}/cancel",
+    status_code=status.HTTP_200_OK,
+    response_model=RunStatusResponse,
+)
+async def cancel_run(
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+) -> RunStatusResponse:
+    """Атомарно отменяет запуск в статусе waiting_for_input или queued."""
+    validate_session_id(session_id)
+
+    try:
+        run = await dao.cancel_run(session_id=session_id, run_id=run_id)
+    except InvalidRunStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Нельзя отменить запуск в текущем статусе.",
+        ) from exc
+
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
+    return _build_run_status_response(run, reply=None, output_docs=output_docs)
 
 
 @router.patch(

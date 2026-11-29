@@ -49,6 +49,23 @@ class ProcessRequest(BaseModel):
         return stripped
 
 
+class ReplyRequest(BaseModel):
+    """Тело запроса с ответом пользователя на вопрос графа (waiting_for_input)."""
+
+    question_id: UUID = Field(..., description="Идентификатор вопроса из статуса запуска")
+    answer: str = Field(..., description="Ответ пользователя на уточняющий вопрос")
+
+    @field_validator("answer")
+    @classmethod
+    def _validate_answer(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Ответ не должен содержать NUL-символы.")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Ответ не должен быть пустым.")
+        return stripped
+
+
 class ProcessResponse(BaseModel):
     """Схема ответа при успешной постановке задачи в очередь."""
 
@@ -62,6 +79,7 @@ class ProcessResponse(BaseModel):
 class PendingQuestionResponse(BaseModel):
     """Уточняющий вопрос или запрос подтверждения от графа при waiting_for_input."""
 
+    question_id: UUID = Field(..., description="Идентификатор вопроса для отправки ответа")
     type: QuestionType = Field(
         ..., description="Тип обращения (clarification, missing_data, confirmation)"
     )
