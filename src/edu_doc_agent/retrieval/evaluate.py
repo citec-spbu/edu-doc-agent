@@ -11,10 +11,11 @@
 через И) и гибрид с разным сочетанием слов и весом полнотекстового списка в RRF. Поиск идёт
 по всем документам направления сразу — как `search_all_regulations`.
 
-Второй разрез — по инструментам агента (гибрид с настройками по умолчанию): вопрос ищется
-только в документах того типа, где есть правильный пункт (`search_fgos` — во ФГОС,
-`search_federal_acts` — в законе и приказах…), и правильными считаются только пункты этого
-типа. Вопрос с ответами в нескольких типах документов проверяется каждым инструментом.
+Второй разрез — по инструментам агента (гибрид с настройками по умолчанию): вопрос ищется с
+тем же фильтром, что у инструмента, который находит правильный пункт (`search_fgos` — во
+ФГОС, `search_federal_acts` — в законе и приказах, `search_prof_standards` — в профстандартах
+и строках их перечня из ФГОС), и правильными считаются только пункты, которые этот
+инструмент находит. Вопрос с ответами для нескольких инструментов проверяется каждым.
 Вопросы без ответа (`relevant: []`) в метрики не входят: по ним видно, какое сходство с
 запросом у первого результата, когда ответа нет. Нужны загруженный корпус и Ollama с моделью
 эмбеддингов.
@@ -38,6 +39,7 @@ from edu_doc_agent.retrieval.search import (
     RegulationHit,
     RegulationSearch,
 )
+from edu_doc_agent.retrieval.tools import PROF_STANDARD_KINDS
 
 TOP = 5  # «в первых 5»
 # тип документа -> инструмент агента, который ищет только в нём (retrieval.tools)
@@ -48,6 +50,14 @@ TOOLS = {
     "prof_standard": "search_prof_standards",
 }
 ALL_TOOL = "search_all_regulations"
+# как инструменты фильтруют выдачу (retrieval.tools): search_prof_standards — по видам
+# фрагментов, поэтому видит и строки перечня профстандартов из ФГОС («…:app:06.001»)
+TOOL_FILTERS: dict[str, dict[str, list[str]]] = {
+    "fgos": {"doc_types": ["fgos"]},
+    "spbu_standard": {"doc_types": ["spbu_standard"]},
+    "federal_act": {"doc_types": ["federal_act"]},
+    "prof_standard": {"kinds": PROF_STANDARD_KINDS},
+}
 DEPTH = 10  # сколько результатов смотрим, чтобы показать место правильного пункта
 FTS_WEIGHTS = (1.0, 0.25)
 MATCH_NAMES: dict[TextMatch, str] = {"any": "ИЛИ", "all": "И"}
@@ -125,6 +135,7 @@ async def evaluate(
     questions: Sequence[Question],
     variant: Variant,
     doc_types: Sequence[str] | None = None,
+    kinds: Sequence[str] | None = None,
 ) -> list[Outcome]:
     outcomes = []
     for q in questions:
@@ -133,6 +144,7 @@ async def evaluate(
             q.question,
             doc_ids=doc_ids,
             doc_types=doc_types,
+            kinds=kinds,
             top_k=DEPTH,
             mode=variant.mode,
             fts_match=variant.fts_match,
@@ -149,17 +161,26 @@ def split_by_type(
     questions: Sequence[Question], types: dict[str, str]
 ) -> dict[str, list[Question]]:
     """Вопросы для каждого инструмента: тип документа -> вопросы, где правильные — только
-    пункты документов этого типа. Пункты незагруженных документов не учитываются."""
+    пункты, которые этот инструмент находит: пункты документов своего типа, а у
+    search_prof_standards — ещё строки перечня профстандартов из ФГОС («…:app:…»).
+    Пункты незагруженных документов не учитываются."""
     out: dict[str, list[Question]] = {t: [] for t in TOOLS}
     for q in questions:
         by_type: dict[str, list[str]] = {}
         for r in q.relevant:
             doc_type = types.get(r.split(":", 1)[0])
-            if doc_type in out:
-                by_type.setdefault(doc_type, []).append(r)
+            for tool in _tools_finding(r, doc_type):
+                by_type.setdefault(tool, []).append(r)
         for doc_type, relevant in by_type.items():
             out[doc_type].append(Question(q.question, q.direction, relevant))
     return out
+
+
+def _tools_finding(fragment_id: str, doc_type: str | None) -> list[str]:
+    tools = [doc_type] if doc_type in TOOLS else []
+    if doc_type == "fgos" and ":app:" in fragment_id:  # строка перечня профстандартов
+        tools.append("prof_standard")
+    return tools
 
 
 async def evaluate_by_tool(
@@ -167,7 +188,7 @@ async def evaluate_by_tool(
 ) -> dict[str, list[Outcome]]:
     types = await search.document_types()
     return {
-        doc_type: await evaluate(search, part, variant, doc_types=[doc_type])
+        doc_type: await evaluate(search, part, variant, **TOOL_FILTERS[doc_type])
         for doc_type, part in split_by_type(questions, types).items()
         if part
     }
