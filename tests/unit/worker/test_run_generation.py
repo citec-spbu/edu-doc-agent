@@ -363,6 +363,8 @@ def test_cron_uses_worker_pool_queue_for_lookup_and_enqueue(override: str | None
             session_id=missing.session_id,
             run_id=str(missing.id),
             expected_reconcile_attempts=1,
+            is_resume=False,
+            resume_seq=0,
             _job_id=f"{missing.id}:reconcile:1",
             _queue_name=expected_queue,
         )
