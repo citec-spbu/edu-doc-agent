@@ -12,9 +12,19 @@ from edu_doc_agent.worker.runner import SessionRunner
 logger = logging.getLogger(__name__)
 
 
-async def _stub_session_logic(session_id: str) -> None:
+async def _stub_session_logic(
+    session_id: str,
+    *,
+    is_resume: bool = False,
+    resume_seq: int = 0,
+) -> None:
     """Временная заглушка, эмулирующая работу графа LangGraph."""
-    logger.info("Запущена обработка бизнес-логики для session_id=%s", session_id)
+    logger.info(
+        "Запущена обработка бизнес-логики для session_id=%s (is_resume=%s, resume_seq=%d)",
+        session_id,
+        is_resume,
+        resume_seq,
+    )
     await asyncio.sleep(3)
     logger.info("Бизнес-логика успешно завершена для session_id=%s", session_id)
 

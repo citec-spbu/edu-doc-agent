@@ -1,6 +1,7 @@
 """Инфраструктурная обёртка (Runner) для запуска бизнес-логики/графа с фиксацией статусов в БД."""
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
@@ -20,8 +21,8 @@ _ERROR_CANCELLED_LAST_TRY = "Обработка задачи прервана, �
 
 logger = logging.getLogger(__name__)
 
-# Бизнес-функция принимает только session_id (thread_id) и не знает про run_id и ARQ.
-BusinessCallable = Callable[[str], Awaitable[Any]]
+# Бизнес-функция принимает session_id и опционально is_resume / resume_seq.
+BusinessCallable = Callable[..., Awaitable[Any]]
 
 
 async def _finish_status_update[T](operation: Coroutine[Any, Any, T]) -> T:
@@ -206,7 +207,13 @@ class SessionRunner:
                 }
 
             async def invoke_logic() -> Any:
-                return await logic_callable(session_id)
+                params = inspect.signature(logic_callable).parameters
+                kwargs: dict[str, Any] = {}
+                if "is_resume" in params:
+                    kwargs["is_resume"] = is_resume
+                if "resume_seq" in params:
+                    kwargs["resume_seq"] = resume_seq
+                return await logic_callable(session_id, **kwargs)
 
             logic_task: asyncio.Task[Any] = asyncio.create_task(invoke_logic())
             final_status = "completed"
