@@ -1,18 +1,23 @@
 """Метрики оценки поиска (retrieval.evaluate) без базы."""
 
+import asyncio
 from pathlib import Path
 
 from edu_doc_agent.retrieval.evaluate import (
     Outcome,
     Question,
+    Variant,
+    evaluate_by_tool,
     first_relevant,
     is_relevant,
     load_golden,
     metrics,
     report,
+    split_by_type,
     variants,
 )
 from edu_doc_agent.retrieval.search import RegulationHit
+from edu_doc_agent.retrieval.tools import PROF_STANDARD_KINDS
 
 GOLDEN = Path(__file__).parents[3] / "data" / "regulations" / "golden.yaml"
 
@@ -79,8 +84,83 @@ def test_golden_set_is_well_formed() -> None:
     assert len(answerable) >= 30 and len(questions) > len(answerable)  # есть и без ответа
     assert all(q.question and q.direction for q in questions)
     assert len({q.direction for q in answerable}) >= 5  # не одно направление
+    # ФГОС — только своего направления; остальные документы общие для всех программ
     assert all(
-        r.split(":", 1)[0] in {f"fgos-{q.direction}", "spbu-os"}
+        r.split(":", 1)[0] == f"fgos-{q.direction}" or not r.startswith("fgos-")
         for q in answerable
         for r in q.relevant
     )
+    prefixes = {r.split(":", 1)[0] for q in answerable for r in q.relevant}
+    assert {"273-fz", "order-245", "order-885-390", "ps-06.001"} <= prefixes
+
+
+TYPES = {"fgos-02.03.02": "fgos", "spbu-os": "spbu_standard", "273-fz": "federal_act"}
+
+
+def test_questions_are_split_by_document_type_of_answers() -> None:
+    both = Question("объем", "02.03.02", ["fgos-02.03.02:1.9", "spbu-os:2.8.1", "x-99:1"])
+    law = Question("ч. 5 ст. 13", "02.03.02", ["273-fz:ст.13:ч.5"])
+    none = Question("стоимость", "02.03.02", [])
+    split = split_by_type([both, law, none], TYPES)
+    assert [q.relevant for q in split["fgos"]] == [["fgos-02.03.02:1.9"]]
+    assert [q.relevant for q in split["spbu_standard"]] == [["spbu-os:2.8.1"]]
+    assert [q.question for q in split["federal_act"]] == ["ч. 5 ст. 13"]
+    assert split["prof_standard"] == []  # пункт незагруженного документа x-99 не учтён
+    # строка перечня профстандартов из ФГОС находится и search_fgos, и search_prof_standards
+    listed = Question("профстандарты", "02.03.02", ["fgos-02.03.02:app:*"])
+    split = split_by_type([listed], TYPES)
+    assert [q.relevant for q in split["fgos"]] == [["fgos-02.03.02:app:*"]]
+    assert [q.relevant for q in split["prof_standard"]] == [["fgos-02.03.02:app:*"]]
+
+
+class FakeSearch:
+    """Поиск, который возвращает пункты только запрошенных типов документов."""
+
+    def __init__(self) -> None:
+        self.filters: list = []
+
+    async def document_types(self) -> dict[str, str]:
+        return TYPES
+
+    async def documents_for_direction(self, direction_code: str) -> list[str]:
+        return list(TYPES)
+
+    async def search(
+        self, query, *, doc_types=None, kinds=None, top_k=5, **kwargs
+    ) -> list[RegulationHit]:
+        self.filters.append((doc_types, kinds))
+        found = [("273-fz:ст.13:ч.7", "273-fz", "clause"),
+                 ("fgos-02.03.02:1.9", "fgos-02.03.02", "clause"),
+                 ("fgos-02.03.02:app:06.001", "fgos-02.03.02", "prof_standard_ref"),
+                 ("spbu-os:2.8.1", "spbu-os", "clause")]  # fmt: skip
+        hits = [(i, d, k) for i, d, k in found
+                if (doc_types is None or TYPES[d] in doc_types)
+                and (kinds is None or k in kinds)]  # fmt: skip
+        return [
+            RegulationHit(id=i, edition="1", doc_id=d, doc_type=TYPES[d], kind=k, path=i,
+                          text="…", rank=n, method="hybrid")
+            for n, (i, d, k) in enumerate(hits, 1)
+        ]  # fmt: skip
+
+
+def test_each_tool_searches_only_its_document_type() -> None:
+    search = FakeSearch()
+    q = Question("объем", "02.03.02", ["fgos-02.03.02:1.9", "spbu-os:2.8.1"])
+    by_tool = asyncio.run(evaluate_by_tool(search, [q], Variant("гибрид", "auto")))
+    assert sorted(by_tool) == ["fgos", "spbu_standard"]
+    assert sorted(t for (t,), kinds in search.filters) == ["fgos", "spbu_standard"]
+    assert by_tool["fgos"][0].rank == 1  # закон в выдаче search_fgos не мешает
+    everything = [Outcome(q, 2, ["273-fz:ст.13:ч.7", "fgos-02.03.02:1.9"])]
+    text = report({"гибрид, И, вес текста 0.25": everything}, by_tool)
+    assert "| search_fgos (fgos) | 1 | 100% (1) | 100% (1) |" in text
+    assert "| search_all_regulations (все документы) | 1 | 0% (0) | 100% (1) |" in text
+
+
+def test_prof_standards_tool_is_evaluated_with_its_own_filter() -> None:
+    search = FakeSearch()
+    q = Question("профстандарты направления", "02.03.02", ["fgos-02.03.02:app:*"])
+    by_tool = asyncio.run(evaluate_by_tool(search, [q], Variant("гибрид", "auto")))
+    assert sorted(by_tool) == ["fgos", "prof_standard"]
+    assert (None, PROF_STANDARD_KINDS) in search.filters  # по видам фрагментов, как инструмент
+    assert by_tool["prof_standard"][0].rank == 1
+    assert by_tool["prof_standard"][0].found == ["fgos-02.03.02:app:06.001"]
