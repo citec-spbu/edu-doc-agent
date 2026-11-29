@@ -3,7 +3,8 @@
 from edu_doc_agent.parsing.models import Block, BlockKind, ParsedDocument
 from edu_doc_agent.retrieval.corpus import garant
 from edu_doc_agent.retrieval.corpus.acts import chunk_act
-from edu_doc_agent.retrieval.corpus.models import DocumentInfo
+from edu_doc_agent.retrieval.corpus.chunker import apply_overrides
+from edu_doc_agent.retrieval.corpus.models import DocumentInfo, Overrides
 
 P, H, T = BlockKind.PARAGRAPH, BlockKind.HEADING, BlockKind.TABLE
 
@@ -270,3 +271,36 @@ def test_list_requisites_note_expiry() -> None:
 def test_list_without_rows_is_an_error() -> None:
     doc = chunk_act(ParsedDocument(source="x", blocks=[para("1. Утвердить.")]), info("x"), "list")
     assert doc.fragments == [] and doc.warnings[0].startswith("ОШИБКА")
+
+
+def test_overrides_apply_to_whole_law_parts() -> None:
+    doc = chunk_act(LAW, info("1-fz"), "law")
+    long_text = "Длинная часть. " * 200  # больше MAX_PART_CHARS: после правки снова части
+    fixed = apply_overrides(
+        doc,
+        Overrides(
+            replace={"1-fz:ст.2:ч.1": long_text, "1-fz:ст.1:п.1": {"path": "Новый путь"}},
+            drop=["1-fz:ст.2:ч.4"],
+        ),
+    )
+    ids = [f.id for f in fixed.fragments]
+    assert "1-fz:ст.2:ч.4" not in ids
+    parts = [f for f in fixed.fragments if f.id == "1-fz:ст.2:ч.1"]
+    assert len(parts) > 1 and [p.part for p in parts] == list(range(len(parts)))
+    assert "".join(p.text for p in parts) == long_text
+    item = next(f for f in fixed.fragments if f.id == "1-fz:ст.1:п.1")
+    assert (item.path, item.text) == ("Новый путь", "1) программа - комплекс характеристик;")
+    assert apply_overrides(doc, None) is doc
+
+
+def test_list_row_with_empty_qualification_cell_is_reported() -> None:
+    blocks = [
+        para("Перечень специальностей высшего образования - специалитета"),
+        Block(T, "", rows=[["31.05.03", "Стоматология", "Врач"], ["31.05.04", "Остеопатия", ""]]),
+    ]
+    doc = chunk_act(ParsedDocument(source="x", blocks=blocks), info("order-1061"), "list")
+    assert [f.text for f in doc.fragments] == [
+        "31.05.03 Стоматология\nКвалификация: Врач",
+        "31.05.04 Остеопатия",
+    ]
+    assert doc.warnings == ["31.05.04: квалификация не найдена в таблице"]

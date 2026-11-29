@@ -315,6 +315,8 @@ def _list_fragments(blocks: list[Block], info: DocumentInfo, warnings: list[str]
                     group = _group(cells[0], name)
                 else:
                     qualification = cells[2] if len(cells) > 2 else ""
+                    if not qualification:  # ячейка без рамки: текст парсер не отнёс к ней
+                        warnings.append(f"{cells[0]}: квалификация не найдена в таблице")
                     rows.append(_row(cells[0], name, qualification, title, group))
             loose = False
             continue

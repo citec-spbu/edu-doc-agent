@@ -108,14 +108,18 @@ def chunk_prof_standard(text: str, source_file: str, **given: str) -> CorpusDocu
     code = info.doc_id.removeprefix("ps-")
     blocks = _blocks(lines)
     fragments = [_general(lines, info, code, blocks)]
-    current = ""  # обобщённая функция открытого блока
+    # обобщённая функция открытого блока: буква кода и строка-контекст её трудовых функций
+    letter, current = "", ""
     for block in blocks:
         name, fcode = block.value("name"), _function_code(block.value("code"))
         if not name or not FUNCTION_CODE.match(fcode):
             warnings.append(f"п. {block.number}: не найдены наименование или код функции")
+            if block.generalized:  # её трудовым функциям не достанется контекст чужой ОТФ
+                letter, current = "", ""
             continue
         level = block.value("level")
         if block.generalized:
+            letter = fcode
             current = f"Обобщенная трудовая функция {fcode} «{name}», уровень квалификации {level}"
             head, fields, kind = current, _GENERALIZED_FIELDS, "generalized_function"
             title = f"{block.number} Обобщенная трудовая функция {fcode}"
@@ -124,7 +128,10 @@ def chunk_prof_standard(text: str, source_file: str, **given: str) -> CorpusDocu
             head = f"Трудовая функция {fcode} «{name}», уровень (подуровень) квалификации {level}"
             fields, kind = _FUNCTION_FIELDS, "labor_function"
             title = f"{block.number} Трудовая функция {fcode}"
-            context = current
+            # контекст — только своей ОТФ: код «B/01.6» относится к ОТФ «B»
+            context = current if fcode.split("/")[0] == letter else ""
+            if not context:
+                warnings.append(f"п. {block.number}: трудовая функция {fcode} вне своей ОТФ")
         body = [head]
         for key, label in fields:
             values = [v for v in block.fields.get(key, []) if v not in _DASHES]

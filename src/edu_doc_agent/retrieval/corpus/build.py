@@ -40,7 +40,7 @@ from edu_doc_agent.parsing import parse_document
 from edu_doc_agent.parsing.models import ParsedDocument
 from edu_doc_agent.retrieval.corpus import garant
 from edu_doc_agent.retrieval.corpus.acts import LAYOUTS, chunk_act
-from edu_doc_agent.retrieval.corpus.chunker import chunk_document, detect_info
+from edu_doc_agent.retrieval.corpus.chunker import apply_overrides, chunk_document, detect_info
 from edu_doc_agent.retrieval.corpus.models import CorpusDocument, DocumentInfo, Overrides
 from edu_doc_agent.retrieval.corpus.prof_standard import card_from_pdf, chunk_prof_standard
 
@@ -81,13 +81,15 @@ def _build_one(
             text = card_from_pdf(path)
         else:
             text = path.read_text(encoding="utf-8")
-        return chunk_prof_standard(text, path.name, **given)
+        doc = chunk_prof_standard(text, path.name, **given)
+        return apply_overrides(doc, patches.get(doc.document.doc_id))
     if doc_type == "federal_act":
         layout = entry.get("layout")
         if layout not in LAYOUTS:
             raise ValueError(f"у федерального акта нужен layout: {' или '.join(LAYOUTS)}")
         parsed = parse_document(path)
-        return chunk_act(parsed, _act_info(parsed, path.name, given), layout)
+        doc = chunk_act(parsed, _act_info(parsed, path.name, given), layout)
+        return apply_overrides(doc, patches.get(doc.document.doc_id))
     parsed = parse_document(path)
     info = detect_info(parsed, doc_type, path.name, **given)
     return chunk_document(parsed, info, patches.get(info.doc_id))

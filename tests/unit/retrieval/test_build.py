@@ -163,3 +163,24 @@ def test_prof_standard_pdf(tmp_path: Path) -> None:
     assert documents[0].document.source_file == "99.001.pdf"
     assert len(documents[0].fragments) == 4
     assert len(failures) == 1 and failures[0].startswith("scan.pdf:") and "OCR" in failures[0]
+
+
+def test_overrides_apply_to_prof_standards(tmp_path: Path) -> None:
+    fixture = Path(__file__).parents[2] / "fixtures" / "profstandard_normal_01.pdf"
+    (tmp_path / "prof_standards").mkdir()
+    (tmp_path / "prof_standards" / "99.001.pdf").write_bytes(fixture.read_bytes())
+    manifest = {"sources": [{"files": "prof_standards/*.pdf", "type": "prof_standard"}]}
+    (tmp_path / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    overrides = {
+        "ps-99.001": {
+            "replace": {"ps-99.001:general": "Исправленные общие сведения"},
+            "drop": ["ps-99.001:A/02.6", "ps-99.001:нет"],
+        }
+    }
+    (tmp_path / "overrides.yaml").write_text(yaml.safe_dump(overrides, allow_unicode=True))
+    (doc,), failures = build(tmp_path / "manifest.yaml", tmp_path / "overrides.yaml")
+    assert failures == []
+    by_id = {f.id: f for f in doc.fragments}
+    assert by_id["ps-99.001:general"].text == "Исправленные общие сведения"
+    assert list(by_id) == ["ps-99.001:general", "ps-99.001:A", "ps-99.001:A/01.6"]
+    assert doc.warnings == ["overrides: фрагмента ps-99.001:нет нет"]

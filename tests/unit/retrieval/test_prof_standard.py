@@ -172,6 +172,43 @@ def test_card_is_cut_into_general_info_and_functions() -> None:
     assert "Синтетический институт" not in "\n".join(f.text for f in doc.fragments)
 
 
+BROKEN_GENERALIZED = """
+3.2. Обобщенная трудовая функция
+
+Наименование
+Проверка данных
+Уровень квалификации
+6
+
+3.2.1. Трудовая функция
+
+Наименование
+Проверка разметки
+Код
+B/01.6
+Уровень (подуровень) квалификации
+6
+
+Трудовые действия
+Проверка разметки
+
+IV. Сведения"""
+
+
+def test_function_of_unrecognized_generalized_function_gets_no_foreign_context() -> None:
+    # у ОТФ 3.2 нет кода: её трудовая функция не должна получить контекст ОТФ A
+    card = CARD.replace("\nIV. Сведения", BROKEN_GENERALIZED, 1)
+    doc = chunk_prof_standard(card, "99.001.txt")
+    by_id = {f.id: f for f in doc.fragments}
+    assert "ps-99.001:B/01.6" in by_id and "ps-99.001:B" not in by_id
+    assert by_id["ps-99.001:B/01.6"].context == ""
+    assert by_id["ps-99.001:A/01.6"].context.startswith("Обобщенная трудовая функция A")
+    assert doc.warnings == [
+        "п. 3.2: не найдены наименование или код функции",
+        "п. 3.2.1: трудовая функция B/01.6 вне своей ОТФ",
+    ]
+
+
 def test_metadata_from_manifest_wins_and_missing_is_an_error() -> None:
     doc = chunk_prof_standard(CARD, "x.txt", edition="999н ред. от 01.01.2024")
     assert doc.document.edition == "999н ред. от 01.01.2024"

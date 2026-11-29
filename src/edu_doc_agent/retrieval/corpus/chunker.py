@@ -135,6 +135,31 @@ def _with_context(fragments: list[Fragment]) -> list[Fragment]:
     return result
 
 
+def apply_overrides(doc: CorpusDocument, overrides: Overrides | None) -> CorpusDocument:
+    """Ручные правки уже нарезанного документа (федеральные акты, профстандарты).
+
+    Части длинного фрагмента сначала склеиваются: правка `replace` относится ко всему
+    пункту, а не к одной части. После правок пункт снова делится на части.
+    """
+    if overrides is None:
+        return doc
+    warnings = list(doc.warnings)
+    fragments = _apply(_whole(doc.fragments), overrides, doc.document, warnings)
+    fragments = [part for fragment in fragments for part in split_long(fragment)]
+    return doc.model_copy(update={"fragments": fragments, "warnings": warnings})
+
+
+def _whole(fragments: list[Fragment]) -> list[Fragment]:
+    """Части одного фрагмента (идут подряд, `part` 0, 1, …) -> один фрагмент."""
+    result: list[Fragment] = []
+    for f in fragments:
+        if f.part and result and result[-1].id == f.id:
+            result[-1] = result[-1].model_copy(update={"text": result[-1].text + f.text})
+        else:
+            result.append(f.model_copy(update={"part": 0}))
+    return result
+
+
 def _apply(
     fragments: list[Fragment], overrides: Overrides, info: DocumentInfo, warnings: list[str]
 ) -> list[Fragment]:
