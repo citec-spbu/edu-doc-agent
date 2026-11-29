@@ -17,6 +17,37 @@ PROGRAM = "Программа"
 SEVERITY = {"error": "ошибка", "warning": "предупреждение"}
 
 
+def rule_name(title: str) -> str:
+    """Название правила в кавычках; кавычки внутри названия — «лапки»: «Объём Блока 2
+    „Практика“ не менее 20 з.е.»."""
+    return "«" + title.replace("«", "„").replace("»", "“") + "»"
+
+
+def located(course: str | None, text: str) -> str:
+    """`'Физика: текст'`; у правила уровня программы — текст без «Программа.» с заглавной:
+    названия таких правил и так начинаются с «В программе»."""
+    return f"{course}: {text}" if course else text[:1].upper() + text[1:]
+
+
+def violation_title(f: Finding, *, with_course: bool = True) -> str:
+    """Заголовок нарушения: «Ошибка. Физика: не выполнено правило «…».».
+
+    Название правила в каталоге — требование («В программе установлены все универсальные
+    компетенции ФГОС»). В перечне нарушений оно идёт в кавычках после «не выполнено
+    правило»: без этого требование читается как утверждение, которое противоречит пометке
+    «ошибка». `with_course=False` — в протоколе, где нарушения уже сгруппированы по документу.
+    """
+    course = f.course if with_course else None
+    rule = located(course, f"не выполнено правило {rule_name(f.rule_title)}")
+    title = f"{SEVERITY[f.severity].capitalize()}. {rule}."
+    return title + (" Требует проверки человеком." if f.needs_human else "")
+
+
+def unchecked_line(f: Finding) -> str:
+    """Непроверенное правило: «Физика: правило «…» — нет учебного плана»."""
+    return located(f.course, f"правило {rule_name(f.rule_title)} — {f.message}")
+
+
 def order(findings: Iterable[Finding]) -> list[Finding]:
     """Ошибки раньше предупреждений; внутри — по документу, программа первой."""
     return sorted(
@@ -90,7 +121,7 @@ def protocol_docx(header: ProtocolHeader, findings: list[Finding]) -> bytes:
         doc.add_heading("Не проверено", 1)
         doc.add_paragraph("Правила, которые проверить не удалось: проверка неполная.")
         for f in order(unchecked):
-            doc.add_paragraph(f"{f.course or PROGRAM}. {f.rule_title}: {f.message}", "List Bullet")
+            doc.add_paragraph(unchecked_line(f), "List Bullet")
 
     out = io.BytesIO()
     doc.save(out)
@@ -98,11 +129,11 @@ def protocol_docx(header: ProtocolHeader, findings: list[Finding]) -> bytes:
 
 
 def _finding(doc, f: Finding) -> None:
-    mark = " — требует проверки человеком" if f.needs_human else ""
     title = doc.add_paragraph()
-    title.add_run(f"{f.rule_title} ({SEVERITY[f.severity]}){mark}").bold = True
+    title.add_run(violation_title(f, with_course=False)).bold = True
     for line in f.message.splitlines():
-        doc.add_paragraph(line.removeprefix("- "), "List Bullet")
+        if line.strip():
+            doc.add_paragraph(line.removeprefix("- "), "List Bullet")
     for e in f.evidence:
         doc.add_paragraph(f"Цитата ({e.document}): «{e.quote}»")
     for opinion in f.opinions:

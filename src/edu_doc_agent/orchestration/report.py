@@ -23,13 +23,14 @@ from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
 from edu_doc_agent.orchestration.stores import Change
 from edu_doc_agent.orchestration.structured import invoke_structured
 from edu_doc_agent.reporting.protocol import (
-    PROGRAM,
-    SEVERITY,
     ProtocolHeader,
     by_document,
     counts,
+    located,
     order,
     protocol_docx,
+    rule_name,
+    violation_title,
 )
 from edu_doc_agent.validation.findings import Finding
 
@@ -63,22 +64,24 @@ class ReporterAnswer(BaseModel):
 
 
 def _finding_lines(i: int, f: Finding) -> list[str]:
-    mark = " — требует проверки человеком" if f.needs_human else ""
-    lines = [f"{i}. {f.course or PROGRAM}. {f.rule_title} ({SEVERITY[f.severity]}){mark}"]
-    message = f.message.splitlines()
-    lines += [f"   {line}" for line in message[:MAX_MESSAGE_LINES]]
-    if len(message) > MAX_MESSAGE_LINES:
-        lines.append(f"   …и ещё строк: {len(message) - MAX_MESSAGE_LINES} (в полном протоколе)")
-    for e in f.evidence[:MAX_QUOTES]:
-        lines.append(f"   Цитата ({e.document}): «{e.quote}»")
+    """Нарушение в чате: заголовок пунктом нумерованного списка, детали — вложенным списком.
+
+    Чат показывает ответ как Markdown: строки с отступом без маркера склеились бы с
+    заголовком в один абзац. Отступ вложенного списка — под текст пункта («10. » шире «1. »).
+    """
+    head = f"{i}. "
+    details = [line.removeprefix("- ") for line in f.message.splitlines() if line.strip()]
+    shown = details[:MAX_MESSAGE_LINES]
+    if len(details) > MAX_MESSAGE_LINES:
+        shown.append(f"…и ещё строк: {len(details) - MAX_MESSAGE_LINES} (в полном протоколе)")
+    shown += [f"Цитата ({e.document}): «{e.quote}»" for e in f.evidence[:MAX_QUOTES]]
     if len(f.evidence) > MAX_QUOTES:
-        lines.append(f"   …и ещё цитат: {len(f.evidence) - MAX_QUOTES}")
-    for opinion in f.opinions:
-        lines.append(f"   {opinion}")
+        shown.append(f"…и ещё цитат: {len(f.evidence) - MAX_QUOTES}")
+    shown += f.opinions
     if f.requirement:
         r = f.requirement
-        lines.append(f"   Основание: {r.clause_id} ({r.edition}): «{r.quote}»")
-    return lines
+        shown.append(f"Основание: {r.clause_id} ({r.edition}): «{r.quote}»")
+    return [head + violation_title(f)] + [" " * len(head) + f"- {line}" for line in shown]
 
 
 def verdict(summary: CheckSummary, violations: list[Finding], unchecked: list[Finding]) -> str:
@@ -93,15 +96,17 @@ def verdict(summary: CheckSummary, violations: list[Finding], unchecked: list[Fi
 def _unchecked_lines(unchecked: list[Finding]) -> list[str]:
     """Непроверенные правила по причине: «нет общей характеристики» — одной строкой со
     списком правил, а не строкой на каждое правило."""
-    by_reason: dict[tuple[str, str], list[str]] = {}
+    by_reason: dict[tuple[str | None, str], list[str]] = {}
     for f in unchecked:
-        by_reason.setdefault((f.course or PROGRAM, f.message), []).append(f.rule_title)
+        by_reason.setdefault((f.course, f.message), []).append(f.rule_title)
     lines = []
-    for (where, reason), titles in by_reason.items():
+    for (course, reason), titles in by_reason.items():
         if len(titles) == 1:
-            lines.append(f"- {where}. {titles[0]}: {reason}")
+            text = f"правило {rule_name(titles[0])} — {reason}"
         else:
-            lines.append(f"- {where}: {reason} — правил: {len(titles)} ({'; '.join(titles)})")
+            names = "; ".join(rule_name(t) for t in titles)
+            text = f"{reason} — правил: {len(titles)} ({names})"
+        lines.append(f"- {located(course, text)}")
     return lines
 
 

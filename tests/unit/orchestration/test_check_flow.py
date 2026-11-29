@@ -25,6 +25,7 @@ from edu_doc_agent.orchestration import check as check_module
 from edu_doc_agent.orchestration import make_input
 from edu_doc_agent.orchestration.check import course_matches
 from edu_doc_agent.orchestration.report import MAX_CHAT_FINDINGS, _unchecked_lines, check_report
+from edu_doc_agent.reporting.protocol import unchecked_line, violation_title
 from edu_doc_agent.validation.findings import Finding
 
 
@@ -50,7 +51,10 @@ def test_check_reports_violations_with_quote() -> None:
     assert "нарушений: 5" in reply
     assert "Итог: есть нарушения." in reply
     assert "итого (очная): 144 ч при 5 з.е., нужно 180 ч" in reply  # 1 з.е. = 36 ак. ч (СПбГУ)
-    assert "Физика. Универсальные компетенции дисциплины есть во ФГОС (ошибка)\n" in reply
+    assert (
+        "Ошибка. Физика: не выполнено правило "
+        "«Универсальные компетенции дисциплины есть во ФГОС».\n"
+    ) in reply
     assert "коды не из перечня: УК-12" in reply
     assert "коды не из перечня: ОПК-9" in reply
     assert (
@@ -232,7 +236,7 @@ def test_disagreement_needs_human(llm_rules: Path) -> None:
     (f,) = [f for f in found if f.rule_id == "cross-check-goals"]
     assert f.needs_human
     assert f.opinions == ["Агент-чекер: нарушение есть", "Агент-ревьюер: нарушения нет"]
-    assert "требует проверки человеком" in reply
+    assert "Требует проверки человеком." in reply
     assert "Чекер оставляет нарушение: нарушение есть" in models.calls("reviewer")[1][-1].content
 
 
@@ -545,13 +549,14 @@ def test_chat_shows_most_important_findings_first() -> None:
 
     reply = check_report(summary, findings, "Протокол.docx")
 
-    assert "Самые важные нарушения:\n1. Физика. Правило 10 (ошибка)" in reply  # ошибки первыми
+    # ошибки первыми
+    assert "Самые важные нарушения:\n1. Ошибка. Физика: не выполнено правило «Правило 10»." in reply
     assert f"…и ещё нарушений: {len(findings) - MAX_CHAT_FINDINGS}." in reply
-    assert "Правило 7 (предупреждение)" not in reply
+    assert "«Правило 7»" not in reply
 
     long = findings[8].model_copy(update={"message": "\n".join(f"- строка {i}" for i in range(9))})
     reply = check_report(summary, [long])
-    assert "- строка 4" in reply and "- строка 5" not in reply
+    assert "\n   - строка 4" in reply and "строка 5" not in reply  # детали — вложенным списком
     assert "…и ещё строк: 4 (в полном протоколе)" in reply
 
 
@@ -618,3 +623,85 @@ def test_program_context_names_the_document_spelling_of_a_code() -> None:
     (unit,) = [u for u in units("course", ("discipline",), program)]
 
     assert "- УНК-3 (в РПД — ПКП-УНК-03):" in program_context(unit, program)
+
+
+def test_violation_title_reads_as_broken_rule() -> None:
+    """Название правила — требование: в перечне нарушений оно в кавычках после «не выполнено
+    правило», без «Программа.» перед «В программе…» и без пометки «(ошибка)» после него."""
+    f = Finding(
+        id="f1",
+        session_id="s1",
+        run_id="r1",
+        rule_id="fgos-uk-in-program",
+        rule_title="В программе установлены все универсальные компетенции ФГОС",
+        rule_set="fgos",
+        severity="error",
+        fixable=True,
+        document_id=None,
+        course=None,
+        status="violation",
+        message="характеристика: нет УК-9",
+    )
+    assert violation_title(f) == (
+        "Ошибка. Не выполнено правило «В программе установлены все универсальные компетенции ФГОС»."
+    )
+    course = f.model_copy(
+        update={
+            "course": "Физика",
+            "severity": "warning",
+            "rule_title": "Объём Блока 2 «Практика» не менее 20 з.е.",
+            "needs_human": True,
+        }
+    )
+    assert violation_title(course) == (
+        "Предупреждение. Физика: не выполнено правило «Объём Блока 2 „Практика“ не менее 20 з.е.». "
+        "Требует проверки человеком."
+    )
+    assert violation_title(course, with_course=False).startswith("Предупреждение. Не выполнено")
+    unchecked = f.model_copy(update={"status": "not_checked", "message": "нет учебного плана"})
+    assert unchecked_line(unchecked) == (
+        "Правило «В программе установлены все универсальные компетенции ФГОС» — нет учебного плана"
+    )
+    assert _unchecked_lines([unchecked]) == [f"- {unchecked_line(unchecked)}"]
+
+
+def test_chat_details_are_nested_list_items() -> None:
+    """Чат показывает ответ как Markdown: детали нарушения — вложенный список под пунктом,
+    иначе строки склеиваются с заголовком в один абзац."""
+    summary = {
+        "rules": 12,
+        "rule_sets": [],
+        "passed": 0,
+        "finding_ids": [],
+        "missing": [],
+        "unknown_courses": [],
+        "catalog_version": "v1",
+        "editions": [],
+    }
+    findings = [
+        Finding(
+            id=f"f{i}",
+            session_id="s1",
+            run_id="r1",
+            rule_id=f"rule{i:02}",
+            rule_title=f"Правило {i:02}",
+            rule_set="cross_check",
+            severity="error",
+            fixable=False,
+            document_id=None,
+            course=None,
+            status="violation",
+            message=(
+                "- «Физика»: часы 22, в «отчёт.docx» — 62\n\n- «Химия»: з.е. 3, в «отчёт.docx» — 4"
+            ),
+        )
+        for i in range(1, 11)
+    ]
+    lines = check_report(summary, findings).splitlines()
+    first = lines.index("1. Ошибка. Не выполнено правило «Правило 01».")
+    assert lines[first + 1 : first + 3] == [
+        "   - «Физика»: часы 22, в «отчёт.docx» — 62",
+        "   - «Химия»: з.е. 3, в «отчёт.docx» — 4",
+    ]
+    tenth = lines.index("10. Ошибка. Не выполнено правило «Правило 10».")
+    assert lines[tenth + 1].startswith("    - «Физика»")  # отступ под текст пункта «10. »
