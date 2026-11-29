@@ -1,5 +1,7 @@
 """Разбор запроса и RRF (retrieval.ranking) — без базы и модели."""
 
+import itertools
+
 import pytest
 
 from edu_doc_agent.retrieval.ranking import (
@@ -125,6 +127,46 @@ def test_competencies_and_other_documents_untouched() -> None:
 def test_natural_key() -> None:
     ids = ["ст.13:ч.10", "ст.13:ч.2", "ст.13:ч.3.1", "ст.2:п.6"]
     assert sorted(ids, key=natural_key) == ["ст.2:п.6", "ст.13:ч.2", "ст.13:ч.3.1", "ст.13:ч.10"]
+
+
+# id всех видов: начинаются с числа и с буквы, с номерами, скобками, кодами, пустые
+ANY_IDS = [
+    "273-fz:ст.13:ч.10",
+    "273-fz:ст.13:ч.5",
+    "273-fz:ст.71.1:ч.6",
+    "273-fz:ст.2",
+    "273-fz:ст.2:п.9",
+    "order-245:15",
+    "order-245:17",
+    "order-245:17(1)",
+    "order-885-390:3",
+    "order-1061:02.03.02",
+    "fgos-02.03.02:1.9",
+    "fgos-02.03.02:3.2:УК-1",
+    "fgos-02.03.02:app:06.001",
+    "spbu-os:2.2.4.1",
+    "spbu-os:app:УКБ-1",
+    "ps-06.001:A/01.3",
+    "ps-06.001:general",
+    "15",
+    "ст.13",
+    "",
+]
+
+
+def test_natural_key_compares_ids_of_any_documents() -> None:
+    # закон («273-…» — с числа) и приказ («order-…» — со строки) в одной выдаче: раньше
+    # сравнение ключей падало с TypeError
+    assert sorted(["order-245:15", "273-fz:ст.13:ч.5"], key=natural_key) == [
+        "273-fz:ст.13:ч.5",
+        "order-245:15",
+    ]
+    for a, b in itertools.permutations(ANY_IDS, 2):
+        assert isinstance(natural_key(a) < natural_key(b), bool)  # любые два ключа сравнимы
+    ordered = sorted(ANY_IDS, key=natural_key)
+    assert ordered == sorted(reversed(ANY_IDS), key=natural_key)  # порядок не зависит от входа
+    assert ordered.index("order-245:17") < ordered.index("order-245:17(1)")
+    assert ordered.index("273-fz:ст.13:ч.5") < ordered.index("273-fz:ст.13:ч.10")
 
 
 def test_number_order() -> None:

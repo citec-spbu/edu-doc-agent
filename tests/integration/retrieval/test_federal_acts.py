@@ -134,6 +134,26 @@ def test_article_parts_are_found_exactly_in_number_order(tools) -> None:
     assert (point.id, point.method) == (f"{ORDER}:15", "exact")
 
 
+def test_law_and_order_references_in_one_query(tools) -> None:
+    """Регрессия: точные совпадения закона («273-fz:…») и приказа («order-245:…») в одной
+    выдаче роняли сортировку TypeError."""
+    hits = run(tools.search_federal_acts("ч. 10 ст. 13 и п. 15 приказа 245"))
+    assert [h.id for h in hits if h.method == "exact"] == [f"{LAW}:ст.13:ч.10", f"{ORDER}:15"]
+    hits = run(tools.search_all_regulations("Сравни п. 1.9 ФГОС, ч. 10 ст. 13 и п. 15 Порядка"))
+    assert [h.id for h in hits if h.method == "exact"] == [
+        f"{LAW}:ст.13:ч.10",
+        f"{FGOS}:1.9",
+        f"{ORDER}:15",
+    ]
+    hits = run(tools.search_all_regulations("ст. 13 и п. 15"))  # вся статья и пункт приказа
+    assert [h.id for h in hits if h.method == "exact"] == [
+        f"{LAW}:ст.13:ч.1",
+        f"{LAW}:ст.13:ч.2",
+        f"{LAW}:ст.13:ч.10",
+        f"{ORDER}:15",
+    ]
+
+
 def test_labor_functions_are_found_by_code(tools) -> None:
     (function, *_) = run(tools.search_prof_standards("ТФ D/03.6 профстандарта 06.001"))
     assert (function.id, function.kind, function.method) == (

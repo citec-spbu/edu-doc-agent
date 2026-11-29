@@ -123,9 +123,14 @@ def _prof_standard_codes(query: str) -> list[str]:
     return [f"{standard}:{function}" for standard in standards for function in functions]
 
 
-def natural_key(text: str) -> tuple:
-    """Ключ сортировки с числами по значению: «ст.13:ч.2» раньше «ст.13:ч.10»."""
-    return tuple(int(x) if x.isdigit() else x for x in re.findall(r"\d+|\D+", text))
+def natural_key(text: str) -> tuple[tuple[int, int | str], ...]:
+    """Ключ сортировки с числами по значению: «ст.13:ч.2» раньше «ст.13:ч.10».
+
+    Каждый кусок помечен видом — (0, число) или (1, строка), — поэтому ключи любых id
+    сравнимы: «273-fz:…» начинается с числа, «order-245:…» — со строки, и без метки
+    сортировка смешанной выдачи падала бы с TypeError. Числа идут раньше строк.
+    """
+    return tuple((0, int(x)) if x.isdigit() else (1, x) for x in re.findall(r"\d+|\D+", text))
 
 
 def rrf(
