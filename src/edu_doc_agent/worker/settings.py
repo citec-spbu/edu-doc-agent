@@ -8,13 +8,16 @@
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from typing import Any
 
 from arq import cron
 from arq.connections import RedisSettings
 
 from edu_doc_agent.config import get_settings
-from edu_doc_agent.dao import LocalFileStorage, SessionRunDAO
+from edu_doc_agent.dao import DocumentDAO, LocalFileStorage, MessageDAO, SessionRunDAO
+from edu_doc_agent.orchestration.deps import default_deps
+from edu_doc_agent.orchestration.session import postgres_graph
 from edu_doc_agent.worker.tasks import process_session_task, reconcile_stale_runs_task
 
 JOB_TIMEOUT = 600
@@ -32,19 +35,39 @@ async def startup(ctx: dict[str, Any]) -> None:
         level=current_settings.log_level,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
+    storage = LocalFileStorage(current_settings.storage_dir)
     ctx["dao"] = SessionRunDAO()
-    ctx["storage"] = LocalFileStorage(current_settings.storage_dir)
+    ctx["document_dao"] = DocumentDAO()
+    ctx["message_dao"] = MessageDAO()
+    ctx["storage"] = storage
     ctx["max_tries"] = MAX_TRIES
     ctx["heartbeat_interval"] = current_settings.run_heartbeat_interval_seconds
     ctx["stale_running_seconds"] = current_settings.run_stale_running_seconds
     ctx["stale_queued_seconds"] = current_settings.run_stale_queued_seconds
     ctx["max_reconcile_attempts"] = current_settings.run_max_reconcile_attempts
-    logger.info("Worker is starting up. Connected to Redis.")
+
+    exit_stack = AsyncExitStack()
+    ctx["exit_stack"] = exit_stack
+    try:
+        ctx["graph"] = await exit_stack.enter_async_context(
+            postgres_graph(
+                deps=lambda store: default_deps(store, storage=storage),
+                setup=True,
+            )
+        )
+    except BaseException:
+        await exit_stack.aclose()
+        raise
+
+    logger.info("Worker is starting up. Connected to Redis and LangGraph PostgreSQL store.")
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
     """Хук, который выполняется при корректном завершении процесса воркера."""
     logger.info("Worker is shutting down...")
+    exit_stack: AsyncExitStack | None = ctx.pop("exit_stack", None)
+    if exit_stack is not None:
+        await exit_stack.aclose()
 
 
 async def job_start(ctx: dict[str, Any]) -> None:
