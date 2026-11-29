@@ -5,13 +5,15 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from arq.connections import ArqRedis
+from arq.constants import default_queue_name
 from arq.jobs import Job
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
 
 from edu_doc_agent import config, main
-from edu_doc_agent.api.dependencies import get_session_run_dao
+from edu_doc_agent.api.dependencies import get_document_dao, get_session_run_dao
 from edu_doc_agent.config import Settings
+from edu_doc_agent.dao import DocumentDAO
 from edu_doc_agent.main import app
 from tests.fakes import InMemorySessionRunDAO
 
@@ -83,14 +85,26 @@ def isolated_app(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def redis_pool() -> AsyncMock:
     pool = AsyncMock(spec=ArqRedis)
+    pool.default_queue_name = default_queue_name
     # redis.close обёрнут декоратором deprecation: autospec считает его sync.
     pool.close = AsyncMock()
+    # Redis возвращает awaitable; autospec для exists создаёт обычный Mock.
+    pool.exists = AsyncMock(return_value=0)
     pool.enqueue_job.return_value = Mock(spec=Job)
     return pool
 
 
 @pytest.fixture
-def dao(monkeypatch: pytest.MonkeyPatch) -> InMemorySessionRunDAO:
+def run_document_dao(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Изолирует чтение файлов GET run от PostgreSQL в тестах с SessionRunDAO в памяти."""
+    instance = AsyncMock(spec=DocumentDAO)
+    instance.list_by_run.return_value = []
+    monkeypatch.setitem(app.dependency_overrides, get_document_dao, lambda: instance)
+    return instance
+
+
+@pytest.fixture
+def dao(monkeypatch: pytest.MonkeyPatch, run_document_dao: AsyncMock) -> InMemorySessionRunDAO:
     """Подменяет DAO и для общего client, и для самостоятельно созданных клиентов."""
     instance = InMemorySessionRunDAO()
     monkeypatch.setitem(app.dependency_overrides, get_session_run_dao, lambda: instance)

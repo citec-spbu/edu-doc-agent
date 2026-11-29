@@ -10,11 +10,12 @@ import asyncio
 import logging
 from typing import Any
 
+from arq import cron
 from arq.connections import RedisSettings
 
 from edu_doc_agent.config import get_settings
-from edu_doc_agent.dao import SessionRunDAO
-from edu_doc_agent.worker.tasks import process_session_task
+from edu_doc_agent.dao import LocalFileStorage, SessionRunDAO
+from edu_doc_agent.worker.tasks import process_session_task, reconcile_stale_runs_task
 
 JOB_TIMEOUT = 600
 MAX_TRIES = 3
@@ -25,12 +26,19 @@ settings = get_settings()
 
 async def startup(ctx: dict[str, Any]) -> None:
     """Хук, который выполняется один раз при старте процесса воркера."""
+    current_settings = get_settings()
 
     logging.basicConfig(
-        level=settings.log_level, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+        level=current_settings.log_level,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
     ctx["dao"] = SessionRunDAO()
+    ctx["storage"] = LocalFileStorage(current_settings.storage_dir)
     ctx["max_tries"] = MAX_TRIES
+    ctx["heartbeat_interval"] = current_settings.run_heartbeat_interval_seconds
+    ctx["stale_running_seconds"] = current_settings.run_stale_running_seconds
+    ctx["stale_queued_seconds"] = current_settings.run_stale_queued_seconds
+    ctx["max_reconcile_attempts"] = current_settings.run_max_reconcile_attempts
     logger.info("Worker is starting up. Connected to Redis.")
 
 
@@ -53,6 +61,10 @@ class WorkerSettings:
 
     # Функции, которые разрешено выполнять
     functions = [process_session_task]
+    cron_jobs = [
+        # Постановка при старте не является барьером перед обычными задачами.
+        cron(reconcile_stale_runs_task, second=0, run_at_startup=True, timeout=30),
+    ]
 
     on_startup = startup
     on_shutdown = shutdown

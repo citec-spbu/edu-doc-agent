@@ -21,10 +21,25 @@
   для каждой объединённой ячейки — якорь (`row`, `col` — индексы в `rows`) и размер
   (`row_span`, `col_span`). Так пустая ячейка из объединения отличима от пустого значения,
   а повтор из объединения — от настоящего дубля.
+- `Block.grid_widths` хранит ширины базовой сетки Word (`tblGrid`) в twips.
+  Вместе со `spans` они позволяют сопоставить ячейки при разных границах шапки и тела.
+  Геометрия доступна в блоках и `to_dict()`, но не в обычном Markdown.
 - Абзац — текст как есть; если он начинается с одного из символов `# * + - > | =`,
   перед ним ставится `\\`, чтобы Markdown не принял его за разметку.
 - Поля для заполнения (4 и более «_» подряд) → «…»; абзацы-линии целиком из `_ - – — . … = *`
   убираются. Остальной текст (многоточия, «----» в таблицах) не меняется.
+
+XLSX: каждый видимый лист — заголовок 1-го уровня (имя листа) и таблица по правилам выше.
+Скрытые листы, строки и столбцы, а также столбцы без единого значения пропускаются.
+Значения: формулы — результат из кэша Excel, числа без «.0», даты — `ДД.ММ.ГГГГ`.
+`Block.source_rows` и `source_columns` связывают индексы таблицы с исходными координатами
+листа (с 1), включая пропуски скрытых и пустых областей. `ParsedDocument.warnings`
+диагностирует формулы без кэшированного значения и с ошибкой; формулы не вычисляются.
+
+PDF (только с текстовым слоем): абзацы и заголовки восстанавливаются по вёрстке, таблицы —
+по рамкам (продолжение у границы страниц с теми же столбцами приклеивается), колонтитулы,
+номера страниц и сноски убираются. Номер в начале абзаца остаётся частью текста. Подробности
+и ограничения — в `parsing/pdf_parser.py`.
 """
 
 from abc import ABC, abstractmethod
@@ -61,6 +76,9 @@ class Block:
     number: str = ""  # нумерация
     rows: list[list[str]] = field(default_factory=list)  # таблица
     spans: list[CellSpan] = field(default_factory=list)  # таблица: объединенные ячейки
+    grid_widths: list[int] = field(default_factory=list)  # ширины tblGrid в twips (1/1440 дюйма)
+    source_rows: list[int] = field(default_factory=list)  # XLSX: исходные строки листа, с 1
+    source_columns: list[int] = field(default_factory=list)  # XLSX: исходные столбцы, с 1
 
     def to_markdown(self) -> str:
         if self.kind == BlockKind.HEADING:
@@ -87,6 +105,7 @@ def _md_row(cells: list[str]) -> str:
 class ParsedDocument:
     source: str
     blocks: list[Block] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def tables(self) -> list[Block]:

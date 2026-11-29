@@ -57,12 +57,48 @@ make run-ui      # UI: http://localhost:8501
 Проверка постановки задачи:
 
 ```bash
-curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process
+curl -i -X POST http://localhost:8000/api/v1/sessions/local-demo/process \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Проверь документы"}'
 ```
 
+Поле `message` обязательно: отсутствующее тело/поле, пустая или пробельная строка,
+NUL и недопустимый `action` дают `422` без создания Run/Message и постановки в очередь.
+Краевые пробелы сообщения удаляются. Опциональный `action` принимает `"check"`,
+`"generate"`, `"qa"` или `null`; без поля сохраняется `null`.
+Run и исходное сообщение пользователя фиксируются одной транзакцией до enqueue.
 Ожидается `202 Accepted` с `run_id`, `session_id` и `status: queued`.
 В терминале worker должно появиться сообщение о завершении с тем же `run_id`.
-Сейчас выполняется задача-заглушка; это проверка связки API → Redis → worker.
+Сейчас выполняется задача-заглушка; это проверка
+связки API → Redis → worker.
+
+Пока run активен, повторный POST той же сессии возвращает `409`. Статус доступен
+через `GET /api/v1/sessions/{session_id}/runs/{run_id}` из PostgreSQL без Redis.
+`question` заполнен при `waiting_for_input`, `reply` — последний ответ assistant
+при `completed`, `error_message` — безопасная сохранённая ошибка при `failed`;
+в остальных статусах эти поля равны `null`. `files` содержит доступные выходные
+документы этого run независимо от статуса, в том числе после ошибки или отмены.
+Список `/api/v1/sessions/{session_id}/documents` включает `kind`, `run_id` и
+`derived_from`. Выходные Markdown/JSON и исправленные DOCX скачиваются через
+`GET .../documents/{doc_id}`; DELETE разрешён без активного run. Удаляемые
+результаты скрыты и из списка, и из `files`. Для возобновления отправьте
+`{"question_id": "<UUID из question.question_id>", "answer": "…"}` в
+`POST /api/v1/sessions/{session_id}/runs/{run_id}/reply`. Ответ относится именно
+к указанному вопросу. Ожидающий или стоящий в очереди запуск отменяется через
+`POST /api/v1/sessions/{session_id}/runs/{run_id}/cancel`. Сейчас worker
+использует заглушку бизнес-логики. Подключение LangGraph запланировано отдельно.
+
+Удаление исходного документа обнуляет публичный `derived_from` у результата.
+Повтор регистрации результата с первоначальным `derived_from` остаётся
+идемпотентным и сохраняет публичную связь равной `null`; подмена исходника
+при повторе не разрешается.
+
+После терминального статуса новый POST получает `202` с другим `run_id`.
+Heartbeat и Reconciler восстанавливают зависшие `running` и потерянные `queued`
+по настройкам `RUN_HEARTBEAT_INTERVAL_SECONDS`, `RUN_STALE_RUNNING_SECONDS`,
+`RUN_STALE_QUEUED_SECONDS` и `RUN_MAX_RECONCILE_ATTEMPTS` из [.env.example](.env.example).
+Контракты владения, доставки и границы восстановления описаны в
+[архитектуре backend](docs/backend-architecture.md#асинхронная-обработка-документов-api-arq).
 
 Чтобы завершить локальный запуск, остановите API, worker и UI через `Ctrl+C`,
 затем выполните `docker compose stop db redis`.
@@ -76,6 +112,13 @@ make migrate-docker && make up
 `make migrate-docker` дожидается готовности PostgreSQL и запускает Alembic
 в одноразовом контейнере из образа API с настройками БД из Compose.
 Выполняйте эту команду перед запуском стека после добавления новых миграций.
+
+Обновление формата очереди выполняется с остановкой сервиса. Остановите API и
+**все** воркеры (`docker compose stop api worker`), примените миграции новой версии
+при их наличии (`make migrate-docker`), затем запустите обновлённые сервисы (`make up`).
+Предыдущая версия worker отвергает аргументы `is_resume` и `resume_seq`, которые
+новый Reconciler передаёт и при восстановлении обычной задачи. Reconciler
+включается при запуске worker, поэтому все потребители обновляются одновременно.
 
 Задавайте `POSTGRES_PASSWORD` в исходном виде. Локальные команды по умолчанию
 подключаются к `localhost:5432` и учитывают явно заданный `DATABASE_URL`.
@@ -102,6 +145,11 @@ export POSTGRES_PASSWORD='synthetic@pass%40${NAME}'
 
 В этом режиме API и worker используют `redis://redis:6379/0`, заданный в
 [compose.yaml](compose.yaml); публиковать Redis на localhost не требуется.
+
+Локальные API и worker берут корневой каталог файлового хранилища из
+`STORAGE_DIR`. По умолчанию это `./storage` относительно рабочего каталога.
+В Compose оба контейнера используют `STORAGE_DIR=/app/storage` и общий bind
+mount `./storage:/app/storage`.
 
 ## Команды
 См. `make help`. Основное: `make test`, `make lint`, `make fmt`, `make up-db`, `make run-api`, `make run-ui`, `make up`.

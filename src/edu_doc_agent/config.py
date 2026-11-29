@@ -4,9 +4,14 @@ from functools import lru_cache
 from pathlib import Path
 
 from arq.connections import RedisSettings
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
+
+DEFAULT_MAX_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+# Ограничиваем пороги годом: вычитание из текущего timestamp должно быть
+# безопасно и для PostgreSQL, а не только для Python timedelta.
+MAX_RUN_STALE_SECONDS = 365 * 24 * 60 * 60
 
 
 class Settings(BaseSettings):
@@ -53,6 +58,16 @@ class Settings(BaseSettings):
     # --- Очередь (Redis / ARQ) ---
     redis_url: str = "redis://localhost:6379/0"
 
+    # --- Heartbeat и Reconciler ---
+    run_heartbeat_interval_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    run_stale_running_seconds: float = Field(
+        default=120.0, gt=0, le=MAX_RUN_STALE_SECONDS, allow_inf_nan=False
+    )
+    run_stale_queued_seconds: float = Field(
+        default=120.0, gt=0, le=MAX_RUN_STALE_SECONDS, allow_inf_nan=False
+    )
+    run_max_reconcile_attempts: int = Field(default=3, ge=1)
+
     @property
     def arq_redis_settings(self) -> RedisSettings:
         """Настройки подключения для воркера ARQ."""
@@ -63,6 +78,10 @@ class Settings(BaseSettings):
     # В git документы не попадают (см. data/README.md).
     data_dir: Path | None = None
 
+    # --- Хранилище файлов ---
+    storage_dir: Path = Path("storage")
+    max_upload_file_bytes: int = Field(default=DEFAULT_MAX_UPLOAD_FILE_BYTES, gt=0)
+
     # --- LLM ---
     llm_provider: str | None = None
     llm_api_key: str | None = None
@@ -71,7 +90,9 @@ class Settings(BaseSettings):
     llm_rpm: int | None = Field(
         default=None, gt=0
     )  # лимит запросов в минуту у ключа; None — без ограничения
+    # Эмбеддинги для RAG (ADR-0005): Ollama, по умолчанию http://localhost:11434 и bge-m3
     embedding_model: str | None = None
+    embedding_base_url: str | None = None
 
     @field_validator("data_dir", "llm_rpm", mode="before")
     @classmethod
@@ -81,6 +102,30 @@ class Settings(BaseSettings):
         if value == "":
             return None
         return value
+
+    @field_validator("storage_dir", mode="before")
+    @classmethod
+    def _default_storage_dir_if_empty(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return Path("storage")
+        return value
+
+    @field_validator("max_upload_file_bytes", mode="before")
+    @classmethod
+    def _default_max_upload_bytes_if_empty(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return DEFAULT_MAX_UPLOAD_FILE_BYTES
+        return value
+
+    @model_validator(mode="after")
+    def _validate_heartbeat_vs_stale_running(self) -> "Settings":
+        min_stale = 2 * self.run_heartbeat_interval_seconds
+        if self.run_stale_running_seconds < min_stale:
+            raise ValueError(
+                "RUN_STALE_RUNNING_SECONDS must be at least 2x "
+                f"RUN_HEARTBEAT_INTERVAL_SECONDS ({min_stale:g}s)"
+            )
+        return self
 
 
 @lru_cache

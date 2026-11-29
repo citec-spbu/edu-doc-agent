@@ -25,7 +25,7 @@ from edu_doc_agent.llm import LLMClient
 
 _FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "fixtures"
 DEFAULT_GOLD = _FIXTURES / "llm_gold.json"  # на ней настраивались промпты
-HOLDOUT = _FIXTURES / "llm_holdout.json"  # вторая порция: по ней уже правили промпты и правила
+REGRESSION = _FIXTURES / "llm_regression.json"  # бывший holdout: использован для настройки
 BLIND = _FIXTURES / "llm_blind.json"  # третья порция: размечена до запуска, не настраивается
 BLIND2 = (
     _FIXTURES / "llm_blind2.json"
@@ -82,13 +82,43 @@ def _words(stem: str) -> set[str]:
     return {w for w in stem.split() if w not in _STOP}
 
 
-_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
+def _meaning_signature(text: str) -> tuple[tuple[tuple[str, ...], ...], bool]:
+    """Сохраняет предикаты и границы; независимые пороги с «и» допускают перестановку."""
+    text = normalize(text)
+    for pattern, operator in (
+        (r"!=|≠", "≠"),
+        (r"==", "="),
+        (r"\bне\s+(?:менее|меньше)\b|>=|≥", "≥"),
+        (r"\bне\s+(?:более|больше)\b|<=|≤", "≤"),
+        (r"\b(?:менее|меньше)\b|<", "<"),
+        (r"\b(?:более|больше)\b|>", ">"),
+    ):
+        text = re.sub(pattern, f" {operator} ", text)
+    sensitive = bool(re.search(r"[\d≥≤<>=≠]|\b(?:не|нет|нельзя|невозможно|запрещено)\b", text))
+    tokens = re.findall(r"[+-]?\d+(?:[.,]\d+)?|[^\W\d_]+|[≥≤<>=≠%]", text)
+    signature = tuple(t.replace(",", ".") if re.search(r"\d", t) else t[:5] for t in tokens)
+    # Переставлять можно целые независимые пороги, сохраняя число, знак и работу
+    # внутри каждого условия. Смешанную логику и условия без явного знака не упрощаем.
+    clauses = re.split(r"\bи\b", text)
+    if len(clauses) > 1 and not re.search(
+        r"[()]|\b(?:или|либо|если|то|когда|после|перед|затем|сначала)\b", text
+    ):
+        parts = [_meaning_signature(clause)[0][0] for clause in clauses]
+        if all(
+            any(t in {"≥", "≤", "<", ">", "=", "≠"} for t in part)
+            and any(re.search(r"\d", t) for t in part)
+            for part in parts
+        ):
+            return tuple(sorted(parts)), sensitive
+    return (signature,), sensitive
 
 
 def _same_meaning(a: str, b: str) -> bool:
-    """Условие/следствие свободным текстом: те же числа и от половины общих слов (по основам)."""
-    if set(_NUMBER_RE.findall(normalize(a))) != set(_NUMBER_RE.findall(normalize(b))):
-        return False
+    """Сохраняет связь порогов/отрицаний с предикатами, иначе сравнивает слова."""
+    signature_a, sensitive_a = _meaning_signature(a)
+    signature_b, sensitive_b = _meaning_signature(b)
+    if sensitive_a or sensitive_b:
+        return bool(signature_a[0]) and signature_a == signature_b
     wa, wb = _words(_stem(a)), _words(_stem(b))
     return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5
 
@@ -172,7 +202,15 @@ def score_case(task: str, predicted: dict, expected: dict) -> Score:
     unmatched = [k for k in pred if k not in {p for p, _ in pairs}]
     if task == "grading_rules":
         # правило, вырезанное из предложения эталона, — тот же факт в более мелком виде, не ложный
-        unmatched = [k for k in unmatched if not any(k[0] in g[0] for g in gold)]
+        unmatched = [
+            k
+            for k in unmatched
+            if not any(
+                k[0] in g[0]
+                and all(_same_meaning(pred[k][attr], gold[g][attr]) for attr in _ATTRS[task])
+                for g in gold
+            )
+        ]
     score = Score(
         tp=len({g for _, g in pairs}),
         fp=len(unmatched),

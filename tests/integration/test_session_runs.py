@@ -3,25 +3,275 @@
 import asyncio
 import importlib
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import httpx
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from edu_doc_agent.api import router
-from edu_doc_agent.api.dependencies import get_arq_pool, get_session_run_dao
-from edu_doc_agent.dao import Run, Session, SessionRunDAO
+from edu_doc_agent.api.dependencies import (
+    get_arq_pool,
+    get_document_dao,
+    get_message_dao,
+    get_session_run_dao,
+)
+from edu_doc_agent.config import MAX_RUN_STALE_SECONDS, Settings
+from edu_doc_agent.dao import (
+    Document,
+    DocumentDAO,
+    Message,
+    MessageDAO,
+    Run,
+    Session,
+    SessionRunDAO,
+)
 from edu_doc_agent.main import app
+from edu_doc_agent.worker.outcomes import OutputFileSpec
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
 
 pytestmark = pytest.mark.integration
 ALL_STATUSES = (*ACTIVE_STATUSES, *TERMINAL_STATUSES)
+_PROCESS_PAYLOAD = {"message": "Проверь документы"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {},
+        {"action": "check"},
+        {"message": ""},
+        {"message": " \t\n"},
+        {"message": "a\x00b"},
+        {"message": "Проверить", "action": "resume"},
+    ],
+)
+def test_invalid_process_has_no_persistent_or_queue_effects(
+    runs_api, run_sessions, redis_pool, payload
+) -> None:
+    async def scenario() -> None:
+        async with runs_api as client:
+            response = await client.post("/api/v1/sessions/invalid/process", json=payload)
+        assert response.status_code == 422
+        assert await counts(run_sessions) == (0, 0)
+        async with run_sessions() as db:
+            assert await db.scalar(select(func.count()).select_from(Message)) == 0
+        redis_pool.enqueue_job.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_process_transaction_failure_rolls_back_initial_message(
+    runs_api, run_sessions, redis_pool, monkeypatch
+) -> None:
+    flushed = []
+
+    class FailAfterMessageFlush(AsyncSession):
+        async def commit(self):
+            await self.flush()
+            # Все три INSERT выполнены в PostgreSQL, но ещё не зафиксированы.
+            assert await self.scalar(select(func.count()).select_from(Message)) == 1
+            assert await self.scalar(select(func.count()).select_from(Run)) == 1
+            flushed.append(True)
+            raise RuntimeError("synthetic failure before COMMIT")
+
+    failing_sessions = async_sessionmaker(
+        run_sessions.kw["bind"], class_=FailAfterMessageFlush, expire_on_commit=False
+    )
+    monkeypatch.setitem(
+        app.dependency_overrides, get_session_run_dao, lambda: SessionRunDAO(failing_sessions)
+    )
+
+    async def scenario() -> None:
+        with pytest.raises(RuntimeError, match="synthetic failure before COMMIT"):
+            async with runs_api as client:
+                await client.post("/api/v1/sessions/rollback/process", json=_PROCESS_PAYLOAD)
+        assert flushed == [True]
+        assert await counts(run_sessions) == (0, 0)
+        async with run_sessions() as db:
+            assert await db.scalar(select(func.count()).select_from(Message)) == 0
+        redis_pool.enqueue_job.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", ALL_STATUSES)
+def test_get_run_returns_concrete_status_scoped_results(
+    runs_api, run_dao, run_sessions, redis_pool, status
+) -> None:
+    question = {
+        "type": "confirmation",
+        "question": "Применить исправление?",
+        "options": ["Применить", "Отклонить"],
+        "change_id": "synthetic-change-1",
+    }
+    safe_error = "Не удалось обработать документы. Повторите попытку позже."
+
+    async def scenario() -> None:
+        previous = await seed_run(run_sessions, run_dao, "completed", "results")
+        foreign = await seed_run(run_sessions, run_dao, "completed", "foreign")
+        run = await seed_run(run_sessions, run_dao, status, "results")
+        output_id = uuid4()
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(pending_question=question, error_message=safe_error)
+            )
+            db.add_all(
+                [
+                    Message(
+                        session_id="results",
+                        run_id=run.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Предварительный ответ",
+                    ),
+                    Message(
+                        session_id="results",
+                        run_id=run.id,
+                        role="assistant",
+                        sequence=1,
+                        content="Проверка завершена: найдено два замечания.",
+                    ),
+                    Message(
+                        session_id="results",
+                        run_id=previous.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Ответ другого запуска",
+                    ),
+                    Message(
+                        session_id="foreign",
+                        run_id=foreign.id,
+                        role="assistant",
+                        sequence=0,
+                        content="Ответ другой сессии",
+                    ),
+                ]
+            )
+            for doc_id, session_id, run_id, kind, pending in [
+                (output_id, "results", run.id, "check_protocol", False),
+                (uuid4(), "results", run.id, "corrected_document", True),
+                # Тот же run: исключение входного файла проверяет именно фильтр kind.
+                (uuid4(), "results", run.id, "input", False),
+                (uuid4(), "results", previous.id, "check_protocol", False),
+                (uuid4(), "foreign", foreign.id, "check_protocol", False),
+            ]:
+                db.add(
+                    Document(
+                        id=doc_id,
+                        session_id=session_id,
+                        run_id=run_id,
+                        kind=kind,
+                        deletion_pending=pending,
+                        filename="protocol.md",
+                        content_type="text/markdown",
+                        size_bytes=12,
+                        storage_key=f"synthetic/{doc_id}",
+                    )
+                )
+            await db.commit()
+            stored_output = await db.get(Document, output_id)
+            output_created_at = stored_output.created_at
+        async with runs_api as client:
+            response = await client.get(f"/api/v1/sessions/results/runs/{run.id}")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if status == "waiting_for_input":
+            assert body["question"] == {
+                **question,
+                "question_id": str(uuid5(run.id, str(run.resume_seq))),
+            }
+        else:
+            assert body["question"] is None
+        assert body["reply"] == (
+            "Проверка завершена: найдено два замечания." if status == "completed" else None
+        )
+        assert body["error_message"] == (safe_error if status == "failed" else None)
+        assert len(body["files"]) == 1
+        item = body["files"][0]
+        assert datetime.fromisoformat(item.pop("created_at")) == output_created_at
+        assert item == {
+            "id": str(output_id),
+            "session_id": "results",
+            "run_id": str(run.id),
+            "kind": "check_protocol",
+            "filename": "protocol.md",
+            "content_type": "text/markdown",
+            "size_bytes": 12,
+            "doc_type": None,
+            "derived_from": None,
+        }
+        assert not redis_pool.mock_calls
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+def test_get_keeps_existing_artifacts_after_failure_or_cancellation(
+    runs_api, run_dao, run_sessions, redis_pool, terminal_status
+) -> None:
+    async def scenario() -> None:
+        run = await seed_run(run_sessions, run_dao, "waiting_for_input", "retained-artifact")
+        output_id = uuid4()
+        safe_error = "Не удалось обработать документы. Повторите попытку позже."
+        async with run_sessions() as db:
+            document = Document(
+                id=output_id,
+                session_id=run.session_id,
+                run_id=run.id,
+                kind="check_protocol",
+                filename="retained-protocol.md",
+                content_type="text/markdown",
+                size_bytes=32,
+                storage_key=f"synthetic/{output_id}",
+            )
+            db.add(document)
+            await db.commit()
+            created_at = document.created_at
+        url = f"/api/v1/sessions/{run.session_id}/runs/{run.id}"
+        async with runs_api as client:
+            before = await client.get(url)
+            assert before.status_code == 200
+            assert before.json()["status"] == "waiting_for_input"
+            async with run_sessions() as db:
+                await db.execute(
+                    update(Run)
+                    .where(Run.id == run.id)
+                    .values(status=terminal_status, error_message=safe_error)
+                )
+                await db.commit()
+            after = await client.get(url)
+        assert after.status_code == 200
+        body = after.json()
+        assert body["status"] == terminal_status
+        assert body["question"] is None and body["reply"] is None
+        assert body["error_message"] == (safe_error if terminal_status == "failed" else None)
+        assert body["files"] == before.json()["files"]
+        assert len(body["files"]) == 1
+        item = body["files"][0]
+        assert datetime.fromisoformat(item.pop("created_at")) == created_at
+        assert item == {
+            "id": str(output_id),
+            "session_id": "retained-artifact",
+            "run_id": str(run.id),
+            "kind": "check_protocol",
+            "filename": "retained-protocol.md",
+            "content_type": "text/markdown",
+            "size_bytes": 32,
+            "doc_type": None,
+            "derived_from": None,
+        }
+        assert not redis_pool.mock_calls
+
+    asyncio.run(scenario())
 
 
 @pytest.fixture
@@ -41,10 +291,15 @@ def run_dao(run_sessions: async_sessionmaker[AsyncSession]) -> SessionRunDAO:
 @pytest.fixture
 def runs_api(
     run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
     redis_pool: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> httpx.AsyncClient:
+    message_dao = MessageDAO(run_sessions)
+    document_dao = DocumentDAO(run_sessions)
+    monkeypatch.setitem(app.dependency_overrides, get_message_dao, lambda: message_dao)
+    monkeypatch.setitem(app.dependency_overrides, get_document_dao, lambda: document_dao)
     monkeypatch.setitem(app.dependency_overrides, get_session_run_dao, lambda: run_dao)
     app.state.redis_pool = redis_pool
     return httpx.AsyncClient(
@@ -84,10 +339,252 @@ async def counts(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
         )
 
 
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_maintenance_preserves_status_updated_at_through_http(
+    runs_api: httpx.AsyncClient,
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    status: str,
+) -> None:
+    async def scenario() -> None:
+        run = await seed_run(run_sessions, run_dao, status)
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(updated_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        url = f"/api/v1/sessions/{run.session_id}/runs/{run.id}"
+        async with runs_api as client:
+            before = (await client.get(url)).json()
+            if status == "running":
+                assert await run_dao.touch_heartbeat(run.id, expected_reconcile_attempts=0)
+                stored = await read_run(run_sessions, run.id)
+                assert stored.last_heartbeat_at > run.updated_at
+            else:
+                assert await run_dao.mark_queued_run_checked(run.id, expected_reconcile_attempts=0)
+                assert (await client.get(url)).json() == before
+                assert await run_dao.list_stale_queued_runs(stale_queued_seconds=120) == []
+                assert await run_dao.bump_stale_queued_run(run.id, expected_reconcile_attempts=0)
+                assert await run_dao.confirm_reconcile_enqueue(
+                    run.id, expected_reconcile_attempts=1
+                )
+                stored = await read_run(run_sessions, run.id)
+                assert stored.last_queue_check_at is not None
+            assert (await client.get(url)).json() == before
+
+    asyncio.run(scenario())
+
+
+def test_late_http_compensation_preserves_a_delivered_recovery(
+    runs_api: httpx.AsyncClient,
+    run_dao: SessionRunDAO,
+    redis_pool: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        compensation_started, compensation_release = asyncio.Event(), asyncio.Event()
+        compensate = run_dao.mark_failed_if_queued
+
+        async def delayed_compensation(run_id, *args, **kwargs):
+            compensation_started.set()
+            await compensation_release.wait()
+            return await compensate(run_id, *args, **kwargs)
+
+        monkeypatch.setattr(run_dao, "mark_failed_if_queued", delayed_compensation)
+        redis_pool.enqueue_job.side_effect = RedisConnectionError("synthetic outage")
+        async with runs_api as client:
+            request = asyncio.create_task(
+                client.post("/api/v1/sessions/late-compensation/process", json=_PROCESS_PAYLOAD)
+            )
+            try:
+                await compensation_started.wait()
+                run_id = UUID(redis_pool.enqueue_job.await_args.kwargs["run_id"])
+                assert await run_dao.bump_stale_queued_run(run_id, expected_reconcile_attempts=0)
+                assert await run_dao.confirm_reconcile_enqueue(
+                    run_id, expected_reconcile_attempts=1
+                )
+            finally:
+                compensation_release.set()
+            assert (await request).status_code == 503
+            stored = await run_dao.get_run("late-compensation", run_id)
+            assert (stored.status, stored.reconcile_attempts, stored.reconcile_pending) == (
+                "queued",
+                1,
+                False,
+            )
+            assert await run_dao.claim_run_for_execution(run_id, expected_reconcile_attempts=1) == 1
+            assert await run_dao.mark_run_completed(run_id, expected_reconcile_attempts=1)
+            assert (await client.get(f"/api/v1/sessions/late-compensation/runs/{run_id}")).json()[
+                "status"
+            ] == "completed"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_completed_run_is_visible_before_heartbeat_cleanup_and_cannot_be_recovered(
+    runs_api: httpx.AsyncClient,
+    run_dao: SessionRunDAO,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = importlib.import_module("edu_doc_agent.worker.runner")
+
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("completed-before-cleanup")
+        started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        effects = []
+        runner = module.SessionRunner(run_dao, heartbeat_interval=0.01, lease_timeout=0.6)
+
+        async def heartbeat(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await module._finish_status_update(release.wait())
+
+        async def logic(session_id):
+            await started.wait()
+            effects.append(session_id)
+
+        monkeypatch.setattr(runner, "_heartbeat_loop", heartbeat)
+        task = asyncio.create_task(runner.execute(run.session_id, run.id, logic))
+        try:
+            await cleaning.wait()
+            async with runs_api as client:
+                url = f"/api/v1/sessions/{run.session_id}/runs/{run.id}"
+                response = await client.get(url)
+                assert response.status_code == 200 and response.json()["status"] == "completed"
+                await asyncio.sleep(0.65)
+                assert not task.done()
+                assert (
+                    await run_dao.requeue_stale_running_runs(
+                        stale_running_seconds=0, max_reconcile_attempts=3
+                    )
+                    == []
+                )
+        finally:
+            release.set()
+            result = await task
+        assert result["status"] == "completed"
+        assert (await runner.execute(run.session_id, run.id, logic))["status"] == "skipped"
+        assert effects == [run.session_id]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_lease_timer_cancels_business_while_sqlalchemy_cleanup_is_pending(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = importlib.import_module("edu_doc_agent.worker.runner")
+
+    async def scenario() -> None:
+        run = await seed_run(run_sessions, run_dao)
+        cleanup_started, cleanup_release, stopped = (
+            asyncio.Event(),
+            asyncio.Event(),
+            asyncio.Event(),
+        )
+        effects = []
+
+        async def slow_heartbeat(*args, **kwargs):
+            async with run_sessions() as db:
+                try:
+                    await db.execute(text("SELECT pg_sleep(10)"))
+                    return False
+                finally:
+                    cleanup_started.set()
+                    await runner._finish_status_update(cleanup_release.wait())
+
+        monkeypatch.setattr(run_dao, "touch_heartbeat", slow_heartbeat)
+
+        async def logic(session_id):
+            try:
+                await asyncio.sleep(0.18)
+                effects.append("business effect after lease expiry")
+            finally:
+                stopped.set()
+
+        task = asyncio.create_task(
+            runner.SessionRunner(run_dao, heartbeat_interval=0.01, lease_timeout=0.08).execute(
+                run.session_id, run.id, logic
+            )
+        )
+        try:
+            await cleanup_started.wait()
+            await asyncio.sleep(0.20)
+            assert stopped.is_set() and effects == []
+            assert not task.done()
+        finally:
+            cleanup_release.set()
+            result = await task
+        assert result["status"] == "conflict"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+@pytest.mark.parametrize("extra_days", [-1, 1])
+def test_reconcile_maximum_stale_threshold_is_safe_in_postgres(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    extra_days: int,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        run_stale_running_seconds=MAX_RUN_STALE_SECONDS,
+        run_stale_queued_seconds=MAX_RUN_STALE_SECONDS,
+    )
+
+    async def scenario() -> None:
+        recoverable = await seed_run(run_sessions, run_dao, "running", "recoverable")
+        exhausted = await seed_run(run_sessions, run_dao, "running", "exhausted")
+        queued = await seed_run(run_sessions, run_dao, "queued", "queued")
+        age = timedelta(seconds=MAX_RUN_STALE_SECONDS, days=extra_days)
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id.in_([recoverable.id, exhausted.id, queued.id]))
+                .values(
+                    updated_at=func.clock_timestamp() - age,
+                    last_heartbeat_at=func.clock_timestamp() - age,
+                )
+            )
+            await db.execute(
+                update(Run)
+                .where(Run.id == exhausted.id)
+                .values(reconcile_attempts=settings.run_max_reconcile_attempts)
+            )
+            await db.commit()
+
+        queued_runs = await run_dao.list_stale_queued_runs(
+            stale_queued_seconds=settings.run_stale_queued_seconds,
+        )
+        failed_ids = await run_dao.fail_exhausted_stale_running_runs(
+            stale_running_seconds=settings.run_stale_running_seconds,
+            max_reconcile_attempts=settings.run_max_reconcile_attempts,
+        )
+        recovered_runs = await run_dao.requeue_stale_running_runs(
+            stale_running_seconds=settings.run_stale_running_seconds,
+            max_reconcile_attempts=settings.run_max_reconcile_attempts,
+        )
+        assert [run.run_id for run in queued_runs] == ([queued.id] if extra_days > 0 else [])
+        assert failed_ids == ([exhausted.id] if extra_days > 0 else [])
+        assert [run.run_id for run in recovered_runs] == (
+            [recoverable.id] if extra_days > 0 else []
+        )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action", [None, "check", "generate", "qa"])
 def test_post_commits_session_and_run_before_enqueue(
     runs_api: httpx.AsyncClient,
     run_sessions: async_sessionmaker[AsyncSession],
     redis_pool: AsyncMock,
+    action: str | None,
 ) -> None:
     async def enqueue(function: str, **kwargs):
         assert function == "process_session_task"
@@ -97,13 +594,21 @@ def test_post_commits_session_and_run_before_enqueue(
             run = await db.get(Run, UUID(kwargs["run_id"]))
             assert session is not None and session.status == "active"
             assert run is not None and run.session_id == session.id and run.status == "queued"
+            assert (run.input_message, run.action) == ("Проверь документы", action)
+            messages = (await db.scalars(select(Message))).all()
+            assert [(m.session_id, m.run_id, m.role, m.sequence, m.content) for m in messages] == [
+                (session.id, run.id, "user", 0, "Проверь документы")
+            ]
         return object()
 
     redis_pool.enqueue_job.side_effect = enqueue
 
     async def scenario() -> None:
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/synthetic-session/process")
+            response = await client.post(
+                "/api/v1/sessions/synthetic-session/process",
+                json={"message": "  Проверь документы\n", "action": action},
+            )
         assert response.status_code == 202
         body = response.json()
         assert set(body) == {"run_id", "session_id", "status"}
@@ -139,8 +644,8 @@ def test_concurrent_posts_create_one_session_one_active_run_and_one_job(
         monkeypatch.setattr(run_dao, "create_queued_run", start_together)
         async with runs_api as client:
             responses = await asyncio.gather(
-                client.post("/api/v1/sessions/new-session/process"),
-                client.post("/api/v1/sessions/new-session/process"),
+                client.post("/api/v1/sessions/new-session/process", json=_PROCESS_PAYLOAD),
+                client.post("/api/v1/sessions/new-session/process", json=_PROCESS_PAYLOAD),
             )
         assert sorted(response.status_code for response in responses) == [202, 409]
         assert await counts(run_sessions) == (1, 1)
@@ -168,7 +673,9 @@ def test_post_respects_active_and_terminal_runs(
     async def scenario() -> None:
         previous = await seed_run(run_sessions, run_dao, status)
         async with runs_api as client:
-            response = await client.post(f"/api/v1/sessions/{previous.session_id}/process")
+            response = await client.post(
+                f"/api/v1/sessions/{previous.session_id}/process", json=_PROCESS_PAYLOAD
+            )
         unchanged = await read_run(run_sessions, previous.id)
         assert (unchanged.status, unchanged.updated_at) == (status, previous.updated_at)
         if status in ACTIVE_STATUSES:
@@ -196,7 +703,9 @@ def test_unrelated_integrity_error_is_not_a_409(
         previous = await seed_run(run_sessions, run_dao, "completed")
         monkeypatch.setattr(router, "uuid4", lambda: previous.id)
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/another-session/process")
+            response = await client.post(
+                "/api/v1/sessions/another-session/process", json=_PROCESS_PAYLOAD
+            )
         assert response.status_code == 500
         assert await counts(run_sessions) == (1, 1)  # Upsert Session тоже откатился.
         assert (await read_run(run_sessions, previous.id)).status == "completed"
@@ -226,9 +735,9 @@ def test_enqueue_failure_is_compensated_and_allows_a_new_run(
             if failure == "deadline":
                 await asyncio.Event().wait()
             errors = {
-                "timeout": TimeoutError("synthetic timeout"),
-                "redis": RedisConnectionError("synthetic redis failure"),
-                "internal": RuntimeError("synthetic internal failure"),
+                "timeout": TimeoutError("synthetic-private-provider-reply"),
+                "redis": RedisConnectionError("synthetic-private-provider-reply"),
+                "internal": RuntimeError("synthetic-private-provider-reply"),
             }
             if failure in errors:
                 raise errors[failure]
@@ -238,13 +747,25 @@ def test_enqueue_failure_is_compensated_and_allows_a_new_run(
             monkeypatch.setattr(router, "ENQUEUE_DEADLINE_SECONDS", 0.05)
         redis_pool.enqueue_job.side_effect = enqueue
         async with runs_api as client:
-            response = await client.post("/api/v1/sessions/failed-enqueue/process")
+            response = await client.post(
+                "/api/v1/sessions/failed-enqueue/process", json=_PROCESS_PAYLOAD
+            )
             assert response.status_code == expected_http
             redis_pool.enqueue_job.assert_awaited_once()
             run = await read_run(run_sessions, run_ids[0])
             assert run.status == "failed" and run.updated_at >= run.created_at
+            redis_calls = list(redis_pool.mock_calls)
+            status_response = await client.get(f"/api/v1/sessions/failed-enqueue/runs/{run.id}")
+            assert status_response.status_code == 200
+            assert status_response.json()["error_message"] == (
+                "Не удалось поставить задачу в очередь. Повторите попытку позже."
+            )
+            assert "synthetic-private-provider-reply" not in status_response.text
+            assert redis_pool.mock_calls == redis_calls
             redis_pool.enqueue_job.side_effect = None
-            retry = await client.post("/api/v1/sessions/failed-enqueue/process")
+            retry = await client.post(
+                "/api/v1/sessions/failed-enqueue/process", json=_PROCESS_PAYLOAD
+            )
         assert retry.status_code == 202
         assert UUID(retry.json()["run_id"]) != run.id
         assert await counts(run_sessions) == (1, 2)
@@ -289,7 +810,9 @@ def test_compensation_and_worker_preserve_the_winning_transition(
         redis_pool.enqueue_job.side_effect = lost_ack
         try:
             async with runs_api as client:
-                response = await client.post("/api/v1/sessions/race-session/process")
+                response = await client.post(
+                    "/api/v1/sessions/race-session/process", json=_PROCESS_PAYLOAD
+                )
             assert response.status_code == 503
             assert run_id is not None
             expected_status = "failed" if winner == "compensation" else winner
@@ -439,7 +962,17 @@ def test_get_returns_database_status_identifiers_and_timestamps_without_redis(
             response = await client.get(f"/api/v1/sessions/{run.session_id}/runs/{run.id}")
         assert response.status_code == 200
         body = response.json()
-        assert set(body) == {"run_id", "session_id", "status", "created_at", "updated_at"}
+        assert set(body) == {
+            "run_id",
+            "session_id",
+            "status",
+            "created_at",
+            "updated_at",
+            "question",
+            "reply",
+            "files",
+            "error_message",
+        }
         assert (UUID(body["run_id"]), body["session_id"], body["status"]) == (
             run.id,
             run.session_id,
@@ -471,3 +1004,293 @@ def test_get_returns_404_for_missing_run_or_wrong_session(
         assert not redis_pool.mock_calls
 
     asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("original_status", ["running", "queued"])
+@pytest.mark.parametrize("failure", ["redis", "timeout", "internal", "none"])
+def test_reconcile_enqueue_failure_keeps_old_worker_fenced(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    redis_pool: AsyncMock,
+    original_status: str,
+    failure: str,
+) -> None:
+    reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
+
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-session")
+        if original_status == "running":
+            assert await run_dao.claim_run_for_execution(run.id) == 0
+        async with run_sessions() as db:
+            stale = func.clock_timestamp() - timedelta(minutes=5)
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(updated_at=stale, last_heartbeat_at=stale)
+            )
+            await db.commit()
+
+        redis_pool.ping = AsyncMock()
+        redis_pool.zscore = AsyncMock(return_value=None)
+        errors = {
+            "redis": RedisConnectionError("synthetic outage"),
+            "timeout": TimeoutError("synthetic timeout"),
+            "internal": RuntimeError("synthetic enqueue failure"),
+        }
+        redis_pool.enqueue_job.side_effect = errors.get(failure)
+        redis_pool.enqueue_job.return_value = None
+        report = await reconciler_class(dao=run_dao, redis=redis_pool).reconcile()
+        recovered = await read_run(run_sessions, run.id)
+        assert (report.requeued_count, report.enqueued_count) == (1, 0)
+        assert (recovered.status, recovered.reconcile_attempts) == ("queued", 1)
+        assert recovered.reconcile_pending is True
+
+        assert not await run_dao.mark_run_failed(run.id, expected_reconcile_attempts=0)
+        assert not await run_dao.requeue_running_run(run.id, expected_reconcile_attempts=0)
+        assert await run_dao.claim_run_for_execution(run.id) is None
+        assert await run_dao.claim_run_for_execution(run.id, expected_reconcile_attempts=1) == 1
+        assert (await read_run(run_sessions, run.id)).reconcile_pending is False
+        assert not await run_dao.touch_heartbeat(run.id, expected_reconcile_attempts=0)
+        assert not await run_dao.mark_run_completed(run.id, expected_reconcile_attempts=0)
+        assert not await run_dao.mark_run_failed(run.id, expected_reconcile_attempts=0)
+        assert await run_dao.mark_run_completed(run.id, expected_reconcile_attempts=1)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+@pytest.mark.parametrize("job_generation", [0, 1])
+def test_old_arq_job_cannot_claim_a_new_generation_on_last_try(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    job_generation: int,
+) -> None:
+    tasks = importlib.import_module("edu_doc_agent.worker.tasks")
+
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-session")
+        for generation in range(2):
+            assert (
+                await run_dao.bump_stale_queued_run(run.id, expected_reconcile_attempts=generation)
+                is not None
+            )
+            assert await run_dao.confirm_reconcile_enqueue(
+                run.id, expected_reconcile_attempts=generation + 1
+            )
+
+        logic = AsyncMock(return_value=None, side_effect=asyncio.CancelledError)
+        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        payload = {"expected_reconcile_attempts": job_generation} if job_generation else {}
+        result = await tasks.process_session_task(
+            {"dao": run_dao, "job_try": 3}, run.session_id, str(run.id), **payload
+        )
+        assert result["status"] == "skipped"
+        logic.assert_not_awaited()
+        unchanged = await read_run(run_sessions, run.id)
+        assert (unchanged.status, unchanged.reconcile_attempts) == ("queued", 2)
+
+        logic.side_effect = None
+        result = await tasks.process_session_task(
+            {"dao": run_dao, "job_try": 1},
+            run.session_id,
+            str(run.id),
+            expected_reconcile_attempts=2,
+        )
+        assert result["status"] == "completed"
+        assert (await read_run(run_sessions, run.id)).status == "completed"
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_cancelled_cron_preserves_pending_delivery_without_exhausting_budget(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    redis_pool: AsyncMock,
+) -> None:
+    reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
+
+    async def scenario() -> None:
+        run = await seed_run(run_sessions, run_dao, "running")
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(last_heartbeat_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        redis_pool.ping = AsyncMock()
+        redis_pool.zscore = AsyncMock(return_value=None)
+        redis_pool.enqueue_job.side_effect = asyncio.CancelledError
+        for _ in range(3):
+            with pytest.raises(asyncio.CancelledError):
+                await reconciler_class(
+                    dao=run_dao, redis=redis_pool, stale_queued_seconds=0
+                ).reconcile()
+            stored = await read_run(run_sessions, run.id)
+            assert (stored.status, stored.reconcile_attempts, stored.reconcile_pending) == (
+                "queued",
+                1,
+                True,
+            )
+        assert redis_pool.enqueue_job.await_count == 3
+        redis_pool.enqueue_job.side_effect = None
+        report = await reconciler_class(
+            dao=run_dao, redis=redis_pool, stale_queued_seconds=0
+        ).reconcile()
+        assert report.enqueued_count == 1
+        stored = await read_run(run_sessions, run.id)
+        assert (stored.reconcile_attempts, stored.reconcile_pending) == (1, False)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_pending_last_delivery_cannot_be_failed_or_replaced(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-session")
+        async with run_sessions() as db:
+            await db.execute(update(Run).where(Run.id == run.id).values(reconcile_attempts=2))
+            await db.commit()
+        pending = await run_dao.bump_stale_queued_run(run.id, expected_reconcile_attempts=2)
+        assert pending is not None and pending.reconcile_pending
+        assert pending.reconcile_attempts == 3
+        assert not await run_dao.fail_stale_queued_run(run.id, expected_reconcile_attempts=3)
+        assert await run_dao.bump_stale_queued_run(run.id, expected_reconcile_attempts=3) is None
+        assert not await run_dao.confirm_reconcile_enqueue(run.id, expected_reconcile_attempts=2)
+        assert await run_dao.confirm_reconcile_enqueue(run.id, expected_reconcile_attempts=3)
+        assert not await run_dao.confirm_reconcile_enqueue(run.id, expected_reconcile_attempts=3)
+        assert await run_dao.fail_stale_queued_run(run.id, expected_reconcile_attempts=3)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_db_fences_worker_writes_from_previous_resume_step(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-resume", input_message="Запуск")
+        question = {"type": "clarification", "question": "Какой документ проверить?"}
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        assert await run_dao.mark_run_waiting_for_input(run.id, pending_question=question)
+        paused = await read_run(run_sessions, run.id)
+        question_id = UUID(paused.pending_question["question_id"])
+        assert await run_dao.resume_waiting_run(
+            run.session_id, run.id, question_id=question_id, answer="План"
+        )
+        assert not await run_dao.mark_failed_if_queued(run.id)
+        assert await run_dao.claim_run_for_execution(run.id) is None
+        assert await run_dao.claim_run_for_execution(run.id, expected_resume_seq=1) == 0
+        active = await read_run(run_sessions, run.id)
+        assert not await run_dao.touch_heartbeat(run.id)
+        assert not await run_dao.requeue_running_run(run.id)
+        assert not await run_dao.mark_run_failed(run.id)
+        assert not await run_dao.mark_run_waiting_for_input(run.id, pending_question=question)
+        assert not await run_dao.mark_run_completed(
+            run.id,
+            reply="Устаревший ответ",
+            files=(
+                OutputFileSpec(
+                    filename="stale.docx",
+                    content_type="application/octet-stream",
+                    size_bytes=10,
+                    storage_key="synthetic/stale.docx",
+                    kind="check_protocol",
+                ),
+            ),
+        )
+        stored = await read_run(run_sessions, run.id)
+        assert (stored.status, stored.resume_seq, stored.pending_question) == ("running", 1, None)
+        assert stored.last_heartbeat_at == active.last_heartbeat_at
+        async with run_sessions() as db:
+            assert (
+                await db.scalar(
+                    select(func.count()).select_from(Message).where(Message.role == "assistant")
+                )
+                == 0
+            )
+            assert await db.scalar(select(func.count()).select_from(Document)) == 0
+        assert await run_dao.mark_run_completed(run.id, expected_resume_seq=1)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_db_queued_reconciliation_snapshot_expires_on_same_step_requeue(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("synthetic-requeue")
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(updated_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        [candidate] = await run_dao.list_stale_queued_runs(stale_queued_seconds=120)
+        assert candidate.last_checked_at is not None
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        assert await run_dao.requeue_running_run(run.id)
+        old = {
+            "expected_reconcile_attempts": candidate.reconcile_attempts,
+            "expected_resume_seq": candidate.resume_seq,
+            "expected_last_checked_at": candidate.last_checked_at,
+        }
+        assert not await run_dao.mark_queued_run_checked(run.id, **old)
+        assert not await run_dao.fail_stale_queued_run(run.id, **old)
+        assert await run_dao.bump_stale_queued_run(run.id, **old) is None
+        assert not await run_dao.mark_failed_if_queued(run.id)
+        stored = await read_run(run_sessions, run.id)
+        assert (stored.status, stored.reconcile_attempts, stored.last_queue_check_at) == (
+            "queued",
+            0,
+            None,
+        )
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_reconciler_reaches_lost_run_after_a_full_page_of_existing_jobs(
+    run_dao: SessionRunDAO,
+    run_sessions: async_sessionmaker[AsyncSession],
+    redis_pool: AsyncMock,
+) -> None:
+    reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
+
+    async def scenario() -> None:
+        ids = [UUID(int=i + 1) for i in range(101)]
+        async with run_sessions() as db:
+            db.add_all([Session(id=f"synthetic-{i}", status="active") for i in range(101)])
+            await db.flush()
+            db.add_all(
+                [
+                    Run(id=identifier, session_id=f"synthetic-{i}", status="queued")
+                    for i, identifier in enumerate(ids)
+                ]
+            )
+            await db.flush()
+            await db.execute(
+                update(Run).values(updated_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        existing_jobs = {str(identifier) for identifier in ids[:100]}
+        redis_pool.ping = AsyncMock()
+
+        async def score(queue_name, job_id):
+            return 1 if job_id in existing_jobs else None
+
+        redis_pool.zscore = AsyncMock(side_effect=score)
+        first = await reconciler_class(
+            dao=run_dao, redis=redis_pool, stale_queued_seconds=0
+        ).reconcile()
+        assert first.enqueued_count == 0
+        second = await reconciler_class(
+            dao=run_dao, redis=redis_pool, stale_queued_seconds=0
+        ).reconcile()
+        assert second.enqueued_count == 1
+        assert redis_pool.enqueue_job.call_args.kwargs["run_id"] == str(ids[100])
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
