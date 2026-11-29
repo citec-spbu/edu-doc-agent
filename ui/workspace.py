@@ -5,25 +5,46 @@ from collections.abc import Callable, Iterable, Sequence
 if __package__:
     from .api_client import APIClient, APIError
     from .archives import ArchiveError, short_filename, unpack_zip, unsupported_warning
-    from .models import DeleteOutcome, DeleteReport, Project, RunStatus, UploadOutcome, UploadReport
+    from .models import (
+        DeleteOutcome,
+        DeleteReport,
+        Document,
+        Project,
+        RunStatus,
+        Snapshot,
+        UploadOutcome,
+        UploadReport,
+    )
 else:
     from api_client import APIClient, APIError
     from archives import ArchiveError, short_filename, unpack_zip, unsupported_warning
-    from models import DeleteOutcome, DeleteReport, Project, RunStatus, UploadOutcome, UploadReport
+    from models import (
+        DeleteOutcome,
+        DeleteReport,
+        Document,
+        Project,
+        RunStatus,
+        Snapshot,
+        UploadOutcome,
+        UploadReport,
+    )
 
 UNKNOWN_UPLOAD = (
     "Исход загрузки не подтверждён: файл мог сохраниться. Обновите список перед "
     "ручным повтором; отсутствие файла не доказывает откат операции."
 )
 UNKNOWN_RUN = (
-    "ID нового запуска неизвестен. Он мог попасть в очередь. Автоматического повтора нет. "
-    "По session_id найти активный run пока нельзя; откройте запуск по известному run_id."
+    "Исход нового запуска неизвестен. Откройте проект заново, чтобы проверить его состояние."
 )
 
 
 def refresh_documents(project: Project, api: APIClient) -> None:
+    _set_documents(project, api.documents(project.session_id))
+
+
+def _set_documents(project: Project, documents: list[Document]) -> None:
     # в панели — загруженные пользователем; протоколы и исправленные документы — в диалоге
-    project.documents = [doc for doc in api.documents(project.session_id) if doc.kind == "input"]
+    project.documents = [doc for doc in documents if doc.kind == "input"]
     project.documents_loaded = True
     visible_ids = {doc.id for doc in project.documents}
     project.selected_documents.intersection_update(visible_ids)
@@ -168,12 +189,14 @@ def start_run(project: Project, api: APIClient, message: str, action: str | None
     try:
         run = api.process(project.session_id, message, action)
     except APIError as exc:
-        project.run_uncertain = True
+        previous_run_id = project.run_id
         project.notices = [("error", f"{exc} {UNKNOWN_RUN}")]
+        load_conversation(project, api)
+        if project.run is not None and (project.active or project.run_id != previous_run_id):
+            project.notices = [("warning", f"{exc} Показан запуск, сохранённый в сессии.")]
     else:
         project.run = run
         project.run_id = run.run_id
-        project.run_uncertain = False
         project.notices.clear()
         load_conversation(project, api)
 
@@ -216,10 +239,15 @@ def load_conversation(project: Project, api: APIClient) -> None:
     except APIError as exc:
         project.notices.append(("error", f"Диалог не обновлён: {exc}"))
         return
-    if snapshot is None:  # сессии на сервере ещё нет
-        return
+    if snapshot is not None:
+        apply_snapshot(project, snapshot)
+
+
+def apply_snapshot(project: Project, snapshot: Snapshot) -> None:
+    project.apply_metadata(snapshot)
     project.messages = snapshot.messages
+    project.last_message_at = snapshot.messages[-1].created_at if snapshot.messages else None
     project.outputs = [doc for doc in snapshot.documents if doc.kind != "input"]
-    run = snapshot.active_run or snapshot.last_run
-    if run is not None:
-        project.run, project.run_id = run, run.run_id
+    _set_documents(project, snapshot.documents)
+    project.run = snapshot.active_run or snapshot.last_run
+    project.run_id = project.run.run_id if project.run else None

@@ -303,7 +303,12 @@ def test_empty_listing_snapshot_and_missing_without_redis(pg_sessions):
             }
             assert (await client.get(BASE)).json() == {
                 "items": [
-                    {**metadata("empty"), "last_run_status": None, "documents_count": 0},
+                    {
+                        **metadata("empty"),
+                        "last_run_status": None,
+                        "documents_count": 0,
+                        "last_message_at": None,
+                    },
                 ]
             }
 
@@ -431,17 +436,25 @@ def test_listing_filters_pagination_active_priority_and_document_count(pg_sessio
             **metadata("project", day=6),
             "last_run_status": "waiting_for_input",
             "documents_count": 1,
+            "last_message_at": None,
         }
         terminal = {
             **metadata("terminal", day=4),
             "last_run_status": "failed",
             "documents_count": 0,
+            "last_message_at": None,
         }
-        empty = {**metadata("empty", day=1), "last_run_status": None, "documents_count": 0}
+        empty = {
+            **metadata("empty", day=1),
+            "last_run_status": None,
+            "documents_count": 0,
+            "last_message_at": None,
+        }
         archive = {
             **metadata("archive", status="archived", day=9),
             "last_run_status": None,
             "documents_count": 0,
+            "last_message_at": None,
         }
         async with api(sessions) as client:
             assert (await client.get(BASE)).json() == {"items": [project, terminal, empty]}

@@ -3,18 +3,17 @@
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
-from uuid import uuid4
 
 import streamlit as st
 
 if __package__:
     from .api_client import APIClient, APIError
     from .archives import pack_documents, selected_download, short_filename
-    from .browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
     from .models import Document, Project, RunStatus, UploadReport, UserSubmission
     from .workspace import (
         UNKNOWN_UPLOAD,
         answer_question,
+        apply_snapshot,
         cancel_run,
         delete_document,
         delete_documents,
@@ -27,11 +26,11 @@ if __package__:
 else:
     from api_client import APIClient, APIError
     from archives import pack_documents, selected_download, short_filename
-    from browser_storage import InvalidWorkspaceIndex, encode_index, exchange, restore_index
     from models import Document, Project, RunStatus, UploadReport, UserSubmission
     from workspace import (
         UNKNOWN_UPLOAD,
         answer_question,
+        apply_snapshot,
         cancel_run,
         delete_document,
         delete_documents,
@@ -71,46 +70,22 @@ def sync_url(project: Project) -> None:
 
 
 if "projects" not in st.session_state:
-    result = exchange(api.base_url, None)
-    if result.get("loaded") is None:
-        st.caption("Восстанавливаем рабочие области из этого браузера…")
-        st.stop()
-    loaded = result["loaded"]
-    st.session_state.workspace_storage_error = bool(loaded["error"])
     try:
-        projects, selected = restore_index(
-            loaded["raw"], st.query_params.get("session_id"), st.query_params.get("run_id")
-        )
-    except InvalidWorkspaceIndex:
-        # Keep the original browser data intact for recovery.
-        st.session_state.workspace_storage_error = True
-        projects, selected = restore_index(
-            None, st.query_params.get("session_id"), st.query_params.get("run_id")
-        )
+        projects = {item.session_id: Project.from_session(item) for item in api.sessions()}
+    except APIError as exc:
+        st.error(f"Не удалось загрузить список проектов. {exc}")
+        st.button("Загрузить список снова")
+        st.stop()
+    requested = st.query_params.get("session_id")
+    if requested and requested not in projects:
+        st.warning("Проект из ссылки не найден.")
+    latest = max(projects.values(), key=lambda item: item.sidebar_order, default=None)
+    selected = requested if requested in projects else (latest.session_id if latest else None)
     st.session_state.projects = projects
     st.session_state.selected_session = selected
-    if selected is not None:
-        sync_url(projects[selected])
-    st.rerun()
-
-storage_error = st.session_state.get("workspace_storage_error", False)
-if not storage_error:
-    result = exchange(
-        api.base_url,
-        encode_index(st.session_state.projects, st.session_state.selected_session),
-    )
-    storage_error = bool(result.get("storage_error"))
-if storage_error:
-    st.warning(
-        "Не удалось восстановить или сохранить локальный список в браузере. "
-        "Изменения рабочих областей могут потеряться после обновления. "
-        "Документы в backend не затронуты; сохраните URL нужной области."
-    )
 
 projects = st.session_state.projects
 project = projects.get(st.session_state.selected_session)
-if project is not None:
-    sync_url(project)
 st.session_state.setdefault("attachments_open", False)
 
 st.html("<style>" + Path(__file__).with_name("layout.css").read_text(encoding="utf-8") + "</style>")
@@ -123,17 +98,19 @@ if st.session_state.attachments_open:
     }
     </style>""")
 
+project_error = None
 if project is not None and not project.documents_loaded:
-    load_conversation(project, api)
-    if project.run_id and project.run is None:  # запуск из URL или сохранённый в браузере
-        try:
-            refresh_run(project, api)
-        except APIError as exc:
-            st.sidebar.error(f"Статус не обновлён; последнее известное состояние сохранено. {exc}")
     try:
-        refresh_documents(project, api)
+        snapshot = api.snapshot(project.session_id)
     except APIError as exc:
-        st.sidebar.error(f"Не удалось получить документы проекта: {exc}")
+        project_error = f"Не удалось загрузить проект. {exc}"
+    else:
+        if snapshot is None:
+            project_error = "Проект больше недоступен. Обновите страницу или выберите другой."
+        else:
+            apply_snapshot(project, snapshot)
+if project is not None and project_error is None:
+    sync_url(project)
 
 
 def toggle_document_selection() -> None:
@@ -451,25 +428,30 @@ def confirm_delete(session_id: str, doc_id: str, filename: str) -> None:
 def edit_project(session_id: str) -> None:
     edited_project = projects[session_id]
     with st.form(f"edit_project_{session_id}"):
-        edited_name = st.text_input("Название проекта", value=edited_project.name)
+        edited_name = st.text_input("Название проекта", value=edited_project.name, max_chars=255)
         edited_description = st.text_area(
             "Описание проекта", value=edited_project.description, height=80
         )
-        st.caption("Название и описание сохраняются только в этом браузере.")
         saved = st.form_submit_button("Сохранить")
     if saved:
         if edited_name.strip():
-            edited_project.name = edited_name.strip()
-            edited_project.description = edited_description.strip()
-            close_project_editor()
-            st.rerun()
+            try:
+                updated = api.update_session(
+                    session_id, edited_name.strip(), edited_description.strip()
+                )
+            except APIError as exc:
+                st.error(f"Не удалось подтвердить сохранение проекта. {exc}")
+            else:
+                edited_project.apply_metadata(updated)
+                close_project_editor()
+                st.rerun()
         else:
             st.warning("Введите название проекта.")
 
 
 with st.sidebar:
     st.title("Проекты")
-    for item in list(projects.values()):
+    for item in sorted(projects.values(), key=lambda item: item.sidebar_order, reverse=True):
         active_prefix = "active_" if item.session_id == st.session_state.selected_session else ""
         with st.container(key=f"project_row_{active_prefix}{item.session_id}"):
             name_column, edit_column = st.columns([7, 1], vertical_alignment="center", gap="small")
@@ -479,6 +461,7 @@ with st.sidebar:
                 type="tertiary",
                 width="stretch",
             ):
+                item.documents_loaded = False
                 select(item)
                 st.rerun()
             if edit_column.button(
@@ -490,18 +473,29 @@ with st.sidebar:
                 st.session_state.editing_project = item.session_id
     with st.expander("＋ Новый проект"):
         with st.form("create-project", clear_on_submit=True):
-            name = st.text_input("Название ОП", placeholder="Например, Математика 2026")
+            name = st.text_input(
+                "Название ОП",
+                placeholder="Например, Математика 2026",
+                max_chars=255,
+            )
             description = st.text_area("Описание", height=80)
             submitted = st.form_submit_button("Создать", type="primary", use_container_width=True)
         if submitted:
             if name.strip():
-                session_id = str(uuid4())
-                projects[session_id] = Project(session_id, name.strip(), description.strip())
-                select(projects[session_id])
-                st.rerun()
+                try:
+                    created = api.create_session(name.strip(), description.strip())
+                except APIError as exc:
+                    st.error(
+                        f"Не удалось подтвердить создание проекта. {exc} "
+                        "Обновите страницу и проверьте список перед повторной попыткой."
+                    )
+                else:
+                    new_project = Project.from_session(created)
+                    projects[new_project.session_id] = new_project
+                    select(new_project)
+                    st.rerun()
             else:
                 st.warning("Введите название проекта.")
-    st.caption("Список проектов хранится в этом браузере, диалог и документы на сервере.")
     if project is None:
         st.caption("Создайте первый проект, чтобы начать работу.")
     else:
@@ -519,6 +513,11 @@ if project is None:
             "Укажите название в левой панели. Документы и диалог будут связаны с этим проектом."
         )
     st.chat_input("Сообщение", disabled=True)
+    st.stop()
+
+if project_error:
+    st.error(project_error)
+    st.button("Загрузить проект снова")
     st.stop()
 
 delete_target = st.session_state.get("deleting_document")
@@ -691,7 +690,13 @@ def render_active_run() -> None:
         st.caption("Запрос остановлен.")
 
 
-with st.container(key="conversation"):
+# Keep the scrollport collapsed until layout.css gives it the available height.
+with (
+    st.container(
+        key=f"chat_viewport_{project.session_id}", height=1, border=False, autoscroll=False
+    ),
+    st.container(key="conversation"),
+):
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
     timeline += [
         (_aware(entry.created_at), 1, entry)
@@ -740,8 +745,7 @@ with st.container(key="conversation"):
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)
-    # Keep the visible end of the conversation anchored when its width changes.
-    st.markdown('<div class="chat-scroll-anchor"></div>', unsafe_allow_html=True)
+    st.markdown('<span class="chat-history-end" hidden></span>', unsafe_allow_html=True)
 
 waiting = project.run is not None and project.run.status == RunStatus.WAITING_FOR_INPUT
 busy = project.run is not None and project.run.status in BUSY

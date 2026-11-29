@@ -9,24 +9,58 @@ from streamlit.testing.v1 import AppTest
 
 from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
 
-SESSION_PATH = re.compile(r"^/api/v1/sessions/[^/]+$")
+SESSIONS = "/api/v1/sessions"
+SESSION_PATH = re.compile(r"^/api/v1/sessions/([^/]+)$")
 
 
 @pytest.fixture
 def http(http):
-    """Снимок сессии по умолчанию — 404 (сессии на сервере ещё нет), если тест не задал
-    `snapshot`; запросы снимка не входят в `requests`, чтобы счётчики проверяли остальное."""
-    handler, all_requests = http
+    """Keep server projects across AppTest instances and count session calls separately."""
+    handler, _ = http
     outer = Mock(return_value=httpx.Response(200, json={"items": []}))
     outer.snapshot = None
+    outer.sessions = {}
+    outer.session_requests = []
+    outer.session_error = {}
+    runs = {}
     requests = []
 
     def route(request):
-        if request.method == "GET" and SESSION_PATH.match(request.url.path):
+        method, path = request.method, request.url.path
+        session_path = SESSION_PATH.fullmatch(path)
+        if path == SESSIONS or session_path:
+            outer.session_requests.append(request)
+            if (method, path) in outer.session_error:
+                return outer.session_error[method, path]
+            if path == SESSIONS:
+                if method == "GET":
+                    return httpx.Response(200, json={"items": list(outer.sessions.values())[::-1]})
+                session_id = f"test-project-{len(outer.sessions) + 1}"
+                metadata = {"session_id": session_id, **json.loads(request.content)}
+                outer.sessions[session_id] = metadata
+                return httpx.Response(201, json=metadata)
+            session_id = session_path[1]
+            if session_id not in outer.sessions:
+                return httpx.Response(404)
+            metadata = outer.sessions[session_id]
+            if method == "PATCH":
+                metadata.update(json.loads(request.content))
+                return httpx.Response(200, json=metadata)
             snapshot = outer.snapshot(request) if callable(outer.snapshot) else outer.snapshot
-            return httpx.Response(200, json=snapshot) if snapshot else httpx.Response(404)
+            if snapshot is None:
+                documents = outer(httpx.Request("GET", str(request.url) + "/documents"))
+                run = runs.get(session_id)
+                snapshot = {
+                    "documents": documents.json()["items"],
+                    "active_run": run if run and run["status"] in ("queued", "running") else None,
+                    "last_run": run,
+                }
+            return httpx.Response(200, json={**metadata, **snapshot})
         requests.append(request)
-        return outer(request)
+        response = outer(request)
+        if response.is_success and (path.endswith("/process") or "/runs/" in path):
+            runs[path.split("/")[4]] = response.json()
+        return response
 
     handler.side_effect = route
     return outer, requests
@@ -88,6 +122,8 @@ def test_start_poll_and_rerun_never_posts_again(http):
 
 def test_url_restore_and_workspace_switch(http):
     handler, requests = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = lambda request: SNAPSHOT if request.url.path.endswith("/session") else None
 
     def respond(request):
         if "/runs/" in request.url.path:
@@ -96,9 +132,10 @@ def test_url_restore_and_workspace_switch(http):
 
     handler.side_effect = respond
     app = AppTest.from_file(APP_FILE)
-    app.query_params.update(session_id="session", run_id="run-1")
+    app.query_params.update(session_id="session", run_id="stale-run")
     app.run()
     assert not app.exception
+    assert app.query_params["run_id"] == "run-1"
     assert app.session_state["projects"]["session"].documents[0].id == "doc-1"
     document_button(app).click().run()
     assert button(app, "Удалить").disabled
@@ -111,6 +148,51 @@ def test_url_restore_and_workspace_switch(http):
     button(app, "Проект session").click().run()
     assert app.query_params["run_id"] == "run-1"
     assert all(request.method == "GET" for request in requests)
+
+
+def test_sidebar_reorders_projects_after_new_message(http):
+    handler, _ = http
+    stamps = {name: f"2026-11-28T10:0{index}:00Z" for index, name in enumerate("abcn")}
+    handler.sessions.update(
+        a={"session_id": "a", "title": "Older chat", "last_message_at": stamps["a"]},
+        b={"session_id": "b", "title": "Newer chat", "last_message_at": stamps["b"]},
+        c={"session_id": "c", "title": "Empty project", "created_at": stamps["c"]},
+    )
+    sent = False
+
+    def snapshot(request):
+        session_id = request.url.path.rsplit("/", 1)[-1]
+        message = {
+            **MESSAGE,
+            "role": "assistant",
+            "created_at": stamps[session_id],
+        }
+        messages = [message]
+        if session_id == "a" and sent:
+            messages.append({**MESSAGE, "id": "new-message", "created_at": stamps["n"]})
+        return {"messages": messages}
+
+    def respond(request):
+        nonlocal sent
+        if request.method == "POST":
+            sent = True
+            return httpx.Response(202, json={**RUN, "status": "completed"})
+        return httpx.Response(200, json={"items": []})
+
+    handler.snapshot = snapshot
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE).run()
+
+    def order():
+        return [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+
+    assert app.query_params["session_id"] == "b"
+    assert order() == ["select_b", "select_a", "select_c"]
+    button(app, "Older chat").click().run()
+    assert order() == ["select_b", "select_a", "select_c"]
+    app.chat_input[0].set_value("Новая реплика").run()
+    assert not app.exception
+    assert order() == ["select_a", "select_b", "select_c"]
 
 
 def test_failed_process_reports_unknown_run_without_retry(http):
@@ -169,6 +251,8 @@ def test_download_and_hidden_deletion_can_be_retried(http):
 
 def test_poll_error_keeps_running_state_and_no_extra_process(http):
     handler, requests = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = {**SNAPSHOT, "active_run": {**RUN, "status": "running"}}
     fail = False
 
     def respond(request):
@@ -255,7 +339,8 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     assert json.loads(processes[0].content)["message"] == "Проверь документы"
 
 
-def test_workspaces_survive_new_streamlit_session_and_root_url(http, browser_index):
+def test_workspaces_survive_new_streamlit_session_and_root_url(http):
+    handler, _ = http
     app = app_with_project()
     first_id = app.session_state["selected_session"]
     text_input(app, "Название ОП").set_value("Сохранённая область")
@@ -263,82 +348,69 @@ def test_workspaces_survive_new_streamlit_session_and_root_url(http, browser_ind
     button(app, "Создать").click().run()
     second_id = app.session_state["selected_session"]
     assert second_id != first_id
-    saved = next(iter(browser_index.values()))
-    assert "Сохранённая область" in saved
-    # Fresh Streamlit state, no URL IDs, same browser storage (also models a server restart).
-    refreshed = app_with_project()
+    refreshed = AppTest.from_file(APP_FILE).run()
     assert not refreshed.exception
     assert refreshed.session_state["selected_session"] == second_id
     assert len(refreshed.session_state["projects"]) == 2
     project = refreshed.session_state["projects"][second_id]
     assert project.name == "Сохранённая область" and project.description == "Сохранённое описание"
     assert refreshed.query_params["session_id"] == second_id
-    button(refreshed, "Тестовый проект").click().run()
-    again = app_with_project()
+    assert [(r.method, r.url.path) for r in handler.session_requests[-2:]] == [
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/{second_id}"),
+    ]
+    again = AppTest.from_file(APP_FILE)
+    again.query_params["session_id"] = first_id
+    again.run()
     assert again.session_state["selected_session"] == first_id
 
 
-def test_saved_run_is_read_again_after_reload_without_process(http, browser_index):
+def test_saved_run_is_read_again_after_reload_without_process(http):
     handler, requests = http
-
-    def respond(request):
-        if "/runs/" in request.url.path:
-            return httpx.Response(200, json={**RUN, "status": "completed"})
-        return httpx.Response(200, json={"items": [DOC]})
-
-    handler.side_effect = respond
-    app = AppTest.from_file(APP_FILE)
-    app.query_params.update(session_id="session", run_id="run-1")
-    app.run()
-    restored = app_with_project()
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+    }
+    restored = AppTest.from_file(APP_FILE).run()
     assert not restored.exception
     project = restored.session_state["projects"][restored.session_state["selected_session"]]
     assert project.run_id == "run-1" and project.run.status == "completed"
     assert project.documents[0].id == "doc-1"
-    assert all(request.method == "GET" for request in requests)
+    assert restored.chat_message[1].markdown[0].value == "Найдено 2 нарушения."
+    assert not requests
 
 
-def test_browser_restore_finishes_before_http_or_default_save(http, monkeypatch):
-    import browser_storage
-
-    handler, requests = http
-    calls = []
-
-    def bridge(*, data, **kwargs):
-        calls.append(data)
-        return {"loaded": None}
-
-    monkeypatch.setattr(browser_storage, "_bridge", bridge)
-    app = app_with_project()
-    assert not app.exception and not requests
+def test_session_list_failure_allows_retry_without_creating_an_empty_workspace(http):
+    handler, _ = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.session_error["GET", SESSIONS] = httpx.Response(503, text="private details")
+    app = AppTest.from_file(APP_FILE).run()
     assert "projects" not in app.session_state
-    assert all(call["snapshot"] is None for call in calls)
+    assert "Не удалось загрузить список проектов" in app.error[0].value
+    assert "private" not in app.error[0].value
+    handler.session_error.clear()
+    button(app, "Загрузить список снова").click().run()
+    assert app.session_state["selected_session"] == "session"
+    assert all(request.method == "GET" for request in handler.session_requests)
 
 
-def test_corrupt_browser_index_is_not_overwritten(http, browser_index):
-    app_with_project()
-    key = next(iter(browser_index))
-    browser_index[key] = "damaged original data"
-    restored = app_with_project()
-    assert not restored.exception
-    assert browser_index[key] == "damaged original data"
-    assert any("могут потеряться" in warning.value for warning in restored.warning)
-
-
-def test_unavailable_browser_storage_has_explicit_warning(http, monkeypatch):
-    import browser_storage
-
-    monkeypatch.setattr(
-        browser_storage,
-        "_bridge",
-        lambda **kwargs: {
-            "loaded": {"raw": None, "error": True},
-            "storage_error": True,
-        },
-    )
-    app = app_with_project()
-    assert not app.exception
-    assert any("могут потеряться" in warning.value for warning in app.warning)
+def test_missing_url_session_is_not_created_and_snapshot_failure_allows_retry(http):
+    handler, _ = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.session_error["GET", f"{SESSIONS}/session"] = httpx.Response(500)
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "unknown"
+    app.run()
+    assert "Проект из ссылки не найден" in app.warning[0].value
+    assert "Не удалось загрузить проект" in app.error[0].value
+    assert not app.chat_input
+    handler.session_error.clear()
+    button(app, "Загрузить проект снова").click().run()
+    assert app.query_params["session_id"] == "session"
+    assert set(app.session_state["projects"]) == {"session"}
+    assert all(request.method == "GET" for request in handler.session_requests)
 
 
 def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http):
@@ -407,20 +479,20 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     app = app_with_project()
     assert not app.session_state["attachments_open"]
     assert not app.get("download_button")
-    assert len(requests) == 1  # Closed panel does not fetch file bytes.
+    assert not requests  # The snapshot contains metadata; the panel has not fetched bytes.
     document_button(app).click().run()
     assert app.session_state["attachments_open"]
     assert len(app.get("download_button")) == 4
-    assert len(requests) == 4
+    assert len(requests) == 3
     assert all(not item.proto.disabled for item in app.get("download_button"))
     assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
     assert not any(item.label == "Подготовить скачивание" for item in app.button)
     app.run()
-    assert len(requests) == 4  # Cached immutable bytes survive reruns.
+    assert len(requests) == 3  # Cached immutable bytes survive reruns.
     button(app, "Закрыть прикреплённые документы").click().run()
     assert not app.get("download_button") and len(app.chat_input) == 1
     document_button(app).click().run()
-    assert len(app.get("download_button")) == 4 and len(requests) == 4
+    assert len(app.get("download_button")) == 4 and len(requests) == 3
 
 
 def test_unavailable_file_has_disabled_download_and_safe_error(http):
@@ -535,10 +607,10 @@ def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     assert not app.session_state["attachments_open"]
 
 
-def test_edit_project_retains_identity_and_documents_and_survives_reload(http, browser_index):
+def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
     from ui.models import Document
 
-    handler, requests = http
+    handler, _ = http
     app = app_with_project()
     first_id = app.session_state["selected_session"]
     text_input(app, "Название ОП").set_value("Второй проект")
@@ -547,7 +619,6 @@ def test_edit_project_retains_identity_and_documents_and_survives_reload(http, b
     project = app.session_state["projects"][selected]
     project.documents = [Document(**{**DOC, "session_id": selected})]
     project.pending_deletes = {"pending-document": "synthetic.pdf"}
-    request_count = len(requests)
     next(item for item in app.button if item.key == f"edit_{selected}").click().run()
     text_input(app, "Название проекта").set_value("  Обновлённое название  ")
     next(item for item in app.text_area if item.label == "Описание проекта").set_value(
@@ -561,18 +632,20 @@ def test_edit_project_retains_identity_and_documents_and_survives_reload(http, b
     assert project.documents[0].id == DOC["id"]
     assert project.pending_deletes == {"pending-document": "synthetic.pdf"}
     assert app.session_state["projects"][first_id].name == "Тестовый проект"
-    assert len(requests) == request_count  # No invented server metadata endpoint.
-    restored = app_with_project()
+    patch = handler.session_requests[-1]
+    assert (patch.method, patch.url.path) == ("PATCH", f"{SESSIONS}/{selected}")
+    assert json.loads(patch.content) == {"title": "Обновлённое название", "description": "Описание"}
+    restored = AppTest.from_file(APP_FILE).run()
     assert not restored.exception
     assert restored.session_state["selected_session"] == selected
     assert restored.session_state["projects"][selected].name == "Обновлённое название"
     assert restored.session_state["projects"][selected].description == "Описание"
 
 
-def test_edit_project_rejects_blank_name_without_changing_saved_data(http, browser_index):
+def test_edit_project_rejects_blank_name_without_changing_saved_data(http):
+    handler, _ = http
     app = app_with_project()
     sid = app.session_state["selected_session"]
-    original = next(iter(browser_index.values()))
     next(item for item in app.button if item.key == f"edit_{sid}").click().run()
     text_input(app, "Название проекта").set_value("   ")
     next(item for item in app.text_area if item.label == "Описание проекта").set_value(
@@ -581,11 +654,11 @@ def test_edit_project_rejects_blank_name_without_changing_saved_data(http, brows
     button(app, "Сохранить").click().run()
     assert app.session_state["projects"][sid].name == "Тестовый проект"
     assert app.session_state["projects"][sid].description == ""
-    assert next(iter(browser_index.values())) == original
+    assert not any(request.method == "PATCH" for request in handler.session_requests)
     assert any("Введите название проекта" in warning.value for warning in app.warning)
 
 
-def test_empty_browser_has_no_automatic_project_or_http_requests(http, browser_index):
+def test_empty_database_has_no_automatic_project(http):
     handler, requests = http
     app = AppTest.from_file(APP_FILE).run()
     assert not app.exception
@@ -593,6 +666,7 @@ def test_empty_browser_has_no_automatic_project_or_http_requests(http, browser_i
     assert app.session_state["selected_session"] is None
     assert "session_id" not in app.query_params
     assert not requests
+    assert [(r.method, r.url.path) for r in handler.session_requests] == [("GET", SESSIONS)]
     assert app.chat_input[0].proto.disabled
     assert any(item.value == "Создайте первый проект" for item in app.subheader)
     text_input(app, "Название ОП").set_value("Мой первый проект")
@@ -605,6 +679,23 @@ def test_empty_browser_has_no_automatic_project_or_http_requests(http, browser_i
     restored = AppTest.from_file(APP_FILE).run()
     assert restored.session_state["selected_session"] == sid
     assert len(restored.session_state["projects"]) == 1
+
+
+def test_unconfirmed_create_and_edit_do_not_change_local_project_metadata(http):
+    handler, _ = http
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    handler.session_error["POST", SESSIONS] = httpx.Response(503)
+    text_input(app, "Название ОП").set_value("Новый")
+    button(app, "Создать").click().run()
+    assert set(app.session_state["projects"]) == {sid}
+    assert "Не удалось подтвердить создание" in app.error[0].value
+    handler.session_error["PATCH", f"{SESSIONS}/{sid}"] = httpx.Response(503)
+    app.button(key=f"edit_{sid}").click().run()
+    text_input(app, "Название проекта").set_value("Новое название")
+    button(app, "Сохранить").click().run()
+    assert app.session_state["projects"][sid].name == "Тестовый проект"
+    assert "Не удалось подтвердить сохранение" in app.error[0].value
 
 
 def test_pencil_edits_its_project_without_switching_active_project(http):

@@ -118,6 +118,32 @@ def test_wire_contracts(http):
     assert requests[-1].url.path == "/health"
 
 
+def test_session_metadata_requests_and_list_pagination(http):
+    handler, requests = http
+    api = APIClient("http://api:8000")
+    page = [{"session_id": f"session-{i}"} for i in range(200)]
+    metadata = {"session_id": "older", "title": "Программа", "description": "Описание"}
+    handler.side_effect = [
+        httpx.Response(200, json={"items": page}),
+        httpx.Response(200, json={"items": [page[-1], metadata]}),
+        httpx.Response(201, json=metadata),
+        httpx.Response(200, json={**metadata, "description": None}),
+    ]
+    sessions = api.sessions()
+    assert len(sessions) == 201 and sessions[-1].session_id == "older"
+    assert all(request.url.path == "/api/v1/sessions" for request in requests)
+    assert [dict(request.url.params) for request in requests] == [
+        {"status": "all", "limit": "200", "offset": "0"},
+        {"status": "all", "limit": "200", "offset": "200"},
+    ]
+    assert api.create_session("Программа", "Описание") == sessions[-1]
+    assert requests[-1].method == "POST"
+    assert json.loads(requests[-1].content) == {"title": "Программа", "description": "Описание"}
+    assert api.update_session("older", "Программа", "").description is None
+    assert requests[-1].method == "PATCH" and requests[-1].url.path == "/api/v1/sessions/older"
+    assert json.loads(requests[-1].content) == {"title": "Программа", "description": None}
+
+
 @pytest.mark.parametrize("status", [400, 404, 409, 413, 415, 422, 500, 503])
 @pytest.mark.parametrize("operation", ["upload", "delete", "process"])
 def test_mutations_are_never_retried_and_errors_are_safe(http, status, operation):

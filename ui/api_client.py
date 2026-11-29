@@ -7,9 +7,12 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 if __package__:
-    from .models import Document, Run, Snapshot
+    from .models import Document, Run, SessionList, SessionMetadata, Snapshot
 else:
-    from models import Document, Run, Snapshot
+    from models import Document, Run, SessionList, SessionMetadata, Snapshot
+
+
+SESSIONS_PATH = "/api/v1/sessions"
 
 
 class APIError(Exception):
@@ -22,7 +25,7 @@ class APIError(Exception):
 
 ERRORS = {
     400: "Некорректные параметры или пустой файл.",
-    404: "Документ или запуск не найден в указанной сессии.",
+    404: "Сессия, документ или запуск не найдены.",
     409: "В сессии уже есть активный запуск; операция запрещена.",
     413: "Файл превышает лимит backend.",
     415: "Формат не поддерживается. Используйте DOCX, XLSX или PDF.",
@@ -40,7 +43,7 @@ class APIClient:
         def segment(value: str) -> str:
             return quote(value, safe="") if value not in {".", ".."} else "%2E" * len(value)
 
-        return "/api/v1/sessions/" + "/".join(segment(p) for p in (session_id, *parts))
+        return SESSIONS_PATH + "/" + "/".join(segment(p) for p in (session_id, *parts))
 
     def _request(self, method: str, path: str, expected: int = 200, **kwargs) -> httpx.Response:
         try:
@@ -63,6 +66,35 @@ class APIClient:
 
     def health(self) -> None:
         self._request("GET", "/health")
+
+    def sessions(self) -> list[SessionMetadata]:
+        sessions: dict[str, SessionMetadata] = {}
+        limit = 200
+        offset = 0
+        while True:
+            response = self._request(
+                "GET", SESSIONS_PATH, params={"status": "all", "limit": limit, "offset": offset}
+            )
+            page = self._decode(response, SessionList).items
+            for session in page:
+                sessions.setdefault(session.session_id, session)
+            if len(page) < limit:
+                return list(sessions.values())
+            offset += len(page)
+
+    def create_session(self, title: str, description: str) -> SessionMetadata:
+        response = self._request(
+            "POST", SESSIONS_PATH, 201, json={"title": title, "description": description or None}
+        )
+        return self._decode(response, SessionMetadata)
+
+    def update_session(self, session_id: str, title: str, description: str) -> SessionMetadata:
+        response = self._request(
+            "PATCH",
+            self._path(session_id),
+            json={"title": title, "description": description or None},
+        )
+        return self._decode(response, SessionMetadata)
 
     def documents(self, session_id: str) -> list[Document]:
         result = self._decode(
@@ -110,7 +142,7 @@ class APIClient:
         )
 
     def snapshot(self, session_id: str) -> Snapshot | None:
-        """Состояние сессии; None — сессии на сервере ещё нет (не было загрузок и запросов)."""
+        """Состояние сессии; None, если она отсутствует на сервере."""
         try:
             response = self._request("GET", self._path(session_id))
         except APIError as exc:

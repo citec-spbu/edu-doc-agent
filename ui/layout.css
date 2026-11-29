@@ -3,6 +3,9 @@
     padding-top: 3rem;
     padding-bottom: 7rem;
 }
+.st-key-conversation > [data-testid="stElementContainer"]:has(.chat-history-end) {
+    display: none;
+}
 .st-key-attachments_menu {
     position: fixed;
     top: 4rem;
@@ -28,13 +31,58 @@
     margin-inline: auto;
     padding-top: 2rem;
 }
-/* Prefer the visible end as messages reflow on sidebar resize. */
-.st-key-conversation *:not(:has(.chat-scroll-anchor)):not(.chat-scroll-anchor) {
-    overflow-anchor: none;
+@media screen {
+    /* Give the conversation its own scrollport, above Streamlit's pinned composer. */
+    .stMain:has([class*="st-key-chat_viewport_"]) {
+        overflow: clip;
+    }
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        flex-direction: column;
+        padding-bottom: 0;
+    }
+    /* Streamlit inserts a flexible spacer before the composer. */
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) + div:has(+ .stBottom) {
+        display: none;
+    }
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) > [data-testid="stVerticalBlock"],
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]) {
+        flex: 1;
+        min-height: 0;
+    }
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]) {
+        height: 0;
+    }
+    [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"]
+    > [data-testid="stLayoutWrapper"]:has(> :is(.st-key-attachments_menu, .st-key-attachments_panel)) {
+        display: contents;
+    }
+    /* Scroll offset zero is the newest end, including during sidebar reflow. */
+    [class*="st-key-chat_viewport_"] {
+        height: auto;
+        flex-direction: column-reverse;
+        justify-content: flex-start;
+        overflow-y: auto;
+    }
+    [class*="st-key-chat_viewport_"] > [data-testid="stLayoutWrapper"] {
+        flex: none;
+        min-height: 100%;
+        padding-bottom: 7rem;
+    }
+    /* Keep partial history out of view while Streamlit is delivering its elements. */
+    .stMain:not(:has(> .stBottom)) [class*="st-key-chat_viewport_"],
+    [class*="st-key-chat_viewport_"]:not(:has(.chat-history-end)) {
+        visibility: hidden;
+    }
 }
-.chat-scroll-anchor {
-    height: 1px;
-    overflow-anchor: auto;
+@media print {
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]),
+    [class*="st-key-chat_viewport_"] {
+        height: auto;
+        overflow: visible;
+    }
 }
 /* Native assistant messages stay on the left; user input appears on the right. */
 .st-key-conversation [data-testid="stChatMessage"] {

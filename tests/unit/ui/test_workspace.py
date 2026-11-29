@@ -49,10 +49,23 @@ def test_hidden_delete_retains_id_until_confirmed():
 def test_unknown_start_does_not_fabricate_id(status):
     api = Mock(spec=APIClient)
     api.process.side_effect = APIError("Сбой", status)
+    api.snapshot.return_value = None
     project = Project("s", "Local")
     start_run(project, api, "сверь документы")
-    assert project.run_id is None and project.run is None and project.run_uncertain
+    assert project.run_id is None and project.run is None
+    assert "неизвестен" in project.notices[0][1]
     assert api.process.call_count == 1
+
+
+def test_unknown_start_recovers_active_run_from_snapshot_without_reposting():
+    api = Mock(spec=APIClient)
+    api.process.side_effect = APIError("Сбой", 503)
+    api.snapshot.return_value = Snapshot(**SNAPSHOT)
+    project = Project("session", "Local")
+    start_run(project, api, "сверь документы")
+    assert project.active and project.run_id == "run-1"
+    assert "Показан запуск" in project.notices[0][1]
+    api.process.assert_called_once()
 
 
 def test_poll_failure_preserves_status_and_sessions_are_isolated():
@@ -268,6 +281,7 @@ def test_conversation_loads_dialogue_outputs_and_active_run():
     load_conversation(project, api)
     assert [m.content for m in project.messages] == ["сверь документы", "Найдено 2 нарушения."]
     assert [doc.id for doc in project.outputs] == ["doc-2"]
+    assert [doc.id for doc in project.documents] == ["doc-1"]
     assert project.run_id == "run-1" and project.run.question.question_id == "q-1"
 
 

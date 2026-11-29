@@ -84,6 +84,7 @@ def test_new_message_sets_activity_and_session_order(activity_sessions) -> None:
                 "dialog",
                 "oldest",
             ]
+            assert all(row["last_message_at"] is None for row in before.json()["items"])
             messages = MessageDAO(activity_sessions)
             saved = await messages.create_message(
                 session_id="dialog",
@@ -99,8 +100,9 @@ def test_new_message_sets_activity_and_session_order(activity_sessions) -> None:
                     update(Message).where(Message.id == saved.id).values(created_at=message_time)
                 )
                 await db.commit()
-            activity, _, snapshot = await read_activity(api, "dialog")
+            activity, item, snapshot = await read_activity(api, "dialog")
             assert activity == message_time
+            assert timestamp(item["last_message_at"]) == message_time
             assert [message["content"] for message in snapshot["messages"]] == [
                 "Синтетический ответ"
             ]

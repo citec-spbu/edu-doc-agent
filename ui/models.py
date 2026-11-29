@@ -64,12 +64,21 @@ class Message(BaseModel):
     created_at: datetime
 
 
-class Snapshot(BaseModel):
-    """Состояние сессии на сервере: диалог, документы, активный или последний запуск."""
-
+class SessionMetadata(BaseModel):
     session_id: str
     title: str | None = None
     description: str | None = None
+    created_at: datetime | None = None
+    last_message_at: datetime | None = None
+
+
+class SessionList(BaseModel):
+    items: list[SessionMetadata]
+
+
+class Snapshot(SessionMetadata):
+    """Состояние сессии на сервере: диалог, документы, активный или последний запуск."""
+
     active_run: Run | None = None
     last_run: Run | None = None
     messages: list[Message] = []
@@ -126,7 +135,7 @@ class UserSubmission:
 
 @dataclass
 class Project:
-    """Labels are local; only session_id addresses the server."""
+    """Server session and the transient state of its widgets."""
 
     session_id: str
     name: str
@@ -135,7 +144,6 @@ class Project:
     documents_loaded: bool = False
     run_id: str | None = None
     run: Run | None = None
-    run_uncertain: bool = False
     pending_deletes: dict[str, str] = field(default_factory=dict)
     downloads: dict[str, bytes] = field(default_factory=dict)
     notices: list[tuple[str, str]] = field(default_factory=list)
@@ -148,6 +156,25 @@ class Project:
     last_deletion: DeleteReport | None = None
     messages: list[Message] = field(default_factory=list)  # диалог с сервера
     outputs: list[Document] = field(default_factory=list)  # протоколы и исправленные документы
+    created_at: datetime | None = None
+    last_message_at: datetime | None = None
+
+    @classmethod
+    def from_session(cls, session: SessionMetadata) -> "Project":
+        project = cls(session.session_id, "", last_message_at=session.last_message_at)
+        project.apply_metadata(session)
+        return project
+
+    def apply_metadata(self, session: SessionMetadata) -> None:
+        self.name = session.title or f"Проект {self.session_id[:8]}"
+        self.description = session.description or ""
+        if session.created_at is not None:
+            self.created_at = session.created_at
+
+    @property
+    def sidebar_order(self) -> tuple[bool, datetime]:
+        moment = self.last_message_at or self.created_at or datetime.min
+        return self.last_message_at is not None, moment.replace(tzinfo=moment.tzinfo or UTC)
 
     @property
     def active(self) -> bool:
