@@ -288,6 +288,47 @@ class SessionRunDAO:
                 lock_session=False,
             )
 
+    @staticmethod
+    async def _lock_session_for_run(
+        db: AsyncSession,
+        run_id: UUID,
+        *,
+        exclusive: bool,
+    ) -> None:
+        """Блокирует Session до UPDATE runs, сохраняя порядок Session -> Run -> Document/Message."""
+        run_session_id = await db.scalar(select(Run.session_id).where(Run.id == run_id))
+        if run_session_id is None:
+            return
+        stmt = select(Session.id).where(Session.id == run_session_id)
+        if exclusive:
+            stmt = stmt.with_for_update()
+        else:
+            stmt = stmt.with_for_update(read=True, key_share=True)
+        await db.execute(stmt)
+
+    @staticmethod
+    async def _insert_assistant_message(
+        db: AsyncSession,
+        *,
+        session_id: str,
+        run_id: UUID,
+        content: str,
+        sequence: int,
+    ) -> None:
+        stmt = (
+            pg_insert(Message)
+            .values(
+                id=uuid4(),
+                session_id=session_id,
+                run_id=run_id,
+                role="assistant",
+                content=content,
+                sequence=sequence,
+            )
+            .on_conflict_do_nothing(index_elements=[Message.run_id, Message.role, Message.sequence])
+        )
+        await db.execute(stmt)
+
     async def mark_run_waiting_for_input(
         self,
         run_id: UUID,
@@ -297,10 +338,10 @@ class SessionRunDAO:
         expected_resume_seq: int = 0,
         files: Sequence[Any] = (),
     ) -> bool:
-        """В одной короткой транзакции переводит 'running' -> 'waiting_for_input'
-        и регистрирует выходные файлы, уже созданные до паузы.
+        """В одной короткой транзакции переводит 'running' -> 'waiting_for_input',
+        сохраняет текст вопроса в messages (role='assistant', sequence=resume_seq)
+        и регистрирует выходные файлы, созданные до паузы.
 
-        Вопрос хранится только в runs.pending_question (в messages не дублируется).
         Слот uq_runs_active_session остаётся занятым.
         """
         conditions = (
@@ -309,15 +350,12 @@ class SessionRunDAO:
             Run.reconcile_attempts == expected_reconcile_attempts,
             Run.resume_seq == expected_resume_seq,
         )
+        raw_question = pending_question.get("question")
+        question_text = raw_question if isinstance(raw_question, str) and raw_question else None
 
         async with self._session_factory() as db:
-            if files:
-                # Соблюдаем глобальный порядок блокировок Session -> Run -> Document.
-                run_session_id = await db.scalar(select(Run.session_id).where(Run.id == run_id))
-                if run_session_id is not None:
-                    await db.execute(
-                        select(Session.id).where(Session.id == run_session_id).with_for_update()
-                    )
+            if files or question_text is not None:
+                await self._lock_session_for_run(db, run_id, exclusive=bool(files))
 
             stmt = (
                 update(Run)
@@ -327,17 +365,26 @@ class SessionRunDAO:
                     pending_question={**pending_question, "question_id": str(uuid4())},
                     updated_at=func.clock_timestamp(),
                 )
-                .returning(Run.session_id)
+                .returning(Run.session_id, Run.resume_seq)
             )
-            session_id = (await db.execute(stmt)).scalar_one_or_none()
-            if session_id is None:
+            row = (await db.execute(stmt)).one_or_none()
+            if row is None:
                 await db.rollback()
                 return False
+
+            if question_text is not None:
+                await self._insert_assistant_message(
+                    db,
+                    session_id=row.session_id,
+                    run_id=run_id,
+                    content=question_text,
+                    sequence=row.resume_seq,
+                )
 
             if files:
                 await self._register_output_files(
                     db,
-                    session_id=session_id,
+                    session_id=row.session_id,
                     run_id=run_id,
                     files=files,
                 )
@@ -365,13 +412,8 @@ class SessionRunDAO:
         )
 
         async with self._session_factory() as db:
-            if files:
-                # Соблюдаем глобальный порядок блокировок Session -> Document (как в DELETE).
-                run_session_id = await db.scalar(select(Run.session_id).where(Run.id == run_id))
-                if run_session_id is not None:
-                    await db.execute(
-                        select(Session.id).where(Session.id == run_session_id).with_for_update()
-                    )
+            if files or reply is not None:
+                await self._lock_session_for_run(db, run_id, exclusive=bool(files))
 
             stmt = (
                 update(Run)
@@ -389,21 +431,13 @@ class SessionRunDAO:
                 return False
 
             if reply is not None:
-                msg_stmt = (
-                    pg_insert(Message)
-                    .values(
-                        id=uuid4(),
-                        session_id=row.session_id,
-                        run_id=run_id,
-                        role="assistant",
-                        content=reply,
-                        sequence=row.resume_seq,
-                    )
-                    .on_conflict_do_nothing(
-                        index_elements=[Message.run_id, Message.role, Message.sequence]
-                    )
+                await self._insert_assistant_message(
+                    db,
+                    session_id=row.session_id,
+                    run_id=run_id,
+                    content=reply,
+                    sequence=row.resume_seq,
                 )
-                await db.execute(msg_stmt)
 
             if files:
                 await self._register_output_files(
