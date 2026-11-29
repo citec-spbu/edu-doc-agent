@@ -21,7 +21,8 @@ _ERROR_CANCELLED_LAST_TRY = "Обработка задачи прервана, �
 
 logger = logging.getLogger(__name__)
 
-# Бизнес-функция принимает session_id, а для resume — также is_resume и resume_seq.
+# Бизнес-функция принимает session_id (опционально run_id),
+# а для resume — также is_resume и resume_seq.
 BusinessCallable = Callable[..., Awaitable[RunOutcome | None]]
 
 
@@ -221,13 +222,15 @@ class SessionRunner:
                     param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
                 )
                 context = {"is_resume": is_resume, "resume_seq": resume_seq}
-                kwargs = {
+                kwargs: dict[str, Any] = {
                     key: value
                     for key, value in context.items()
                     if accepts_resume_kwargs or key in accepted_keywords
                 }
                 if is_resume and kwargs.keys() != context.keys():
                     raise TypeError("Resume business callable must accept is_resume and resume_seq")
+                if "run_id" in accepted_keywords:
+                    kwargs["run_id"] = run_uuid
 
                 outcome = await logic_callable(session_id, **kwargs)
                 if outcome is None:
