@@ -740,6 +740,8 @@ with st.container(key="conversation"):
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)
+    # Keep the visible end of the conversation anchored when its width changes.
+    st.markdown('<div class="chat-scroll-anchor"></div>', unsafe_allow_html=True)
 
 waiting = project.run is not None and project.run.status == RunStatus.WAITING_FOR_INPUT
 busy = project.run is not None and project.run.status in BUSY

@@ -19,14 +19,22 @@
     padding: 1.15rem 1rem 2rem;
     gap: 0.45rem;
     overflow-y: auto;
-    background: #262624;
-    border-left: 1px solid #3e3d3a;
+    background: light-dark(#ffffff, #262624);
+    border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
     z-index: 1001;
 }
 .st-key-conversation {
     max-width: 860px;
     margin-inline: auto;
     padding-top: 2rem;
+}
+/* Prefer the visible end as messages reflow on sidebar resize. */
+.st-key-conversation *:not(:has(.chat-scroll-anchor)):not(.chat-scroll-anchor) {
+    overflow-anchor: none;
+}
+.chat-scroll-anchor {
+    height: 1px;
+    overflow-anchor: auto;
 }
 /* Native assistant messages stay on the left; user input appears on the right. */
 .st-key-conversation [data-testid="stChatMessage"] {
@@ -171,10 +179,13 @@
     color: #6b7280 !important;
     background: rgba(128, 128, 128, 0.12) !important;
 }
-/* Hide Streamlit chrome, retaining its sidebar expand/collapse control. */
-[data-testid="stAppDeployButton"],
-[data-testid="stMainMenu"] {
+/* Keep Streamlit's menu available for changing the theme. */
+[data-testid="stAppDeployButton"] {
     display: none !important;
+}
+/* Streamlit otherwise reveals the collapse control only on sidebar hover. */
+[data-testid="stSidebarCollapseButton"] {
+    visibility: visible !important;
 }
 /* Size only the app's More menu to its longest item, without a fixed minimum. */
 [data-testid="stPopoverBody"]:has(.st-key-more_menu_items) {
