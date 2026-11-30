@@ -51,6 +51,13 @@ class QuestionPayload(TypedDict):
     change_id: str | None  # при подтверждении — изменение, которое применяется или отклоняется
 
 
+class ResumeAnswer(TypedDict):
+    """Ответ воркера на interrupt с номером шага из DAO."""
+
+    message: str
+    resume_seq: int
+
+
 class CheckSummary(TypedDict):
     """Итог проверки в этом запуске."""
 
@@ -88,7 +95,8 @@ class GraphInput(TypedDict):
     run_id: str
     message: str
     action: Action | None  # если задано, маршрут без LLM
-    input_files: list[InputFile]  # документы сессии; уже обработанные пропускаются
+    input_files: list[InputFile] | None
+    files_are_snapshot: NotRequired[bool]  # список — полный состав сессии
 
 
 class GraphState(GraphInput):
@@ -106,7 +114,8 @@ class GraphState(GraphInput):
     scope: Scope | None
     pending: PendingQuestion | None
     answer: str | None  # последний ответ пользователя на вопрос графа
-    resumes: int  # ответов пользователя в этом запуске: повтор ответа не принимается дважды
+    resumes: int  # число ответов пользователя в этом запуске
+    last_resume_seq: NotRequired[int]  # последний применённый номер шага; возможны пропуски
     # работа агента, который ждёт ответа пользователя или подтверждения своего черновика:
     # сообщения с вызовами инструментов; агент продолжает с ними после ответа
     work: list[AnyMessage]
@@ -137,13 +146,15 @@ def make_input(
     *,
     action: Action | None = None,
     files: list[InputFile] | None = None,
+    files_are_snapshot: bool = False,
 ) -> GraphInput:
     """Вход запуска со всеми ключами."""
     return {
         "run_id": run_id,
         "message": message,
         "action": action,
-        "input_files": files or [],
+        "input_files": files,
+        "files_are_snapshot": files_are_snapshot,
     }
 
 

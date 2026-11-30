@@ -1,6 +1,7 @@
 """Граф на PostgreSQL: общий пул для состояния графа и данных сессии, пауза и ответ."""
 
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from graph_helpers import RULES_DIR, Ingestor, Models, decision, inputs, rpd  # 
 pytestmark = pytest.mark.integration
 
 
-def test_paused_run_resumes_from_postgres(database: Database) -> None:
+def test_paused_run_resumes_from_postgres(database: Database, tmp_path: Path) -> None:
     models = Models(
         orchestrator=[
             decision(kind="unclear", question="Какие дисциплины проверить?", options=["Все"]),
@@ -25,13 +26,23 @@ def test_paused_run_resumes_from_postgres(database: Database) -> None:
     )
     ingestor = Ingestor({"a.md": ("rpd", rpd(title="Физика"))})
     conn = database.url.set(drivername="postgresql").render_as_string(hide_password=False)
+    for _ in range(2):
+        initialized = subprocess.run(
+            [sys.executable, "-m", "edu_doc_agent.orchestration.init_db"],
+            cwd=tmp_path,
+            env={"DATABASE_URL": conn},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert initialized.returncode == 0, initialized.stderr
 
     def deps(store) -> GraphDeps:
         return GraphDeps(models=models, store=store, ingestor=ingestor, rules_dir=RULES_DIR)
 
     async def scenario():
         async with connection_pool(conn) as pool:
-            async with postgres_graph(pool, deps=deps, setup=True) as graph:
+            async with postgres_graph(pool, deps=deps) as graph:
                 paused = await run_turn(graph, "s1", "r1", "проверь", files=inputs("a.md"))
             # новый граф на том же пуле — как другой процесс воркера после паузы
             async with postgres_graph(pool, deps=deps) as graph:

@@ -27,6 +27,7 @@ from edu_doc_agent.orchestration import make_input
 from edu_doc_agent.orchestration.agent import AgentLimitError
 from edu_doc_agent.orchestration.orchestrator import unknown_courses
 from edu_doc_agent.orchestration.structured import MAX_SCHEMA_RETRIES
+from edu_doc_agent.validation.findings import Finding
 
 RPD_FILES = {"a.md": ("rpd", rpd(title="Физика"))}
 
@@ -280,6 +281,56 @@ def test_ingest_only_with_files() -> None:
 
     run(graph, make_input("r2", "проверь", action="check", files=inputs("a.md")))
     assert ingestor.paths == ["a.md"]
+
+
+def test_document_snapshot_removes_deleted_and_preserves_other_sessions() -> None:
+    models = Models(qa=[call("QAAnswer", answer="ok")] * 5)
+    graph, deps = make_graph(models, RPD_FILES)
+    run(graph, make_input("r1", "?", action="qa", files=inputs("a.md")), session="s1")
+    run(graph, make_input("r2", "?", action="qa", files=inputs("a.md")), session="s2")
+    finding = Finding(
+        id="rule:doc:a.md",
+        session_id="s1",
+        run_id="r1",
+        rule_id="rule",
+        rule_title="Rule",
+        rule_set="spbu",
+        severity="warning",
+        fixable=False,
+        document_id="doc:a.md",
+        course=None,
+        status="violation",
+        message="test",
+    )
+    asyncio.run(deps.stores.save_findings("s1", [finding]))
+    asyncio.run(graph.aupdate_state(config("s1"), {"finding_ids": [finding.id]}))
+
+    kept, _ = run(graph, make_input("r3", "?", action="qa"), session="s1")
+    assert kept.values["document_ids"] == ["doc:a.md"]
+    removed, _ = run(
+        graph, make_input("r4", "?", action="qa", files=[], files_are_snapshot=True), session="s1"
+    )
+    assert removed.values["document_ids"] == []
+    assert removed.values["finding_ids"] == []
+    assert asyncio.run(deps.stores.list_documents("s1")) == []
+    assert asyncio.run(deps.stores.get_findings("s1", [finding.id])) == []
+    other, _ = run(graph, make_input("r5", "?", action="qa"), session="s2")
+    assert other.values["document_ids"] == ["doc:a.md"]
+
+
+def test_removing_latest_version_restores_previous_version() -> None:
+    docs = {"old": ("rpd", rpd(title="Старая")), "new": ("rpd", rpd(title="Новая"))}
+    graph, deps = make_graph(Models(qa=[call("QAAnswer", answer="ok")] * 3), docs)
+    old = {"document_id": "old-id", "storage_key": "old", "filename": "a.md"}
+    new = {"document_id": "new-id", "storage_key": "new", "filename": "a.md"}
+    run(graph, make_input("r1", "?", action="qa", files=[old, new]))
+    documents = asyncio.run(deps.stores.list_documents("s1"))
+    assert [d.document_id for d in documents] == ["new-id"]
+
+    state, _ = run(graph, make_input("r2", "?", action="qa", files=[old], files_are_snapshot=True))
+    assert state.values["document_ids"] == ["old-id"]
+    documents = asyncio.run(deps.stores.list_documents("s1"))
+    assert [d.document_id for d in documents] == ["old-id"]
 
 
 def test_unknown_document_is_reported() -> None:

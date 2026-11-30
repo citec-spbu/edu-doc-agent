@@ -19,6 +19,7 @@
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -104,7 +105,7 @@ def chunk_document(
     if overrides is not None:
         fragments = _apply(fragments, overrides, info, state.warnings)
     fragments = _with_context(fragments)
-    fragments = [part for fragment in fragments for part in _split(fragment)]
+    fragments = [part for fragment in fragments for part in split_long(fragment)]
     state.warnings.extend(_check(fragments, info))
     return CorpusDocument(document=info, fragments=fragments, warnings=state.warnings)
 
@@ -132,6 +133,73 @@ def _with_context(fragments: list[Fragment]) -> list[Fragment]:
         if f.kind != "clause" and f.category:
             lines.append(f.category)
         result.append(f.model_copy(update={"context": "\n".join(lines)}))
+    return result
+
+
+def apply_overrides(doc: CorpusDocument, overrides: Overrides | None) -> CorpusDocument:
+    """Ручные правки уже нарезанного документа (федеральные акты, профстандарты).
+
+    Части длинного фрагмента сначала склеиваются: правка `replace` относится ко всему
+    пункту, а не к одной части. После правок пункт снова делится на части.
+    """
+    if overrides is None:
+        return doc
+    warnings = list(doc.warnings)
+    whole = _whole(doc.fragments)
+    sources = _context_sources(whole)
+    fragments = _recontext(_apply(whole, overrides, doc.document, warnings), sources)
+    counts = Counter(f.id for f in fragments)
+    if repeated := sorted(i for i, n in counts.items() if n > 1):
+        warnings.append(f"ОШИБКА: повторяющиеся id фрагментов: {', '.join(repeated)}")
+    fragments = [part for fragment in fragments for part in split_long(fragment)]
+    return doc.model_copy(update={"fragments": fragments, "warnings": warnings})
+
+
+def _context_sources(fragments: list[Fragment]) -> dict[str, tuple[str, bool]]:
+    """id фрагмента -> (id фрагмента, из которого взят его context; только первая строка).
+
+    У части статьи закона контекст — текст вводного фрагмента статьи, у трудовой функции —
+    первая строка её обобщённой функции. Нужен, чтобы после ручной правки источника
+    контекст пересчитался, а не остался прежним текстом.
+    """
+    by_text: dict[str, str] = {}
+    by_head: dict[str, str] = {}
+    for f in fragments:
+        by_text.setdefault(f.text, f.id)
+        by_head.setdefault(f.text.split("\n", 1)[0], f.id)
+    found = {}
+    for f in fragments:
+        if not f.context:
+            continue
+        if (source := by_text.get(f.context)) not in (None, f.id):
+            found[f.id] = (source, False)
+        elif (source := by_head.get(f.context)) not in (None, f.id):
+            found[f.id] = (source, True)
+    return found
+
+
+def _recontext(fragments: list[Fragment], sources: dict[str, tuple[str, bool]]) -> list[Fragment]:
+    texts = {f.id: f.text for f in fragments}
+    result = []
+    for f in fragments:
+        if f.id in sources:
+            source, head_only = sources[f.id]
+            text = texts.get(source, "")  # источник убран — контекста больше нет
+            context = text.split("\n", 1)[0] if head_only else text
+            if context != f.context:
+                f = f.model_copy(update={"context": context})
+        result.append(f)
+    return result
+
+
+def _whole(fragments: list[Fragment]) -> list[Fragment]:
+    """Части одного фрагмента (идут подряд, `part` 0, 1, …) -> один фрагмент."""
+    result: list[Fragment] = []
+    for f in fragments:
+        if f.part and result and result[-1].id == f.id:
+            result[-1] = result[-1].model_copy(update={"text": result[-1].text + f.text})
+        else:
+            result.append(f.model_copy(update={"part": 0}))
     return result
 
 
@@ -444,7 +512,7 @@ def _is_competency_table(block: Block) -> bool:
 # Части длинного пункта
 
 
-def _split(fragment: Fragment) -> list[Fragment]:
+def split_long(fragment: Fragment) -> list[Fragment]:
     """Пункт длиннее MAX_PART_CHARS -> части по границам предложений; склейка = исходный текст."""
     text = fragment.text
     if len(text) <= MAX_PART_CHARS:

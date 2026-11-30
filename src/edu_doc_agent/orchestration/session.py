@@ -32,6 +32,7 @@ from edu_doc_agent.orchestration.state import (
     InputFile,
     OutputFile,
     QuestionPayload,
+    ResumeAnswer,
     make_input,
 )
 
@@ -100,29 +101,34 @@ async def run_turn(
     message: str,
     *,
     files: list[InputFile] | None = None,
+    files_are_snapshot: bool = False,
     action: Action | None = None,
     resume_seq: int = 0,
 ) -> Turn:
     """Один шаг запуска `run_id`. `resume_seq` = 0 — новый запрос `message`; вопрос
     прежнего запуска без ответа (запуск отменён) при этом снимается. `resume_seq` = N > 0 —
-    N-й ответ пользователя на вопрос графа в этом запуске.
+    номер шага с ответом пользователя. В нумерации возможны пропуски после сбоя постановки
+    задачи в очередь.
 
-    Повтор вызова (воркер упал) не повторяет сделанное: незавершённый шаг продолжается с
-    последнего сохранённого состояния, а если запуск уже завершён или встал на паузу, или
-    ответ N уже принят, возвращается готовый итог."""
+    При повторе уже принятого шага граф продолжает работу с последнего сохранённого
+    состояния или возвращает готовый итог (ответ либо следующий вопрос)."""
     config = {"configurable": {"thread_id": session_id}, "max_concurrency": MAX_CONCURRENCY}
     state = await graph.aget_state(config)
     values = state.values
     same_run = values.get("run_id") == run_id
+    last_resume_seq = values.get("last_resume_seq", values.get("resumes", 0))
     if resume_seq and not same_run:
         raise RunStateError(f"ответ для запуска {run_id}, а в сессии запуск {values.get('run_id')}")
     value: Any
     if not same_run:
-        value = make_input(run_id, message, action=action, files=files)
-    elif resume_seq > values.get("resumes", 0) and state.interrupts:
-        value = Command(resume=message)
-    elif resume_seq > values.get("resumes", 0):
-        raise RunStateError(f"запуск {run_id} не ждёт ответа")
+        value = make_input(
+            run_id, message, action=action, files=files, files_are_snapshot=files_are_snapshot
+        )
+    elif resume_seq > last_resume_seq:
+        if not state.interrupts:
+            raise RunStateError(f"запуск {run_id} не ждёт ответа")
+        answer: ResumeAnswer = {"message": message, "resume_seq": resume_seq}
+        value = Command(resume=answer)
     elif state.next and not state.interrupts:
         value = None  # шаг не завершён: продолжить с последнего сохранённого состояния
     else:

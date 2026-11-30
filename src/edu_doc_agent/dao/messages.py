@@ -102,17 +102,25 @@ class MessageDAO:
             result = await db.execute(stmt)
             return list(result.scalars().all())
 
-    async def get_latest_assistant_reply(self, session_id: str, run_id: UUID) -> str | None:
-        """Возвращает текст последнего ответа ассистента для указанного run."""
+    async def get_message_content(
+        self,
+        *,
+        session_id: str,
+        run_id: UUID,
+        role: MessageRole,
+        sequence: int,
+    ) -> str | None:
+        """Возвращает текст сообщения для конкретного шага запуска (run_id, role, sequence)."""
+        if role not in _VALID_ROLES:
+            raise ValueError(f"Unsupported message role: {role!r}")
+        if sequence < 0:
+            raise ValueError("Message sequence must be non-negative")
+
         async with self._session_factory() as db:
-            stmt = (
-                select(Message.content)
-                .where(
-                    Message.session_id == session_id,
-                    Message.run_id == run_id,
-                    Message.role == "assistant",
-                )
-                .order_by(Message.sequence.desc(), Message.created_at.desc(), Message.id.desc())
-                .limit(1)
+            stmt = select(Message.content).where(
+                Message.session_id == session_id,
+                Message.run_id == run_id,
+                Message.role == role,
+                Message.sequence == sequence,
             )
             return await db.scalar(stmt)

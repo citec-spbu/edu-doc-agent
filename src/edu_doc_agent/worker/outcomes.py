@@ -69,6 +69,7 @@ class WaitingForInputOutcome:
     """Граф приостановился (interrupt) и ждёт ответа пользователя."""
 
     question: PendingQuestion
+    files: tuple[OutputFileSpec, ...] = field(default_factory=tuple)
     kind: Literal["waiting_for_input"] = "waiting_for_input"
 
 
@@ -83,6 +84,9 @@ def completed(
     return CompletedOutcome(reply=reply, files=tuple(files))
 
 
-def waiting_for_input(question: PendingQuestion) -> WaitingForInputOutcome:
+def waiting_for_input(
+    question: PendingQuestion,
+    files: tuple[OutputFileSpec, ...] | list[OutputFileSpec] = (),
+) -> WaitingForInputOutcome:
     """Хелпер для создания результата waiting_for_input."""
-    return WaitingForInputOutcome(question=question)
+    return WaitingForInputOutcome(question=question, files=tuple(files))

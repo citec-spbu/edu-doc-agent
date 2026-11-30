@@ -109,6 +109,36 @@ def test_footnotes_after_vector_rule_are_dropped() -> None:
     assert not any("Сноска номер" in t for t in texts)  # черта — линия, на обеих страницах
 
 
+def test_footnote_marks_in_text_are_dropped() -> None:
+    texts = [b.text for b in parse_document(FIXTURES / "standard_footnote-marks_01.pdf").blocks]
+    assert "1. Программы разрабатываются организацией." in texts  # не «организацией10.»
+    # номер перенёсся на новую строку вместе с точкой — точка вернулась к своей строке
+    assert "Программы утверждаются организацией." in texts
+    assert "объем 144 часа" in texts  # мелкий шрифт на базовой линии — не сноска
+
+
+def test_power_after_unit_is_not_a_footnote_mark() -> None:
+    blocks = parse_document(FIXTURES / "standard_unit-power_01.pdf").blocks
+    # степени после «м» и «m» остаются, номер сноски после слова «студента» — нет
+    assert blocks[1].text == "1. Площадь аудитории 24 м2 на группу, объем 3 m3 на студента."
+
+
+def test_cell_without_border_keeps_its_text() -> None:
+    table, frame = [b for b in parse_document(FIXTURES / "standard_table-hole_01.pdf").blocks
+                    if b.rows]  # fmt: skip
+    assert table.rows[1] == ["31.05.04", "Остеопатия", "Врач - остеопат"]
+    assert table.rows[2] == ["31.05.05", "Медицинская кибернетика", "Врач"]
+    # в позиции без рамки — только хвост названия из соседней ячейки: он не её текст
+    assert table.rows[3][0] == "31.05.06" and table.rows[3][2] == ""
+    # строка рамки с одной ячейкой: вылезший за рамку текст не становится второй ячейкой
+    assert frame.rows[1][1] == ""
+
+
+def test_table_wider_than_page() -> None:
+    (table,) = [b for b in parse_document(FIXTURES / "standard_wide-table_01.pdf").blocks if b.rows]
+    assert table.rows == [["Код", "Наименование"], ["A/01.3", "Разработка кода"]]
+
+
 def test_scan_without_text_layer(tmp_path: Path) -> None:
     scan = tmp_path / "scan.pdf"
     scan.write_bytes(

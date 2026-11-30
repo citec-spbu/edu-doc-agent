@@ -11,7 +11,8 @@
 import argparse
 import asyncio
 import sys
-from collections.abc import Iterable, Sequence
+import time
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,11 +60,19 @@ async def load_documents(
     embedder: Embedder,
     *,
     prune: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> LoadResult:
-    """Записать документы в базу. Эмбеддинги считаются до транзакции, она короткая."""
+    """Записать документы в базу. Эмбеддинги считаются до транзакции, она короткая.
+
+    `progress` получает строку о каждом документе: эмбеддинги для большого корпуса на CPU
+    считаются десятки минут, и без неё загрузка выглядит зависшей.
+    """
     result = LoadResult()
-    for doc in documents:
+    report = progress or (lambda _: None)
+    for number, doc in enumerate(documents, 1):
         doc_id, edition = doc.document.doc_id, doc.document.edition
+        prefix = f"[{number}/{len(documents)}] {doc_id}"
+        started = time.monotonic()
         rows = [fragment_row(f) for f in doc.fragments]
         stored_document = await dao.get_document(doc_id)
         stored = await dao.list_fragments(doc_id, with_embedding=True)
@@ -76,6 +85,7 @@ async def load_documents(
                 if changed:
                     await dao.update_document(doc_id, changed)
                 result.unchanged.append(doc_id)
+                report(f"{prefix}: без изменений")
                 continue
 
         known = {_input(r["path"], r["context"], r["text"]): r["embedding"] for r in stored}
@@ -83,6 +93,7 @@ async def load_documents(
             dict.fromkeys(key for f in doc.fragments if (key := embedding_input(f)) not in known)
         )
         if missing:
+            report(f"{prefix}: эмбеддинги для {len(missing)} фрагментов…")
             vectors = await asyncio.to_thread(embedder.embed, missing)
             known |= dict(zip(missing, vectors, strict=True))
             result.embedded += len(missing)
@@ -91,6 +102,10 @@ async def load_documents(
 
         await dao.replace_document(document_row(doc), rows)
         result.loaded.append(doc_id)
+        report(
+            f"{prefix}: записано {len(rows)} фрагментов, эмбеддингов {len(missing)}, "
+            f"{time.monotonic() - started:.0f} с"
+        )
 
     if prune:
         result.removed = await dao.delete_documents_except([d.document.doc_id for d in documents])
@@ -122,7 +137,14 @@ async def _run(args: argparse.Namespace) -> int:
     from edu_doc_agent.llm.embeddings import OllamaEmbedder
     from edu_doc_agent.llm.openai_compat import LLMError
 
+    print("Разбор PDF и нарезка…", file=sys.stderr, flush=True)
+    started = time.monotonic()
     documents, failures = build(args.manifest, args.overrides)
+    print(
+        f"Собрано документов: {len(documents)} за {time.monotonic() - started:.0f} с",
+        file=sys.stderr,
+        flush=True,
+    )
     documents, errors = _loadable(documents)
     errors = failures + errors
     for error in errors:
@@ -136,7 +158,13 @@ async def _run(args: argparse.Namespace) -> int:
     embedder = OllamaEmbedder.from_settings(settings)
     try:
         dao = RegulationDAO(async_sessionmaker(engine, expire_on_commit=False))
-        result = await load_documents(dao, documents, embedder, prune=args.prune and not errors)
+        result = await load_documents(
+            dao,
+            documents,
+            embedder,
+            prune=args.prune and not errors,
+            progress=lambda line: print(line, file=sys.stderr, flush=True),
+        )
     except LLMError as error:
         print(
             f"ОШИБКА эмбеддингов: {error}\n"

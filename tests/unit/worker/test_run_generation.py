@@ -81,11 +81,18 @@ def test_old_job_on_last_try_cannot_claim_recovered_run(
         run = await dao.create_queued_run("synthetic-session")
         run.reconcile_attempts = 2
         logic = AsyncMock(return_value=None, side_effect=asyncio.CancelledError)
-        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        monkeypatch.setattr(tasks, "GraphSessionAdapter", lambda **_: logic)
+        base_ctx = {
+            "dao": dao,
+            "graph": object(),
+            "document_dao": object(),
+            "message_dao": object(),
+            "storage": object(),
+        }
         # Старые API-задачи не имеют поколения в payload и относятся к поколению 0.
         payload = {"expected_reconcile_attempts": generation} if generation else {}
         result = await tasks.process_session_task(
-            {"dao": dao, "job_try": 3}, run.session_id, str(run.id), **payload
+            {**base_ctx, "job_try": 3}, run.session_id, str(run.id), **payload
         )
         assert result["status"] == "skipped"
         assert run.status == "queued"
@@ -95,7 +102,7 @@ def test_old_job_on_last_try_cannot_claim_recovered_run(
         # Штатный retry сохраняет поколение, а счётчик ARQ начинается заново.
         with pytest.raises(asyncio.CancelledError):
             await tasks.process_session_task(
-                {"dao": dao, "job_try": 1},
+                {**base_ctx, "job_try": 1},
                 run.session_id,
                 str(run.id),
                 expected_reconcile_attempts=2,
@@ -103,7 +110,7 @@ def test_old_job_on_last_try_cannot_claim_recovered_run(
         assert run.status == "queued"
         logic.side_effect = None
         result = await tasks.process_session_task(
-            {"dao": dao, "job_try": 2},
+            {**base_ctx, "job_try": 2},
             run.session_id,
             str(run.id),
             expected_reconcile_attempts=2,

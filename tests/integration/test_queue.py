@@ -12,7 +12,6 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -48,6 +47,7 @@ from edu_doc_agent.config import Settings
 from edu_doc_agent.dao import DocumentDAO, LocalFileStorage, MessageDAO, Run, SessionRunDAO
 from edu_doc_agent.worker import OutputFileSpec, PendingQuestion, completed, waiting_for_input
 from tests.integration.dao.support import Database
+from tests.integration.worker_fakes import install_session_logic
 
 pytestmark = pytest.mark.integration
 
@@ -69,6 +69,13 @@ def queue_database(
     monkeypatch.setitem(main.app.dependency_overrides, get_document_dao, lambda: document_dao)
     settings = importlib.import_module("edu_doc_agent.worker.settings")
     monkeypatch.setattr(settings, "SessionRunDAO", lambda: dao)
+    graph_settings = Settings(
+        _env_file=None,
+        database_url=migrated_database.url.render_as_string(hide_password=False),
+    )
+    graph_session = importlib.import_module("edu_doc_agent.orchestration.session")
+    monkeypatch.setattr(graph_session, "get_settings", lambda: graph_settings)
+    monkeypatch.setattr(settings, "get_settings", lambda: graph_settings)
     try:
         yield migrated_database
     finally:
@@ -173,9 +180,11 @@ def test_http_to_redis_to_worker(redis_dsn: str, monkeypatch: pytest.MonkeyPatch
     async def scenario() -> None:
         settings = importlib.import_module("edu_doc_agent.worker.settings")
         tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-        sleep = AsyncMock()
-        # Сохраняем реальный asyncio.sleep для ARQ; подменяем только ссылку в tasks.
-        monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=sleep))
+
+        async def logic(session_id: str):
+            return completed()
+
+        install_session_logic(monkeypatch, tasks, logic)
         async with queue(redis_dsn, monkeypatch) as (pool, name, _):
             factory = AsyncMock(return_value=pool)
             monkeypatch.setattr(main, "create_pool", factory)
@@ -228,7 +237,6 @@ def test_http_to_redis_to_worker(redis_dsn: str, monkeypatch: pytest.MonkeyPatch
                         "session_id": "integration-session",
                         "run_id": body["run_id"],
                     }
-                    sleep.assert_awaited_once_with(3)
                     async with httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=main.app), base_url="http://test"
                     ) as client:
@@ -332,7 +340,7 @@ def test_reply_enqueue_failure_restores_same_question_and_retry_completes(
             ],
         )
 
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -367,7 +375,10 @@ def test_reply_enqueue_failure_restores_same_question_and_retry_completes(
                 assert failed.status_code == 503
                 restored = (await client.get(session_url)).json()
                 assert restored["active_run"]["question"] == pending
-                assert [(m["role"], m["sequence"]) for m in restored["messages"]] == [("user", 0)]
+                assert [(m["role"], m["sequence"]) for m in restored["messages"]] == [
+                    ("user", 0),
+                    ("assistant", 0),
+                ]
 
                 accepted = await client.post(
                     f"{run_url}/reply", json={"question_id": question_id, "answer": "02.03.02"}
@@ -399,6 +410,7 @@ def test_reply_enqueue_failure_restores_same_question_and_retry_completes(
                 snapshot = (await client.get(session_url)).json()
                 assert [(m["role"], m["sequence"], m["content"]) for m in snapshot["messages"]] == [
                     ("user", 0, _PROCESS_PAYLOAD["message"]),
+                    ("assistant", 0, question),
                     ("user", 2, "02.03.02"),
                     ("assistant", 2, "Проверка завершена"),
                 ]
@@ -417,7 +429,7 @@ def test_reply_replay_after_worker_advances_does_not_answer_new_question(
         # У двух последовательных вопросов даже текст может совпасть.
         return waiting_for_input(PendingQuestion("confirmation", "Подтвердить изменения?"))
 
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
     monkeypatch.setattr(router, "ENQUEUE_DEADLINE_SECONDS", 5)
 
     async def scenario() -> None:
@@ -458,7 +470,9 @@ def test_reply_replay_after_worker_advances_does_not_answer_new_question(
                 assert snapshot["active_run"]["question"] == after
                 assert [(m["role"], m["sequence"]) for m in snapshot["messages"]] == [
                     ("user", 0),
+                    ("assistant", 0),
                     ("user", 1),
+                    ("assistant", 1),
                 ]
 
                 _age_reconcile_run(queue_database, run_id)
@@ -493,7 +507,7 @@ def test_reconciler_recovers_resume_step_through_real_arq(
         seen_resumes.append(context["resume_seq"])
         return completed("Возобновление завершено")
 
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -549,7 +563,7 @@ def test_cancel_queued_run_skips_job_and_conflicts_with_running(
             await finish.wait()
             return completed()
 
-        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        install_session_logic(monkeypatch, tasks, logic)
         async with queue(redis_dsn, monkeypatch) as (pool, name, _):
             monkeypatch.setattr(main.app.state, "redis_pool", pool, raising=False)
             async with httpx.AsyncClient(
@@ -590,7 +604,7 @@ def test_reconciler_recovers_stale_running_through_real_arq(
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
     logic = AsyncMock(return_value=None)
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -632,7 +646,7 @@ def test_reconciler_recovers_lost_queued_through_real_arq(
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
     logic = AsyncMock(return_value=None)
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -707,7 +721,7 @@ def test_reconciler_unknown_redis_write_outcome_preserves_generation_and_execute
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
     logic = AsyncMock(return_value=None)
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -764,7 +778,7 @@ def test_saved_arq_failure_confirms_delivery_and_allows_recovery(
     reconciler_class = importlib.import_module("edu_doc_agent.worker.reconciler").RunReconciler
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
     logic = AsyncMock(return_value=None)
-    monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+    install_session_logic(monkeypatch, tasks, logic)
 
     async def scenario() -> None:
         async with queue(redis_dsn, monkeypatch) as (pool, name, identifiers):
@@ -850,7 +864,7 @@ def test_reconciler_returning_old_runner_cannot_modify_the_recovered_owner(
                 new_started.set()
                 await new_finish.wait()
 
-            monkeypatch.setattr(tasks, "_stub_session_logic", new_logic)
+            install_session_logic(monkeypatch, tasks, new_logic)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=main.app), base_url="http://test"
             ) as client:
@@ -922,17 +936,51 @@ def test_local_api_and_arq_cli_process_a_session(
                 f"main.create_pool = partial(create_pool, default_queue_name={name!r})\n"
                 "app = main.app\n"
             )
-            (tmp_path / "local_worker.py").write_text(
-                "from edu_doc_agent.worker.settings import WorkerSettings\n"
-                f"WorkerSettings.queue_name = {name!r}\n"
-            )
+            worker_source = """\
+import edu_doc_agent.worker.settings as settings
+from edu_doc_agent.llm import FakeChatModel
+from edu_doc_agent.orchestration.deps import GraphDeps
+from langchain_core.messages import AIMessage
+from langgraph.store.memory import InMemoryStore
+
+def fake_model(role):
+    if role == "orchestrator":
+        call = {"name": "OrchestratorDecision", "args": {"kind": "question"}, "id": "route"}
+    else:
+        args = {"answer": "Детерминированный ответ графа"}
+        call = {"name": "QAAnswer", "args": args, "id": "answer"}
+    return FakeChatModel(messages=iter([AIMessage(content="", tool_calls=[call])]))
+
+settings.default_deps = lambda store, storage=None: GraphDeps(
+    models=fake_model, store=store or InMemoryStore(), storage=storage
+)
+WorkerSettings = settings.WorkerSettings
+WorkerSettings.queue_name = __QUEUE__
+""".replace("__QUEUE__", repr(name))
+            (tmp_path / "local_worker.py").write_text(worker_source)
             environment = {
                 "PATH": os.environ.get("PATH", ""),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "REDIS_URL": redis_dsn,
                 "LOG_LEVEL": "INFO",
                 "DATABASE_URL": queue_database.url.render_as_string(hide_password=False),
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
             }
+            setup_tables = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "edu_doc_agent.orchestration.init_db",
+                ],
+                cwd=tmp_path,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert setup_tables.returncode == 0, setup_tables.stdout + setup_tables.stderr
             processes = []
             api_log = tmp_path / "api.log"
             worker_log = tmp_path / "worker.log"
@@ -994,6 +1042,16 @@ def test_local_api_and_arq_cli_process_a_session(
                         "session_id": "local-synthetic",
                         "run_id": body["run_id"],
                     }
+                    message_dao = main.app.dependency_overrides[get_message_dao]()
+                    assert (
+                        await message_dao.get_message_content(
+                            session_id="local-synthetic",
+                            run_id=UUID(body["run_id"]),
+                            role="assistant",
+                            sequence=0,
+                        )
+                        == "Детерминированный ответ графа"
+                    )
                     assert body["run_id"] in worker_log.read_text()
                     assert all(process.poll() is None for process in processes)
                 finally:
@@ -1310,8 +1368,12 @@ def test_arq_records_terminal_failure(
     async def scenario() -> None:
         settings = importlib.import_module("edu_doc_agent.worker.settings")
         tasks = importlib.import_module("edu_doc_agent.worker.tasks")
-        sleep = AsyncMock(side_effect=RuntimeError("synthetic task error"))
-        monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=sleep))
+
+        async def fail_logic(session_id: str):
+            raise RuntimeError("synthetic task error")
+
+        if failure == "task-error":
+            install_session_logic(monkeypatch, tasks, fail_logic)
         async with queue(redis_dsn, monkeypatch) as (pool, name, _):
             main.app.state.redis_pool = pool
             async with httpx.AsyncClient(
@@ -1337,10 +1399,6 @@ def test_arq_records_terminal_failure(
                 try:
                     await asyncio.wait_for(worker.async_run(), timeout=5)
                     assert worker.jobs_failed == 1
-                    if failure == "task-error":
-                        sleep.assert_awaited_once_with(3)
-                    else:
-                        sleep.assert_not_called()
                     info = await Job(run_id, pool, _queue_name=name).result_info()
                     assert info is not None and not info.success
                     assert await pool.zcard(name) == 0
@@ -1361,11 +1419,11 @@ def test_arq_timeout_fails_run_and_allows_a_new_post(
         tasks = importlib.import_module("edu_doc_agent.worker.tasks")
         started = asyncio.Event()
 
-        async def wait_for_timeout(delay: float) -> None:
+        async def wait_for_timeout(session_id: str) -> None:
             started.set()
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=wait_for_timeout))
+        install_session_logic(monkeypatch, tasks, wait_for_timeout)
         # Меняется единственная настройка, из которой ARQ и hook старта берут бюджет.
         # Внутренний execution_timeout Runner не используется.
         monkeypatch.setattr(settings.WorkerSettings, "job_timeout", 0.2)
@@ -1425,12 +1483,17 @@ def test_worker_shutdown_leaves_job_queued_for_retry(
         settings = importlib.import_module("edu_doc_agent.worker.settings")
         tasks = importlib.import_module("edu_doc_agent.worker.tasks")
         started = asyncio.Event()
+        calls = 0
 
-        async def wait_for_shutdown(delay: float) -> None:
+        async def wait_for_shutdown(session_id: str):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                return completed()
             started.set()
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=wait_for_shutdown))
+        install_session_logic(monkeypatch, tasks, wait_for_shutdown)
         async with queue(redis_dsn, monkeypatch) as (pool, name, _):
             main.app.state.redis_pool = pool
             async with httpx.AsyncClient(
@@ -1466,8 +1529,6 @@ def test_worker_shutdown_leaves_job_queued_for_retry(
 
                     # Новый worker должен выполнить тот же run, а не пропустить
                     # его из-за оставшегося в PostgreSQL статуса running.
-                    sleep = AsyncMock()
-                    monkeypatch.setattr(tasks, "asyncio", SimpleNamespace(sleep=sleep))
                     retry_worker = create_worker(
                         settings.WorkerSettings,
                         redis_pool=pool,
@@ -1488,7 +1549,6 @@ def test_worker_shutdown_leaves_job_queued_for_retry(
                             "run_id": run_id,
                         }
                         assert (await client.get(status_url)).json()["status"] == "completed"
-                        sleep.assert_awaited_once_with(3)
                     finally:
                         await retry_worker.close()
                 finally:
