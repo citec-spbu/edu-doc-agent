@@ -65,6 +65,7 @@ class SessionSummary:
     updated_at: datetime
     last_run_status: str | None
     documents_count: int
+    last_message_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1044,7 @@ class SessionRunDAO:
                 Session.description,
                 Session.created_at,
                 last_activity.label("last_activity"),
+                message_stats_sq.c.last_message_at,
                 latest_run_sq.c.run_status,
                 func.coalesce(doc_stats_sq.c.documents_count, 0).label("documents_count"),
             )
@@ -1071,6 +1073,7 @@ class SessionRunDAO:
                     updated_at=row.last_activity,
                     last_run_status=row.run_status,
                     documents_count=int(row.documents_count),
+                    last_message_at=row.last_message_at,
                 )
                 for row in result.all()
             ]

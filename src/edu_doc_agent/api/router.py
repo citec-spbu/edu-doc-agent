@@ -531,6 +531,7 @@ async def list_sessions(
                 updated_at=item.updated_at,
                 last_run_status=item.last_run_status,
                 documents_count=item.documents_count,
+                last_message_at=item.last_message_at,
             )
             for item in summaries
         ]

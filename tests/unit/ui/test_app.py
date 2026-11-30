@@ -1,0 +1,1107 @@
+import json
+import re
+from pathlib import Path
+from unittest.mock import Mock
+
+import httpx
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
+
+SESSIONS = "/api/v1/sessions"
+SESSION_PATH = re.compile(r"^/api/v1/sessions/([^/]+)$")
+
+
+@pytest.fixture
+def http(http):
+    """Keep server projects across AppTest instances and count session calls separately."""
+    handler, _ = http
+    outer = Mock(return_value=httpx.Response(200, json={"items": []}))
+    outer.snapshot = None
+    outer.sessions = {}
+    outer.session_requests = []
+    outer.session_error = {}
+    runs = {}
+    requests = []
+
+    def route(request):
+        method, path = request.method, request.url.path
+        session_path = SESSION_PATH.fullmatch(path)
+        if path == SESSIONS or session_path:
+            outer.session_requests.append(request)
+            if (method, path) in outer.session_error:
+                return outer.session_error[method, path]
+            if path == SESSIONS:
+                if method == "GET":
+                    return httpx.Response(200, json={"items": list(outer.sessions.values())[::-1]})
+                session_id = f"test-project-{len(outer.sessions) + 1}"
+                metadata = {"session_id": session_id, **json.loads(request.content)}
+                outer.sessions[session_id] = metadata
+                return httpx.Response(201, json=metadata)
+            session_id = session_path[1]
+            if session_id not in outer.sessions:
+                return httpx.Response(404)
+            metadata = outer.sessions[session_id]
+            if method == "PATCH":
+                metadata.update(json.loads(request.content))
+                return httpx.Response(200, json=metadata)
+            snapshot = outer.snapshot(request) if callable(outer.snapshot) else outer.snapshot
+            if snapshot is None:
+                documents = outer(httpx.Request("GET", str(request.url) + "/documents"))
+                run = runs.get(session_id)
+                snapshot = {
+                    "documents": documents.json()["items"],
+                    "active_run": run if run and run["status"] in ("queued", "running") else None,
+                    "last_run": run,
+                }
+            return httpx.Response(200, json={**metadata, **snapshot})
+        requests.append(request)
+        response = outer(request)
+        if response.is_success and (path.endswith("/process") or "/runs/" in path):
+            runs[path.split("/")[4]] = response.json()
+        return response
+
+    handler.side_effect = route
+    return outer, requests
+
+
+APP_FILE = Path(__file__).parents[3] / "ui" / "app.py"
+
+
+def button(app, label):
+    return next(item for item in app.button if item.label == label)
+
+
+def text_input(app, label):
+    return next(item for item in app.text_input if item.label == label)
+
+
+def document_button(app):
+    return next(item for item in app.button if item.key == "open_attachments")
+
+
+def app_with_project():
+    """Existing-workspace scenarios start by explicitly creating a project."""
+    app = AppTest.from_file(APP_FILE).run()
+    if "projects" in app.session_state and not app.session_state["projects"]:
+        text_input(app, "Название ОП").set_value("Тестовый проект")
+        button(app, "Создать").click().run()
+    return app
+
+
+def test_start_poll_and_rerun_never_posts_again(http):
+    handler, requests = http
+    status = "running"
+
+    def respond(request):
+        if request.method == "POST":
+            return httpx.Response(202, json=RUN)
+        if "/runs/" in request.url.path:
+            return httpx.Response(200, json={**RUN, "status": status})
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    app.chat_input[0].set_value("Сверь документы с ФГОС").run()
+    assert not app.exception
+    assert app.chat_input[0].proto.disabled  # ждём ответа
+    assert app.query_params["run_id"] == "run-1"
+    status = "completed"
+    app.run()
+    app.run()
+    assert not app.exception
+    assert not app.chat_input[0].proto.disabled
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 1
+    assert json.loads(posts[0].content) == {"message": "Сверь документы с ФГОС"}
+    get_count = len(requests)
+    app.run()
+    assert len(requests) == get_count  # terminal run no longer polled
+
+
+def test_url_restore_and_workspace_switch(http):
+    handler, requests = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = lambda request: SNAPSHOT if request.url.path.endswith("/session") else None
+
+    def respond(request):
+        if "/runs/" in request.url.path:
+            return httpx.Response(200, json={**RUN, "status": "waiting_for_input"})
+        return httpx.Response(200, json={"items": [DOC] if "/session/" in request.url.path else []})
+
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE)
+    app.query_params.update(session_id="session", run_id="stale-run")
+    app.run()
+    assert not app.exception
+    assert app.query_params["run_id"] == "run-1"
+    assert app.session_state["projects"]["session"].documents[0].id == "doc-1"
+    document_button(app).click().run()
+    assert button(app, "Удалить").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
+    text_input(app, "Название ОП").set_value("Другой проект")
+    button(app, "Создать").click().run()
+    assert not app.exception
+    assert app.session_state["selected_session"] != "session"
+    assert "run_id" not in app.query_params
+    button(app, "Проект session").click().run()
+    assert app.query_params["run_id"] == "run-1"
+    assert all(request.method == "GET" for request in requests)
+
+
+def test_sidebar_reorders_projects_after_new_message(http):
+    handler, _ = http
+    stamps = {name: f"2026-11-28T10:0{index}:00Z" for index, name in enumerate("abcn")}
+    handler.sessions.update(
+        a={"session_id": "a", "title": "Older chat", "last_message_at": stamps["a"]},
+        b={"session_id": "b", "title": "Newer chat", "last_message_at": stamps["b"]},
+        c={"session_id": "c", "title": "Empty project", "created_at": stamps["c"]},
+    )
+    sent = False
+
+    def snapshot(request):
+        session_id = request.url.path.rsplit("/", 1)[-1]
+        message = {
+            **MESSAGE,
+            "role": "assistant",
+            "created_at": stamps[session_id],
+        }
+        messages = [message]
+        if session_id == "a" and sent:
+            messages.append({**MESSAGE, "id": "new-message", "created_at": stamps["n"]})
+        return {"messages": messages}
+
+    def respond(request):
+        nonlocal sent
+        if request.method == "POST":
+            sent = True
+            return httpx.Response(202, json={**RUN, "status": "completed"})
+        return httpx.Response(200, json={"items": []})
+
+    handler.snapshot = snapshot
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE).run()
+
+    def order():
+        return [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+
+    assert app.query_params["session_id"] == "b"
+    assert order() == ["select_b", "select_a", "select_c"]
+    button(app, "Older chat").click().run()
+    assert order() == ["select_b", "select_a", "select_c"]
+    app.chat_input[0].set_value("Новая реплика").run()
+    assert not app.exception
+    assert order() == ["select_a", "select_b", "select_c"]
+
+
+def test_failed_process_reports_unknown_run_without_retry(http):
+    handler, requests = http
+
+    def respond(request):
+        if request.method == "POST":
+            return httpx.Response(409)
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    app.chat_input[0].set_value("Сверь документы").run()
+    app.run()
+    assert not app.exception
+    assert "run_id" not in app.query_params
+    assert any("неизвестен" in item.value for item in app.error)
+    assert sum(request.method == "POST" for request in requests) == 1
+
+
+def test_download_and_hidden_deletion_can_be_retried(http):
+    handler, requests = http
+    deleted = False
+    delete_count = 0
+
+    def respond(request):
+        nonlocal deleted, delete_count
+        if request.method == "DELETE":
+            delete_count += 1
+            deleted = True
+            return httpx.Response(500 if delete_count == 1 else 204)
+        if request.url.path.endswith("/doc-1"):
+            return httpx.Response(200, content=b"%PDF-synthetic\x00")
+        return httpx.Response(200, json={"items": [] if deleted else [DOC]})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    document_button(app).click().run()
+    project = app.session_state["projects"][session_id]
+    assert project.downloads["doc-1"] == b"%PDF-synthetic\x00"
+    assert any(item.proto.label == "Скачать" for item in app.get("download_button"))
+    button(app, "Удалить").click().run()
+    assert delete_count == 0
+    app.button(key="confirm_single_delete").click().run()
+    assert not app.exception
+    assert project.documents == []
+    assert "doc-1" in project.pending_deletes
+    app.run()
+    assert delete_count == 1
+    button(app, "Повторить удаление").click().run()
+    assert not app.exception
+    assert delete_count == 2 and project.pending_deletes == {}
+    assert not project.downloads
+
+
+def test_poll_error_keeps_running_state_and_no_extra_process(http):
+    handler, requests = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = {**SNAPSHOT, "active_run": {**RUN, "status": "running"}}
+    fail = False
+
+    def respond(request):
+        if "/runs/" in request.url.path:
+            if fail:
+                raise httpx.ConnectError("private URL")
+            return httpx.Response(200, json={**RUN, "status": "running"})
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE)
+    app.query_params.update(session_id="session", run_id="run-1")
+    app.run()
+    fail = True
+    app.run()
+    assert not app.exception
+    assert app.chat_input[0].proto.disabled
+    assert app.session_state["projects"]["session"].run.status == "running"
+    assert any("последнее известное" in error.value for error in app.error)
+    assert not any("private" in error.value for error in app.error)
+    assert all(request.method == "GET" for request in requests)
+
+
+def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import streamlit as st
+
+    handler, requests = http
+    uploaded = []
+    submissions = []
+
+    def chat_input(*args, **kwargs):
+        return submissions.pop(0) if submissions else None
+
+    monkeypatch.setattr(st, "chat_input", chat_input)
+
+    def respond(request):
+        if request.url.path.endswith("/process"):
+            return httpx.Response(202, json=RUN)
+        if request.method == "POST":
+            uploaded.append(request.content)
+            if len(uploaded) == 2:
+                return httpx.Response(413)
+            return httpx.Response(201, json=DOC)
+        if "/runs/" in request.url.path:
+            return httpx.Response(200, json={**RUN, "status": "completed"})
+        return httpx.Response(200, json={"items": [DOC] if uploaded else []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    assert not uploaded
+    submissions.append(
+        SimpleNamespace(
+            text="Проверь документы",
+            files=[
+                SimpleNamespace(
+                    name="a.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-a").getvalue
+                ),
+                SimpleNamespace(
+                    name="b.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-b").getvalue
+                ),
+                SimpleNamespace(
+                    name="c.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-c").getvalue
+                ),
+            ],
+        )
+    )
+    app.run()
+    assert not app.exception
+    assert len(uploaded) == 3
+    assert b"%PDF-a" in uploaded[0] and b"%PDF-b" in uploaded[1]
+    assert any("Загружено: 2; не подтверждено: 1" in item.value for item in app.caption)
+    assert any(
+        item.label == "Результаты загрузки" and not item.proto.expanded for item in app.expander
+    )
+    assert any(item.value == "b.pdf: Не подтверждено" for item in app.text)
+    assert any("мог сохраниться" in notice.value for notice in app.warning)
+    app.run()
+    assert len(uploaded) == 3
+    processes = [request for request in requests if request.url.path.endswith("/process")]
+    assert len(processes) == 1  # текст — запрос после загрузки файлов
+    assert json.loads(processes[0].content)["message"] == "Проверь документы"
+
+
+def test_workspaces_survive_new_streamlit_session_and_root_url(http):
+    handler, _ = http
+    app = app_with_project()
+    first_id = app.session_state["selected_session"]
+    text_input(app, "Название ОП").set_value("Сохранённая область")
+    app.text_area[0].set_value("Сохранённое описание")
+    button(app, "Создать").click().run()
+    second_id = app.session_state["selected_session"]
+    assert second_id != first_id
+    refreshed = AppTest.from_file(APP_FILE).run()
+    assert not refreshed.exception
+    assert refreshed.session_state["selected_session"] == second_id
+    assert len(refreshed.session_state["projects"]) == 2
+    project = refreshed.session_state["projects"][second_id]
+    assert project.name == "Сохранённая область" and project.description == "Сохранённое описание"
+    assert refreshed.query_params["session_id"] == second_id
+    assert [(r.method, r.url.path) for r in handler.session_requests[-2:]] == [
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/{second_id}"),
+    ]
+    again = AppTest.from_file(APP_FILE)
+    again.query_params["session_id"] = first_id
+    again.run()
+    assert again.session_state["selected_session"] == first_id
+
+
+def test_saved_run_is_read_again_after_reload_without_process(http):
+    handler, requests = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+    }
+    restored = AppTest.from_file(APP_FILE).run()
+    assert not restored.exception
+    project = restored.session_state["projects"][restored.session_state["selected_session"]]
+    assert project.run_id == "run-1" and project.run.status == "completed"
+    assert project.documents[0].id == "doc-1"
+    assert restored.chat_message[1].markdown[0].value == "Найдено 2 нарушения."
+    assert not requests
+
+
+def test_session_list_failure_allows_retry_without_creating_an_empty_workspace(http):
+    handler, _ = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.session_error["GET", SESSIONS] = httpx.Response(503, text="private details")
+    app = AppTest.from_file(APP_FILE).run()
+    assert "projects" not in app.session_state
+    assert "Не удалось загрузить список проектов" in app.error[0].value
+    assert "private" not in app.error[0].value
+    handler.session_error.clear()
+    button(app, "Загрузить список снова").click().run()
+    assert app.session_state["selected_session"] == "session"
+    assert all(request.method == "GET" for request in handler.session_requests)
+
+
+def test_missing_url_session_is_not_created_and_snapshot_failure_allows_retry(http):
+    handler, _ = http
+    handler.sessions.update(session={"session_id": "session"})
+    handler.session_error["GET", f"{SESSIONS}/session"] = httpx.Response(500)
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "unknown"
+    app.run()
+    assert "Проект из ссылки не найден" in app.warning[0].value
+    assert "Не удалось загрузить проект" in app.error[0].value
+    assert not app.chat_input
+    handler.session_error.clear()
+    button(app, "Загрузить проект снова").click().run()
+    assert app.query_params["session_id"] == "session"
+    assert set(app.session_state["projects"]) == {"session"}
+    assert all(request.method == "GET" for request in handler.session_requests)
+
+
+def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http):
+    app = app_with_project()
+    assert not app.exception
+    assert any(item.value == "Проекты" for item in app.sidebar.title)
+    assert app.sidebar.button[0].proto.type == "tertiary"
+    new_project = next(item for item in app.sidebar.expander if item.label == "＋ Новый проект")
+    assert [item.label for item in new_project.text_input] == ["Название ОП"]
+    assert not new_project.proto.expanded
+    labels = {item.label for item in app.expander}
+    assert "Технические детали" not in labels and "Сведения о запуске" not in labels
+    assert not app.get("button_group")  # вид запроса определяет система
+    chat = app.chat_input[0]
+    assert chat.proto.accept_file == 2
+    assert list(chat.proto.file_type) == [".pdf", ".docx", ".xlsx", ".zip"]
+    assert not app.get("file_uploader")
+    assert not any("Демонстрационные" in item.value for item in app.subheader)
+
+
+def test_text_is_sent_and_dialog_comes_from_server(http):
+    handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(202, json=RUN)
+        if request.method == "POST"
+        else httpx.Response(200, json={"items": []})
+    )
+    app = app_with_project()
+    handler.snapshot = lambda request: {
+        **SNAPSHOT,
+        "session_id": request.url.path.rsplit("/", 1)[-1],
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+        "documents": [],
+    }
+    app.chat_input[0].set_value("Какие компетенции в РПД?").run()
+    assert not app.exception
+    posts = [request for request in requests if request.method == "POST"]
+    assert json.loads(posts[0].content) == {"message": "Какие компетенции в РПД?"}
+    assert [message.name for message in app.chat_message] == ["user", "assistant"]
+    assert app.chat_message[1].markdown[0].value == "Найдено 2 нарушения."
+
+
+def test_new_project_requires_name_and_keeps_existing_workspaces(http):
+    app = app_with_project()
+    first = app.session_state["selected_session"]
+    text_input(app, "Название ОП").set_value("   ")
+    button(app, "Создать").click().run()
+    assert len(app.session_state["projects"]) == 1
+    assert app.session_state["selected_session"] == first
+    assert any("Введите название" in warning.value for warning in app.warning)
+
+
+def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(http):
+    handler, requests = http
+    documents = [
+        {**DOC, "id": f"doc-{index}", "filename": f"synthetic-{index}.pdf"} for index in range(3)
+    ]
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        return httpx.Response(200, content=b"synthetic binary file")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    assert not app.session_state["attachments_open"]
+    assert not app.get("download_button")
+    assert not requests  # The snapshot contains metadata; the panel has not fetched bytes.
+    document_button(app).click().run()
+    assert app.session_state["attachments_open"]
+    assert len(app.get("download_button")) == 4
+    assert len(requests) == 3
+    assert all(not item.proto.disabled for item in app.get("download_button"))
+    assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
+    assert not any(item.label == "Подготовить скачивание" for item in app.button)
+    app.run()
+    assert len(requests) == 3  # Cached immutable bytes survive reruns.
+    button(app, "Закрыть прикреплённые документы").click().run()
+    assert not app.get("download_button") and len(app.chat_input) == 1
+    document_button(app).click().run()
+    assert len(app.get("download_button")) == 4 and len(requests) == 3
+
+
+def test_unavailable_file_has_disabled_download_and_safe_error(http):
+    handler, requests = http
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": [DOC]})
+        return httpx.Response(500, text="private internal details")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    assert not app.exception
+    assert next(
+        item for item in app.get("download_button") if item.proto.label == "Скачать"
+    ).proto.disabled
+    all_button = next(
+        item for item in app.get("download_button") if item.proto.label == "Скачать все"
+    )
+    assert all_button.proto.disabled
+    assert any("Скачивание недоступно" in caption.value for caption in app.caption)
+    assert not any("private" in caption.value for caption in app.caption)
+
+
+def test_bulk_download_selection_and_unavailable_file(http):
+    handler, _ = http
+    documents = [{**DOC, "id": f"doc-{i}", "filename": f"file-{i}.pdf"} for i in range(2)]
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("doc-1"):
+            return httpx.Response(500)
+        return httpx.Response(200, content=b"data")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+
+    def bulk(label):
+        return next(item for item in app.get("download_button") if item.proto.label == label)
+
+    assert bulk("Скачать все").proto.disabled
+    assert bulk("Скачать выбранные").proto.disabled
+    app.checkbox[0].check().run()
+    assert not bulk("Скачать выбранные").proto.disabled
+    app.checkbox[1].check().run()
+    assert bulk("Скачать выбранные").proto.disabled
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    assert not app.checkbox
+
+
+def test_server_dialog_question_buttons_and_isolation_by_project(http):
+    handler, requests = http
+    first = {"id": None}
+    handler.side_effect = lambda request: (
+        httpx.Response(202, json={**RUN, "status": "queued"})
+        if request.method == "POST"
+        else httpx.Response(200, json={"items": []})
+    )
+
+    def snapshot(request):
+        session_id = request.url.path.rsplit("/", 1)[-1]
+        if session_id != first["id"]:
+            return None
+        return {**SNAPSHOT, "session_id": session_id, "messages": [MESSAGE]}
+
+    handler.snapshot = snapshot
+    app = AppTest.from_file(APP_FILE).run()
+    text_input(app, "Название ОП").set_value("Тестовый проект")
+    first["id"] = None
+    button(app, "Создать").click().run()
+    first["id"] = app.session_state["selected_session"]
+    app.session_state["projects"][first["id"]].documents_loaded = False
+    app.run()
+    assert [message.name for message in app.chat_message] == ["user", "assistant"]
+    assert app.chat_message[1].markdown[0].value == QUESTION["question"]
+    assert app.chat_input[0].placeholder.startswith("Ответьте на вопрос")
+    button(app, "Применить").click().run()
+    assert not app.exception
+    reply = next(request for request in requests if request.url.path.endswith("/reply"))
+    assert json.loads(reply.content) == {"question_id": "q-1", "answer": "Применить"}
+    text_input(app, "Название ОП").set_value("Другой проект")
+    button(app, "Создать").click().run()
+    assert not app.chat_message
+    assert any("Чем помочь" in item.value for item in app.markdown)
+
+
+def test_protocol_is_shown_once_under_the_final_reply_after_clarification(http):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    protocol = {**DOC, "filename": "Протокол.docx", "kind": "check_protocol", "run_id": "run-1"}
+    question = {**MESSAGE, "id": "m-2", "role": "assistant", "content": QUESTION["question"]}
+    answer = {**MESSAGE, "id": "m-3", "sequence": 1, "content": "Применить"}
+    reply = {**question, "id": "m-4", "sequence": 1, "content": "Проверка завершена."}
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+        "messages": [MESSAGE, question, answer, reply],
+        "documents": [protocol],
+    }
+    handler.return_value = httpx.Response(200, content=b"synthetic protocol")
+
+    app = AppTest.from_file(APP_FILE).run()
+
+    assert not app.exception
+    assert not app.chat_message[1].get("download_button")
+    assert app.chat_message[3].markdown[0].value == reply["content"]
+    downloads = app.chat_message[3].get("download_button")
+    assert len(downloads) == 1 and not downloads[0].proto.disabled
+    assert [request.url.path for request in requests] == [
+        "/api/v1/sessions/session/documents/doc-1"
+    ]
+    assert not app.chat_input[0].proto.disabled
+
+
+def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
+    app = app_with_project()
+    assert not app.get("popover")
+    assert document_button(app).label == "Документы · 0"
+    assert app.chat_input[0].placeholder.startswith("Попросите проверить документы")
+    assert not any("через ＋" in caption.value for caption in app.caption)
+    assert document_button(app).proto.type == "tertiary"
+    assert not document_button(app).proto.icon
+    document_button(app).click().run()
+    assert app.session_state["attachments_open"]
+    assert not app.get("popover")
+    assert any("через ＋" in caption.value for caption in app.caption)
+    assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
+    assert button(app, "Обновить список").key != button(app, "Закрыть прикреплённые документы").key
+    assert not button(app, "Обновить список").proto.help
+    assert not button(app, "Закрыть прикреплённые документы").proto.help
+    button(app, "Закрыть прикреплённые документы").click().run()
+    assert document_button(app).label == "Документы · 0"
+    assert not app.session_state["attachments_open"]
+
+
+def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
+    from ui.models import Document
+
+    handler, _ = http
+    app = app_with_project()
+    first_id = app.session_state["selected_session"]
+    text_input(app, "Название ОП").set_value("Второй проект")
+    button(app, "Создать").click().run()
+    selected = app.session_state["selected_session"]
+    project = app.session_state["projects"][selected]
+    project.documents = [Document(**{**DOC, "session_id": selected})]
+    project.pending_deletes = {"pending-document": "synthetic.pdf"}
+    next(item for item in app.button if item.key == f"edit_{selected}").click().run()
+    text_input(app, "Название проекта").set_value("  Обновлённое название  ")
+    next(item for item in app.text_area if item.label == "Описание проекта").set_value(
+        "  Описание  "
+    )
+    button(app, "Сохранить").click().run()
+    assert not app.exception
+    assert app.session_state["selected_session"] == selected
+    assert project.session_id == selected and project.name == "Обновлённое название"
+    assert project.description == "Описание"
+    assert project.documents[0].id == DOC["id"]
+    assert project.pending_deletes == {"pending-document": "synthetic.pdf"}
+    assert app.session_state["projects"][first_id].name == "Тестовый проект"
+    patch = handler.session_requests[-1]
+    assert (patch.method, patch.url.path) == ("PATCH", f"{SESSIONS}/{selected}")
+    assert json.loads(patch.content) == {"title": "Обновлённое название", "description": "Описание"}
+    restored = AppTest.from_file(APP_FILE).run()
+    assert not restored.exception
+    assert restored.session_state["selected_session"] == selected
+    assert restored.session_state["projects"][selected].name == "Обновлённое название"
+    assert restored.session_state["projects"][selected].description == "Описание"
+
+
+def test_edit_project_rejects_blank_name_without_changing_saved_data(http):
+    handler, _ = http
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    next(item for item in app.button if item.key == f"edit_{sid}").click().run()
+    text_input(app, "Название проекта").set_value("   ")
+    next(item for item in app.text_area if item.label == "Описание проекта").set_value(
+        "Не сохранять"
+    )
+    button(app, "Сохранить").click().run()
+    assert app.session_state["projects"][sid].name == "Тестовый проект"
+    assert app.session_state["projects"][sid].description == ""
+    assert not any(request.method == "PATCH" for request in handler.session_requests)
+    assert any("Введите название проекта" in warning.value for warning in app.warning)
+
+
+def test_empty_database_has_no_automatic_project(http):
+    handler, requests = http
+    app = AppTest.from_file(APP_FILE).run()
+    assert not app.exception
+    assert app.session_state["projects"] == {}
+    assert app.session_state["selected_session"] is None
+    assert "session_id" not in app.query_params
+    assert not requests
+    assert [(r.method, r.url.path) for r in handler.session_requests] == [("GET", SESSIONS)]
+    assert app.chat_input[0].proto.disabled
+    assert any(item.value == "Создайте первый проект" for item in app.subheader)
+    text_input(app, "Название ОП").set_value("Мой первый проект")
+    button(app, "Создать").click().run()
+    assert not app.exception
+    assert len(app.session_state["projects"]) == 1
+    sid = app.session_state["selected_session"]
+    assert app.session_state["projects"][sid].name == "Мой первый проект"
+    assert not app.chat_input[0].proto.disabled
+    restored = AppTest.from_file(APP_FILE).run()
+    assert restored.session_state["selected_session"] == sid
+    assert len(restored.session_state["projects"]) == 1
+
+
+def test_unconfirmed_create_and_edit_do_not_change_local_project_metadata(http):
+    handler, _ = http
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    handler.session_error["POST", SESSIONS] = httpx.Response(503)
+    text_input(app, "Название ОП").set_value("Новый")
+    button(app, "Создать").click().run()
+    assert set(app.session_state["projects"]) == {sid}
+    assert "Не удалось подтвердить создание" in app.error[0].value
+    handler.session_error["PATCH", f"{SESSIONS}/{sid}"] = httpx.Response(503)
+    app.button(key=f"edit_{sid}").click().run()
+    text_input(app, "Название проекта").set_value("Новое название")
+    button(app, "Сохранить").click().run()
+    assert app.session_state["projects"][sid].name == "Тестовый проект"
+    assert "Не удалось подтвердить сохранение" in app.error[0].value
+
+
+def test_pencil_edits_its_project_without_switching_active_project(http):
+    app = app_with_project()
+    first = app.session_state["selected_session"]
+    text_input(app, "Название ОП").set_value("Второй проект")
+    button(app, "Создать").click().run()
+    selected = app.session_state["selected_session"]
+    assert not any(item.label == "Редактировать проект" for item in app.expander)
+    next(item for item in app.button if item.key == f"edit_{first}").click().run()
+    text_input(app, "Название проекта").set_value("Переименован первый")
+    button(app, "Сохранить").click().run()
+    assert not app.exception
+    assert app.session_state["selected_session"] == selected
+    assert app.session_state["projects"][first].name == "Переименован первый"
+    assert app.session_state["projects"][selected].name == "Второй проект"
+    assert "editing_project" not in app.session_state
+
+
+def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http, monkeypatch):
+    from types import SimpleNamespace
+
+    import streamlit as st
+
+    from .test_archives import make_zip
+
+    handler, requests = http
+    submissions = []
+    monkeypatch.setattr(
+        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
+    )
+    sent = []
+
+    def respond(request):
+        if request.method == "POST":
+            sent.append(request)
+            return httpx.Response(201, json=DOC)
+        return httpx.Response(200, json={"items": [DOC] if sent else []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    content = make_zip(
+        [
+            ("folder/plan.pdf", b"synthetic-plan"),
+            ("rpd.docx", b"synthetic-rpd"),
+            ("Очень-длинное-начало" + "x" * 70 + ".txt", b"ignore"),
+            ("second.png", b"ignore"),
+            ("third.exe", b"ignore"),
+            ("fourth.json", b"ignore"),
+        ]
+    )
+    submissions.append(
+        SimpleNamespace(
+            text="",
+            files=[
+                SimpleNamespace(
+                    name="package.zip",
+                    type="application/zip",
+                    getvalue=lambda: content,
+                )
+            ],
+        )
+    )
+    app.run()
+    assert not app.exception
+    assert len(sent) == 2
+    assert b'filename="plan.pdf"' in sent[0].content and b"synthetic-plan" in sent[0].content
+    assert b'filename="rpd.docx"' in sent[1].content and b"synthetic-rpd" in sent[1].content
+    assert all(b'filename="package.zip"' not in request.content for request in sent)
+    assert len(app.warning) == 1
+    warning = app.warning[0].value
+    assert "….txt" in warning and "и 1 других" in warning and "fourth.json" not in warning
+    app.run()
+    assert len(sent) == 2
+    assert not any(request.url.path.endswith("/process") for request in requests)
+
+
+def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
+    handler, requests = http
+    filename = "Очень длинное имя <документа> " + "подробное название " * 12 + ".pdf"
+    document = {**DOC, "filename": filename}
+
+    def respond(request):
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": [document]})
+        return httpx.Response(200, content=b"synthetic file")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    assert document_button(app).label == "Документы · 1"
+    document_button(app).click().run()
+    displayed = next(item for item in app.markdown if item.proto.help == filename)
+    assert "Очень длинное имя &lt;документа&gt;" in displayed.value
+    assert ".pdf</bdi>" in displayed.value
+    button(app, "Удалить").click().run()
+    assert not app.exception
+    assert [
+        item.label
+        for item in app.button
+        if item.label == "Отмена" or item.key == "confirm_single_delete"
+    ] == [
+        "Отмена",
+        "Удалить",
+    ]
+    assert any(item.value == filename for item in app.text)
+    assert any("документ проекта" in item.value for item in app.markdown)
+    assert not any(request.method == "DELETE" for request in requests)
+    app.run()
+    assert not any(request.method == "DELETE" for request in requests)
+    button(app, "Отмена").click().run()
+    assert "deleting_document" not in app.session_state
+    assert len(app.session_state["projects"][app.session_state["selected_session"]].documents) == 1
+    assert not any(request.method == "DELETE" for request in requests)
+
+
+def test_document_sizes_use_kib_and_mib(http):
+    handler, requests = http
+    documents = [
+        {**DOC, "id": "small", "size_bytes": 512},
+        {**DOC, "id": "large", "size_bytes": 2 * 1024 * 1024},
+    ]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    assert document_button(app).label == "Документы · 2"
+    document_button(app).click().run()
+    assert any(item.value == "0.5 КиБ" for item in app.caption)
+    assert any(item.value == "2.0 МиБ" for item in app.caption)
+
+
+def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
+    from ui.models import Run
+
+    handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": [DOC]})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Удалить").click().run()
+    sid = app.session_state["selected_session"]
+    app.session_state["projects"][sid].run = Run(**{**RUN, "session_id": sid, "status": "running"})
+    app.run()
+    assert not app.exception
+    assert app.button(key="confirm_single_delete").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
+    assert not any(request.method == "DELETE" for request in requests)
+    button(app, "Отмена").click().run()
+
+
+def test_failed_attachment_empty_submit_does_not_create_a_bubble_or_http_request(http, monkeypatch):
+    import streamlit as st
+    from streamlit.elements.widgets.chat import ChatInputValue
+
+    handler, requests = http
+    submissions = []
+    monkeypatch.setattr(
+        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
+    )
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    before = len(requests)
+    epoch = app.session_state["projects"][sid].upload_epoch
+    submissions.append(ChatInputValue(text="", files=[], _include_files=True))
+    app.run()
+    assert not app.exception
+    assert not app.chat_message
+    assert app.session_state["projects"][sid].submissions == []
+    assert app.session_state["projects"][sid].upload_epoch == epoch + 1
+    assert len(requests) == before
+    assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
+    assert any("оно не загрузилось" in item.value for item in app.warning)
+    app.run()
+    assert not app.chat_message and len(requests) == before
+
+
+def test_whitespace_only_submit_is_not_saved_as_a_local_message(http):
+    handler, requests = http
+    app = app_with_project()
+    before = len(requests)
+    app.chat_input[0].set_value("   ").run()
+    assert not app.exception
+    assert not app.chat_message and len(requests) == before
+    assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
+
+
+def test_chat_file_limit_matches_streamlit_upload_server_configuration(http, monkeypatch):
+    from streamlit import config
+
+    original = config.get_option
+    monkeypatch.setattr(
+        config, "get_option", lambda key: 37 if key == "server.maxUploadSize" else original(key)
+    )
+    app = app_with_project()
+    assert not app.exception
+    assert app.chat_input[0].proto.max_upload_size_mb == 37
+
+
+def test_preexisting_empty_local_entry_is_not_rendered(http):
+    from ui.models import UserSubmission
+
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.submissions.append(UserSubmission(text=""))
+    app.run()
+    assert not app.exception and not app.chat_message
+
+
+def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http):
+    handler, requests = http
+    documents = [{**DOC, "id": f"doc-{n}", "filename": f"synthetic-{n}.pdf"} for n in range(3)]
+    visible = {doc["id"] for doc in documents}
+    deleted = []
+
+    def respond(request):
+        if request.method == "DELETE":
+            doc_id = request.url.path.rsplit("/", 1)[-1]
+            deleted.append(doc_id)
+            if doc_id != "doc-2":
+                visible.discard(doc_id)
+            return httpx.Response({"doc-0": 204, "doc-1": 500, "doc-2": 409}[doc_id])
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(
+                200, json={"items": [doc for doc in documents if doc["id"] in visible]}
+            )
+        return httpx.Response(200, content=b"synthetic")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    assert not app.checkbox
+    assert button(app, "Выбрать").proto.help == ""
+    button(app, "Выбрать").click().run()
+    assert len(app.checkbox) == 3
+    app.checkbox[0].check().run()
+    assert any(item.value == "Выбрано: 1" for item in app.caption)
+    button(app, "Выбрать все").click().run()
+    assert all(item.value for item in app.checkbox)
+    button(app, "Удалить выбранные").click().run()
+    assert not deleted
+    assert [
+        item.label
+        for item in app.button
+        if item.label == "Отмена" or item.key == "confirm_bulk_delete"
+    ] == [
+        "Отмена",
+        "Удалить",
+    ]
+    file_list = next(item for item in app.expander if item.label == "Список удаляемых документов")
+    assert not file_list.proto.expanded
+    assert [item.value for item in file_list.text] == [doc["filename"] for doc in documents]
+    button(app, "Отмена").click().run()
+    assert all(item.value for item in app.checkbox)
+    assert not deleted
+    button(app, "Удалить выбранные").click().run()
+    app.button(key="confirm_bulk_delete").click().run()
+    assert not app.exception
+    assert deleted == ["doc-0", "doc-1", "doc-2"]
+    assert any(item.value == "Удалено: 1; не подтверждено: 2" for item in app.caption)
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert project.pending_deletes == {"doc-1": "synthetic-1.pdf", "doc-2": "synthetic-2.pdf"}
+    assert project.selected_documents == {"doc-2"}
+    app.run()
+    assert deleted == ["doc-0", "doc-1", "doc-2"]
+    assert len(app.checkbox) == 1 and app.checkbox[0].value
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    assert project.last_deletion is None
+    assert project.pending_deletes == {"doc-1": "synthetic-1.pdf", "doc-2": "synthetic-2.pdf"}
+
+
+def test_selection_is_project_scoped_and_refresh_keeps_only_remaining_documents(http):
+    handler, requests = http
+    documents = [{**DOC, "id": "one"}, {**DOC, "id": "two"}]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    first = app.session_state["selected_session"]
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    text_input(app, "Название ОП").set_value("Other")
+    button(app, "Создать").click().run()
+    second = app.session_state["selected_session"]
+    assert not app.checkbox
+    assert app.session_state["projects"][second].selected_documents == set()
+    button(app, "Тестовый проект").click().run()
+    assert app.session_state["projects"][first].selected_documents == {"one", "two"}
+    documents.pop(0)
+    button(app, "Обновить список").click().run()
+    assert app.session_state["projects"][first].selected_documents == {"two"}
+    assert len(app.checkbox) == 1 and app.checkbox[0].value
+    button(app, "Отменить выбор").click().run()
+    assert not app.checkbox
+    assert not app.session_state["projects"][first].selected_documents
+
+
+def test_bulk_delete_is_disabled_for_known_active_run(http):
+    from ui.models import Run
+
+    handler, requests = http
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": [DOC]})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.run = Run(**RUN)
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    assert button(app, "Удалить выбранные").disabled
+    assert any(item.value == "Дождитесь завершения запуска" for item in app.caption)
+    assert not any(request.method == "DELETE" for request in requests)
+
+
+def test_invert_selection_toggles_only_current_visible_documents(http):
+    handler, requests = http
+    documents = [{**DOC, "id": f"doc-{i}"} for i in range(3)]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic")
+    )
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    app.checkbox[0].check().run()
+    button(app, "Инвертировать выбор").click().run()
+    assert [item.value for item in app.checkbox] == [False, True, True]
+    button(app, "Инвертировать выбор").click().run()
+    assert [item.value for item in app.checkbox] == [True, False, False]
+    for label in ("Выбрать все", "Инвертировать выбор", "Отменить выбор", "Удалить выбранные"):
+        assert button(app, label).proto.type == "tertiary"
+        assert button(app, label).proto.help == label
+    button(app, "Выбрать").click().run()
+    assert not app.checkbox
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    button(app, "Выбрать").click().run()
+    assert len(app.checkbox) == 3 and all(not item.value for item in app.checkbox)
+
+
+def test_successful_bulk_delete_exits_selection_and_results_hide_when_reopened(http):
+    handler, requests = http
+    documents = [{**DOC, "id": "a"}, {**DOC, "id": "b"}]
+
+    def respond(request):
+        if request.method == "DELETE":
+            doc_id = request.url.path.rsplit("/", 1)[-1]
+            documents[:] = [doc for doc in documents if doc["id"] != doc_id]
+            return httpx.Response(204)
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        return httpx.Response(200, content=b"synthetic")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    button(app, "Удалить выбранные").click().run()
+    app.button(key="confirm_bulk_delete").click().run()
+    assert not app.exception and not app.checkbox
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert not project.selection_mode and not project.selected_documents
+    assert any(item.value == "Удалено: 2; не подтверждено: 0" for item in app.caption)
+    button(app, "Закрыть прикреплённые документы").click().run()
+    document_button(app).click().run()
+    assert project.last_deletion is None
+    assert not any(item.label == "Результаты удаления" for item in app.expander)

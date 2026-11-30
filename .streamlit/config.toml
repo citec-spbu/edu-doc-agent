@@ -1,0 +1,20 @@
+# Тема интерфейса: тёмная, тёплые нейтральные цвета и светло-голубой акцент.
+
+[theme]
+base = "dark"
+font = "sans-serif"
+headingFont = "serif"
+headingFontWeights = 500
+baseRadius = "0.75rem"
+buttonRadius = "full"
+showSidebarBorder = true
+primaryColor = "#7CB9F2"
+backgroundColor = "#262624"
+secondaryBackgroundColor = "#30302E"
+textColor = "#F4F2EC"
+borderColor = "#3E3D3A"
+linkColor = "#8EC5F7"
+
+[theme.sidebar]
+backgroundColor = "#1F1E1D"
+secondaryBackgroundColor = "#2B2A28"

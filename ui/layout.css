@@ -1,0 +1,487 @@
+/* Keep Streamlit's native sidebar/header controls accessible. */
+[data-testid="stMainBlockContainer"] {
+    padding-top: 3rem;
+    padding-bottom: 7rem;
+}
+.st-key-conversation > [data-testid="stElementContainer"]:has(.chat-history-end) {
+    display: none;
+}
+.st-key-attachments_menu {
+    position: fixed;
+    top: 4rem;
+    right: 1.25rem;
+    width: auto;
+    z-index: 1002;
+}
+.st-key-attachments_panel {
+    position: fixed;
+    top: 3.75rem;
+    bottom: 0;
+    right: 0;
+    width: 340px;
+    padding: 1.15rem 1rem 2rem;
+    gap: 0.45rem;
+    overflow-y: auto;
+    background: light-dark(#ffffff, #262624);
+    border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+    z-index: 1001;
+}
+.st-key-conversation {
+    max-width: 860px;
+    margin-inline: auto;
+    padding-top: 2rem;
+}
+@media screen {
+    /* Give the conversation its own scrollport, above Streamlit's pinned composer. */
+    .stMain:has([class*="st-key-chat_viewport_"]) {
+        overflow: clip;
+    }
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        flex-direction: column;
+        padding-bottom: 0;
+    }
+    /* Streamlit inserts a flexible spacer before the composer. */
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) + div:has(+ .stBottom) {
+        display: none;
+    }
+    [data-testid="stMainBlockContainer"]:has([class*="st-key-chat_viewport_"]) > [data-testid="stVerticalBlock"],
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]) {
+        flex: 1;
+        min-height: 0;
+    }
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]) {
+        height: 0;
+    }
+    [data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"]
+    > [data-testid="stLayoutWrapper"]:has(> :is(.st-key-attachments_menu, .st-key-attachments_panel)) {
+        display: contents;
+    }
+    /* Scroll offset zero is the newest end, including during sidebar reflow. */
+    [class*="st-key-chat_viewport_"] {
+        height: auto;
+        flex-direction: column-reverse;
+        justify-content: flex-start;
+        overflow-y: auto;
+    }
+    [class*="st-key-chat_viewport_"] > [data-testid="stLayoutWrapper"] {
+        flex: none;
+        min-height: 100%;
+        padding-bottom: 7rem;
+    }
+    /* Keep partial history out of view while Streamlit is delivering its elements. */
+    .stMain:not(:has(> .stBottom)) [class*="st-key-chat_viewport_"],
+    [class*="st-key-chat_viewport_"]:not(:has(.chat-history-end)) {
+        visibility: hidden;
+    }
+}
+@media print {
+    [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]),
+    [class*="st-key-chat_viewport_"] {
+        height: auto;
+        overflow: visible;
+    }
+}
+/* Native assistant messages stay on the left; user input appears on the right. */
+.st-key-conversation [data-testid="stChatMessage"] {
+    max-width: 88%;
+    margin-right: auto;
+}
+.st-key-conversation [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    flex-direction: row-reverse;
+    margin-left: auto;
+    margin-right: 0;
+    background: #30302e;
+    border-radius: 1.25rem 1.25rem 0.25rem 1.25rem;
+}
+.st-key-conversation [data-testid="stChatMessageContent"] {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.st-key-attachments_panel h4 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    margin: 0;
+    line-height: 1.35;
+}
+.st-key-attachments_panel [class*="st-key-attachment_row_"] {
+    border-bottom: 1px solid #3e3d3a;
+    padding: 0.5rem 0;
+}
+.st-key-attachments_panel [class*="st-key-attachment_row_"] [data-testid="stVerticalBlock"] {
+    gap: 0.15rem;
+}
+.st-key-attachments_panel [data-testid="stMarkdownContainer"]:has(> .attachment-filename) {
+    min-width: 0;
+    width: auto;
+    margin-bottom: 0;
+}
+.attachment-filename {
+    display: flex;
+    font-size: 0.82rem;
+    line-height: 1.35;
+    white-space: pre;
+}
+.attachment-filename > span {
+    min-width: 0;
+    overflow: hidden;
+}
+/* The second half clips from its left edge, keeping the filename ending visible. */
+.attachment-filename > span:first-child {
+    text-overflow: ellipsis;
+}
+.st-key-attachments_panel [data-testid="stCaptionContainer"] p {
+    font-size: 0.72rem;
+    line-height: 1.25;
+    margin: 0;
+}
+/* Icon-only controls keep their accessible text and tooltips. */
+.st-key-attachments_panel button[kind="tertiary"],
+.st-key-attachments_menu [data-testid="stPopoverButton"] {
+    padding: 0;
+    min-height: 1.9rem;
+    height: 1.9rem;
+    min-width: 1.9rem;
+    width: 1.9rem;
+}
+.st-key-attachments_panel button[kind="tertiary"] [data-testid="stMarkdownContainer"],
+.st-key-attachments_menu [data-testid="stPopoverButton"] [data-testid="stMarkdownContainer"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+.st-key-attachments_menu [data-testid="stPopoverButton"] > div > svg {
+    display: none;
+}
+.st-key-attachments_panel [data-testid="stIconMaterial"],
+.st-key-attachments_menu [data-testid="stIconMaterial"] {
+    font-size: 1.2rem;
+}
+.st-key-attachments_panel button[kind="tertiary"]:not(:disabled):hover,
+.st-key-attachments_menu [data-testid="stPopoverButton"]:hover {
+    color: #6b7280 !important;
+    background: rgba(128, 128, 128, 0.12) !important;
+    border-color: transparent !important;
+}
+.st-key-attachments_panel button[kind="tertiary"]:focus-visible,
+.st-key-attachments_menu [data-testid="stPopoverButton"]:focus-visible {
+    outline: 2px solid #9ca3af;
+    outline-offset: 2px;
+    color: #6b7280 !important;
+}
+.st-key-attachments_panel button[kind="tertiary"]:hover [data-testid="stIconMaterial"] {
+    color: inherit !important;
+}
+/* Header and file actions use real columns: close and refresh cannot overlap. */
+.st-key-attachments_panel [data-testid="stHorizontalBlock"] {
+    flex-wrap: nowrap !important;
+    gap: 0.25rem;
+    align-items: center;
+}
+.st-key-attachments_panel [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+    min-width: 0 !important;
+    flex: 0 0 1.9rem !important;
+    width: 1.9rem !important;
+}
+.st-key-attachments_panel [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:first-child {
+    flex: 1 1 0 !important;
+    width: auto !important;
+}
+/* Root chat_input stays natively pinned, including when the mobile drawer is open. */
+@media (max-width: 900px) {
+    .st-key-attachments_panel {
+        width: min(340px, calc(100vw - 1rem));
+        bottom: 6.5rem;
+        box-shadow: -4px 0 16px #0001;
+    }
+    .st-key-conversation [data-testid="stChatMessage"] {
+        max-width: 95%;
+    }
+}
+/* Popover disclosure is already expressed by the ellipsis; suppress its chevron. */
+.st-key-attachments_menu [data-testid="stPopoverButton"] [aria-hidden="true"] {
+    display: none;
+}
+/* Flat, full-width action rows inside More, rather than framed action buttons. */
+.st-key-more_menu_items button {
+    width: 100%;
+    min-height: 2rem;
+    justify-content: flex-start;
+    border: 0 !important;
+    box-shadow: none !important;
+    padding: 0.4rem 0.6rem;
+    border-radius: 0.25rem;
+    text-align: left;
+}
+.st-key-more_menu_items button > div {
+    justify-content: flex-start;
+}
+.st-key-more_menu_items button:hover {
+    color: #6b7280 !important;
+    background: rgba(128, 128, 128, 0.12) !important;
+}
+/* Keep Streamlit's menu available for changing the theme. */
+[data-testid="stAppDeployButton"] {
+    display: none !important;
+}
+/* Streamlit otherwise reveals the collapse control only on sidebar hover. */
+[data-testid="stSidebarCollapseButton"] {
+    visibility: visible !important;
+}
+/* Size only the app's More menu to its longest item, without a fixed minimum. */
+[data-testid="stPopoverBody"]:has(.st-key-more_menu_items) {
+    width: max-content !important;
+    min-width: 0 !important;
+    max-width: calc(100vw - 2rem);
+    padding: 0.25rem !important;
+}
+.st-key-more_menu_items {
+    width: max-content;
+    max-width: calc(100vw - 2.5rem);
+    gap: 0;
+}
+.st-key-more_menu_items button {
+    min-height: 1.8rem;
+    padding: 0.25rem 0.45rem;
+}
+/* Opening the menu must not apply Streamlit's red active/focus accent. */
+.st-key-attachments_menu [data-testid="stPopoverButton"],
+.st-key-attachments_menu [data-testid="stPopoverButton"]:active,
+.st-key-attachments_menu [data-testid="stPopoverButton"]:focus,
+.st-key-attachments_menu [data-testid="stPopoverButton"][aria-expanded="true"] {
+    color: #6b7280 !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+}
+.st-key-attachments_menu [data-testid="stPopoverButton"] [data-testid="stIconMaterial"] {
+    color: inherit !important;
+}
+/* Projects are list rows; the active row uses a neutral background. */
+[data-testid="stSidebar"] [class*="st-key-project_row_"] {
+    border-radius: 0.4rem;
+    padding: 0.1rem 0.25rem;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_active_"] {
+    background: rgba(128, 128, 128, 0.12);
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"]:hover {
+    background: rgba(128, 128, 128, 0.08);
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stHorizontalBlock"] {
+    flex-wrap: nowrap !important;
+    gap: 0.15rem;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"] {
+    min-width: 0 !important;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:first-child {
+    flex: 1 1 0 !important;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child {
+    flex: 0 0 1.9rem !important;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] button {
+    color: inherit !important;
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    min-height: 2rem;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:first-child button {
+    justify-content: flex-start;
+    padding: 0.25rem 0.4rem;
+    text-align: left;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:first-child button p {
+    font-size: 0.9rem;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button {
+    opacity: 0;
+    pointer-events: none;
+    width: 1.9rem;
+    padding: 0;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"]:hover [data-testid="stColumn"]:last-child button,
+[data-testid="stSidebar"] [class*="st-key-project_row_"]:focus-within [data-testid="stColumn"]:last-child button {
+    opacity: 1;
+    pointer-events: auto;
+}
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button [data-testid="stMarkdownContainer"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+@media (hover: none) {
+    [data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button {
+        opacity: 1;
+        pointer-events: auto;
+    }
+}
+/* The document counter is a direct shortcut, with the same neutral states as the menu. */
+.st-key-attachments_menu [data-testid="stButton"] button {
+    color: inherit !important;
+    border-color: transparent !important;
+    box-shadow: none !important;
+}
+.st-key-attachments_menu [data-testid="stButton"] button:hover {
+    color: #6b7280 !important;
+    background: rgba(128, 128, 128, 0.12) !important;
+}
+.st-key-attachments_menu [data-testid="stButton"] button:focus-visible {
+    outline: 2px solid #9ca3af;
+    outline-offset: 2px;
+}
+/* Checkboxes have their own narrow column; filenames keep the flexible space. */
+.st-key-attachments_panel [class*="st-key-attachment_row_selected_"] [data-testid="stColumn"]:first-child {
+    flex: 0 0 1.4rem !important;
+    width: 1.4rem !important;
+}
+.st-key-attachments_panel [class*="st-key-attachment_row_selected_"] [data-testid="stColumn"]:nth-child(2) {
+    flex: 1 1 0 !important;
+    width: auto !important;
+}
+.st-key-selection_actions {
+    gap: 0.25rem;
+}
+.st-key-selection_actions button {
+    min-height: 1.9rem;
+    padding: 0.25rem 0.4rem;
+}
+.st-key-selection_actions button p {
+    font-size: 0.8rem;
+}
+/* A fixed drawer must scroll its contents, never shrink their layout wrappers. */
+.st-key-attachments_panel {
+    display: block !important;
+}
+.st-key-attachments_panel > * {
+    flex-shrink: 0 !important;
+}
+.st-key-attachments_panel > * + * {
+    margin-top: 0.55rem;
+}
+.st-key-selection_toolbar {
+    padding: 0.2rem 0;
+}
+/* Native caption negative margins assume Streamlit's larger default vertical gaps. */
+.st-key-attachments_panel [data-testid="stCaptionContainer"] {
+    margin-bottom: 0 !important;
+}
+/* Tooltips are rendered outside the drawer, so size them against the viewport.
+   Filenames can run for hundreds of characters without a word break. */
+[role="tooltip"] [data-testid="stTooltipContent"] {
+    max-width: min(28rem, calc(100vw - 1rem));
+    overflow-wrap: anywhere;
+}
+/* Use compact spacing only while a toolbar action is showing its tooltip. */
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] {
+    padding: 2px;
+}
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] * {
+    font-size: 10px;
+}
+/* Streamlit offsets paragraph margins on their Markdown container. */
+body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+    [data-testid="stTooltipContent"] :is([data-testid="stMarkdownContainer"], p) {
+    margin-bottom: 0;
+}
+
+/* --- Диалог в стиле чат-ассистента ------------------------------------------------------- */
+.st-key-conversation [data-testid="stChatMessage"] {
+    background: transparent;
+    padding: 0.35rem 0;
+    gap: 0.75rem;
+}
+.st-key-conversation [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    padding: 0.6rem 1rem;
+    max-width: 75%;
+    /* тёплый оттенок, заметный и в светлой, и в тёмной теме */
+    background: rgba(140, 120, 90, 0.12);
+}
+.st-key-conversation [data-testid="stChatMessageAvatarUser"] {
+    display: none;
+}
+.st-key-conversation [data-testid="stChatMessageAvatarCustom"],
+.st-key-conversation [data-testid="stChatMessageAvatarAssistant"] {
+    background: #7cb9f2;
+    color: #1c2733;
+    border-radius: 50%;
+}
+.st-key-conversation [data-testid="stChatMessage"] p {
+    line-height: 1.65;
+}
+/* Пустой диалог: приветствие и быстрые запросы по центру. */
+.st-key-empty_state {
+    text-align: center;
+    padding-top: 12vh;
+    align-items: center;
+}
+.st-key-empty_state [data-testid="stMarkdownContainer"],
+.st-key-empty_state [data-testid="stCaptionContainer"] {
+    text-align: center;
+    width: 100%;
+}
+.st-key-empty_state h2 {
+    font-weight: 500;
+    font-size: 2rem;
+}
+.st-key-quick_requests,
+[class*="st-key-options_"],
+[class*="st-key-files_"] {
+    gap: 0.5rem;
+    justify-content: flex-start;
+}
+.st-key-quick_requests {
+    justify-content: center;
+    margin-top: 0.75rem;
+}
+.st-key-quick_requests button,
+[class*="st-key-options_"] button,
+[class*="st-key-files_"] button {
+    border-radius: 999px;
+    padding: 0.35rem 0.95rem;
+    min-height: 2.1rem;
+    border: 1px solid #3e3d3a;
+}
+/* Индикатор «работаю»: три точки. */
+.thinking {
+    display: inline-flex;
+    gap: 0.3rem;
+    padding: 0.45rem 0;
+}
+.thinking span {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
+    background: #7cb9f2;
+    animation: thinking 1.2s infinite ease-in-out;
+}
+.thinking span:nth-child(2) { animation-delay: 0.15s; }
+.thinking span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes thinking {
+    0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+    40% { opacity: 1; transform: translateY(-0.2rem); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .thinking span { animation: none; opacity: 0.6; }
+}
+/* Поле ввода: карточка с тенью. */
+[data-testid="stChatInput"] {
+    border-radius: 1.25rem;
+    box-shadow: 0 0.25rem 1.25rem rgba(0, 0, 0, 0.35);
+}
+[data-testid="stBottomBlockContainer"] {
+    max-width: 860px;
+    margin-inline: auto;
+}
