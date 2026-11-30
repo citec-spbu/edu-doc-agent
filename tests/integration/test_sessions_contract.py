@@ -143,6 +143,7 @@ async def seed_dialog(sessions, status):
                     id=R2,
                     session_id="project",
                     status=status,
+                    resume_seq=1 if status == "completed" else 0,
                     created_at=at(3),
                     updated_at=at(8),
                     pending_question={

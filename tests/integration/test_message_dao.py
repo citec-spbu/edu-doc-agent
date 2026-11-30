@@ -299,7 +299,7 @@ def test_history_isolated_between_sessions(
     asyncio.run(scenario())
 
 
-def test_latest_reply_uses_only_requested_session_and_run(
+def test_message_content_uses_requested_session_run_role_and_sequence(
     message_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     async def scenario() -> None:
@@ -351,11 +351,26 @@ def test_latest_reply_uses_only_requested_session_and_run(
             )
             await db.commit()
         dao = MessageDAO(message_sessions)
-        assert await dao.get_latest_assistant_reply("session-a", run_a) == "Последний"
-        assert await dao.get_latest_assistant_reply("session-a", run_a2) == "Другой run"
-        assert await dao.get_latest_assistant_reply("session-b", run_b) == "Другая сессия"
-        assert await dao.get_latest_assistant_reply("session-b", run_a) is None
-        assert await dao.get_latest_assistant_reply("session-a", run_b) is None
-        assert await dao.get_latest_assistant_reply("session-a", uuid4()) is None
+        get = dao.get_message_content
+        assert (
+            await get(session_id="session-a", run_id=run_a, role="assistant", sequence=1)
+            == "Последний"
+        )
+        assert (
+            await get(session_id="session-a", run_id=run_a2, role="assistant", sequence=10)
+            == "Другой run"
+        )
+        assert (
+            await get(session_id="session-b", run_id=run_b, role="assistant", sequence=20)
+            == "Другая сессия"
+        )
+        assert await get(session_id="session-b", run_id=run_a, role="assistant", sequence=1) is None
+        assert (
+            await get(session_id="session-a", run_id=run_b, role="assistant", sequence=20) is None
+        )
+        assert (
+            await get(session_id="session-a", run_id=uuid4(), role="assistant", sequence=1) is None
+        )
+        assert await get(session_id="session-a", run_id=run_a, role="user", sequence=99) == "Вопрос"
 
     asyncio.run(scenario())

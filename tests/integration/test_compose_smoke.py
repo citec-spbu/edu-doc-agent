@@ -20,6 +20,7 @@ from alembic.script import ScriptDirectory
 from tests.integration.dao.support import head_revision
 
 ROOT = Path(__file__).resolve().parents[2]
+MIGRATE = "alembic upgrade head && python -m edu_doc_agent.orchestration.init_db"
 pytestmark = pytest.mark.compose
 
 
@@ -121,11 +122,14 @@ def test_api_and_worker_share_file_storage(compose_project: tuple) -> None:
         async def check():
             context = {}
             await WorkerSettings.on_startup(context)
-            storage = context["storage"]
-            key = sys.argv[1]
-            assert await storage.read(key) == b"synthetic report"
-            assert await storage.delete(key)
-            assert not await storage.exists(key)
+            try:
+                storage = context["storage"]
+                key = sys.argv[1]
+                assert await storage.read(key) == b"synthetic report"
+                assert await storage.delete(key)
+                assert not await storage.exists(key)
+            finally:
+                await WorkerSettings.on_shutdown(context)
 
         asyncio.run(check())
     """)
@@ -136,7 +140,35 @@ def test_api_and_worker_share_file_storage(compose_project: tuple) -> None:
 
 def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Path) -> None:
     """Использует готовый образ; не собирает и не скачивает зависимости."""
-    _, _, compose = compose_project
+    configuration, _, compose = compose_project
+    worker_module = tmp_path / "smoke_worker.py"
+    worker_module.write_text(
+        dedent("""\
+        from langchain_core.messages import AIMessage
+
+        from edu_doc_agent.llm import FakeChatModel
+        from edu_doc_agent.orchestration.deps import GraphDeps
+        from edu_doc_agent.worker import settings
+
+        def model(role):
+            answer = AIMessage(content="", tool_calls=[{
+                "name": "QAAnswer",
+                "args": {"answer": "Ответ QA для Compose smoke"},
+                "id": "compose-answer",
+            }])
+            return FakeChatModel(messages=iter([answer]))
+
+        settings.default_deps = lambda store, storage: GraphDeps(
+            store=store, storage=storage, models=model,
+        )
+        WorkerSettings = settings.WorkerSettings
+    """)
+    )
+    worker = configuration["services"]["worker"]
+    worker["command"] = ["arq", "smoke_worker.WorkerSettings"]
+    worker["environment"] = {**worker["environment"], "PYTHONPATH": "/smoke"}
+    worker["volumes"].append(f"{worker_module}:/smoke/smoke_worker.py:ro")
+    (tmp_path / "compose.yaml").write_text(yaml.safe_dump(configuration))
     # Хостовый DSN попадает в API/worker через env_file, но environment Compose
     # должен его сбросить. Адрес заведомо недоступен внутри этих контейнеров.
     with (tmp_path / ".env").open("a") as dotenv:
@@ -145,6 +177,21 @@ def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Pat
             "unreachable?connect_timeout=1\n"
         )
     # --pull never не обращается к registry; все три образа готовятся заранее.
+    compose("up", "--detach", "--no-build", "--pull", "never", "--wait", "db", timeout=60)
+    # Одноразовая подготовка БД использует POSTGRES_* из Compose.
+    compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "--pull",
+        "never",
+        "--no-TTY",
+        "api",
+        "sh",
+        "-c",
+        MIGRATE,
+        timeout=60,
+    )
     compose(
         "up",
         "--detach",
@@ -187,8 +234,6 @@ def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Pat
     """)
     compose("exec", "--no-TTY", "api", "python", "-c", check_sources, json.dumps(sources))
 
-    # Alembic использует исходный пароль и остальные POSTGRES_* из Compose.
-    compose("exec", "--no-TTY", "api", "alembic", "upgrade", "head")
     expected_revision = ScriptDirectory.from_config(
         Config(str(ROOT / "alembic.ini"))
     ).get_current_head()
@@ -239,7 +284,8 @@ def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Pat
             time.sleep(0.05)
         assert client.get("/docs").status_code == 200
         response = client.post(
-            "/api/v1/sessions/compose-synthetic/process", json={"message": "Smoke test"}
+            "/api/v1/sessions/compose-synthetic/process",
+            json={"message": "Smoke test", "action": "qa"},
         )
         assert response.status_code == 202
         body = response.json()
@@ -269,6 +315,9 @@ def test_compose_stack_processes_a_session(compose_project: tuple, tmp_path: Pat
         "session_id": "compose-synthetic",
         "run_id": body["run_id"],
     }
+    with httpx.Client(base_url=f"http://127.0.0.1:{api_port}", trust_env=False) as client:
+        run = client.get(f"/api/v1/sessions/compose-synthetic/runs/{body['run_id']}")
+        assert run.raise_for_status().json()["reply"] == "Ответ QA для Compose smoke"
     worker_logs = compose("logs", "--no-color", "worker")
     assert body["run_id"] in worker_logs
 
@@ -347,7 +396,7 @@ def test_fresh_volume_waits_for_tcp_before_one_off_migration(
     compose("exec", "--no-TTY", "db", "touch", "/tmp/release-init")
     # Та же последовательность, что make migrate-docker, с заранее готовым образом.
     compose("up", "--detach", "--wait", "--wait-timeout", "60", "db", timeout=90)
-    compose("run", "--rm", "--no-deps", "api", "alembic", "upgrade", "head")
+    compose("run", "--rm", "--no-deps", "--pull", "never", "api", "sh", "-c", MIGRATE)
     actual = compose(
         "exec",
         "--no-TTY",

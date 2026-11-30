@@ -14,7 +14,7 @@ dependencies = [
     "python-multipart>=0.0.32",
     "pdfplumber>=0.11.10",
     "pgvector>=0.4.1",
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.3",
     # pymorphy2 (зависимость yargy) импортирует pkg_resources, удалённый в setuptools>=81
     "setuptools<81",
     "streamlit>=1.65.0",
@@ -23,6 +23,10 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0",
     "alembic>=1.20.1",
     "psycopg[binary,pool]>=3.3.9",
+    "langgraph>=1.2.24",
+    "langchain-core>=1.8.4",
+    "langchain-openai>=1.8.5",
+    "langgraph-checkpoint-postgres>=3.2.1",
 ]
 
 [project.scripts]

@@ -2,31 +2,11 @@
 Фоновые задачи для ARQ-воркера.
 """
 
-import asyncio
-import logging
 from typing import Any
 
+from edu_doc_agent.worker.graph_adapter import GraphSessionAdapter
 from edu_doc_agent.worker.reconciler import RunReconciler
 from edu_doc_agent.worker.runner import SessionRunner
-
-logger = logging.getLogger(__name__)
-
-
-async def _stub_session_logic(
-    session_id: str,
-    *,
-    is_resume: bool = False,
-    resume_seq: int = 0,
-) -> None:
-    """Временная заглушка, эмулирующая работу графа LangGraph."""
-    logger.info(
-        "Запущена обработка бизнес-логики для session_id=%s (is_resume=%s, resume_seq=%d)",
-        session_id,
-        is_resume,
-        resume_seq,
-    )
-    await asyncio.sleep(3)
-    logger.info("Бизнес-логика успешно завершена для session_id=%s", session_id)
 
 
 async def process_session_task(
@@ -48,12 +28,19 @@ async def process_session_task(
         heartbeat_interval=ctx.get("heartbeat_interval", 30.0),
         lease_timeout=ctx.get("stale_running_seconds", 120.0),
     )
+    logic = GraphSessionAdapter(
+        graph=ctx["graph"],
+        dao=ctx["dao"],
+        document_dao=ctx["document_dao"],
+        message_dao=ctx["message_dao"],
+        storage=ctx["storage"],
+    )
     return await runner.execute(
         session_id=session_id,
         run_id=run_id,
         job_try=job_try,
         max_tries=max_tries,
-        logic_callable=_stub_session_logic,
+        logic_callable=logic,
         job_deadline=ctx.get("job_deadline"),
         expected_reconcile_attempts=expected_reconcile_attempts,
         is_resume=is_resume,

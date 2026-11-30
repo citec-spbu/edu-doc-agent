@@ -48,4 +48,5 @@ nav:
   - Извлечение документов ОП: extraction-program-documents.md
   - Поиск по нормативам: retrieval.md
   - Замер качества XLSX: extraction-xlsx-evaluation.md
+  - Сопоставление и анализ: matching-analysis.md
   - Решения (ADR): adr/index.md

@@ -9,6 +9,18 @@ from alembic import context
 from edu_doc_agent.config import get_settings
 from edu_doc_agent.dao.models import Base
 
+_LANGGRAPH_TABLES = frozenset(
+    {
+        "checkpoint_migrations",
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+        "store_migrations",
+        "store",
+        "store_vectors",
+    }
+)
+
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
@@ -30,6 +42,12 @@ target_metadata = Base.metadata
 # ... etc.
 
 
+def _include_object(object_, name, type_, reflected, compare_to) -> bool:
+    if type_ == "table" and name in _LANGGRAPH_TABLES:
+        return False
+    return True
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -47,6 +65,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        include_object=_include_object,
     )
 
     with context.begin_transaction():
@@ -54,7 +73,9 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection, target_metadata=target_metadata, include_object=_include_object
+    )
 
     with context.begin_transaction():
         context.run_migrations()
