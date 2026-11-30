@@ -586,6 +586,35 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
     assert any("Чем помочь" in item.value for item in app.markdown)
 
 
+def test_protocol_is_shown_once_under_the_final_reply_after_clarification(http):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    protocol = {**DOC, "filename": "Протокол.docx", "kind": "check_protocol", "run_id": "run-1"}
+    question = {**MESSAGE, "id": "m-2", "role": "assistant", "content": QUESTION["question"]}
+    answer = {**MESSAGE, "id": "m-3", "sequence": 1, "content": "Применить"}
+    reply = {**question, "id": "m-4", "sequence": 1, "content": "Проверка завершена."}
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+        "messages": [MESSAGE, question, answer, reply],
+        "documents": [protocol],
+    }
+    handler.return_value = httpx.Response(200, content=b"synthetic protocol")
+
+    app = AppTest.from_file(APP_FILE).run()
+
+    assert not app.exception
+    assert not app.chat_message[1].get("download_button")
+    assert app.chat_message[3].markdown[0].value == reply["content"]
+    downloads = app.chat_message[3].get("download_button")
+    assert len(downloads) == 1 and not downloads[0].proto.disabled
+    assert [request.url.path for request in requests] == [
+        "/api/v1/sessions/session/documents/doc-1"
+    ]
+    assert not app.chat_input[0].proto.disabled
+
+
 def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     app = app_with_project()
     assert not app.get("popover")

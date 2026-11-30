@@ -704,7 +704,7 @@ with (
         if entry.filenames or entry.upload_report is not None or entry.notices
     ]
     timeline.sort(key=lambda item: (item[0], item[1]))
-    answered = {m.run_id for m in project.messages if m.role == "assistant"}
+    last_assistant_message_ids = {m.run_id: m.id for m in project.messages if m.role == "assistant"}
     current = project.run.run_id if project.run else None
     # последняя реплика пользователя в прошлом запуске без ответа: запрос не выполнен
     unanswered = {
@@ -728,16 +728,22 @@ with (
         if entry.role == "user":
             with st.chat_message("user"):
                 st.markdown(entry.content)
-            if entry.run_id not in answered and unanswered.get(entry.run_id) == entry.id:
+            if (
+                entry.run_id not in last_assistant_message_ids
+                and unanswered.get(entry.run_id) == entry.id
+            ):
                 st.caption("Ответа нет: запрос не выполнен или остановлен.")
             continue
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.markdown(entry.content)
-            files = [doc for doc in project.outputs if doc.run_id == entry.run_id]
-            if files:
-                render_files(files)
+            if last_assistant_message_ids[entry.run_id] == entry.id:
+                files = [doc for doc in project.outputs if doc.run_id == entry.run_id]
+                if files:
+                    render_files(files)
     # файлы запуска без ответа в диалоге (например, остановленного после исправления)
-    orphans = sorted({doc.run_id for doc in project.outputs if doc.run_id not in answered} - {None})
+    orphans = sorted(
+        {doc.run_id for doc in project.outputs} - last_assistant_message_ids.keys() - {None}
+    )
     for run_id in orphans:
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             render_files([doc for doc in project.outputs if doc.run_id == run_id])
