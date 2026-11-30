@@ -5,6 +5,7 @@
 """
 
 import io
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -91,12 +92,31 @@ class ProtocolHeader:
     created: datetime
 
 
+_BREAK = re.compile(r"<br\s*/?>", re.IGNORECASE)
+MAX_QUOTE_CHARS = 400
+
+
+def quote_text(quote: str) -> str:
+    """Цитата для человека: строка таблицы Markdown («| ячейка | ячейка |», «<br>» внутри
+    ячейки) — текстом через «; », длинная — обрезана по границе слова."""
+    text = _BREAK.sub(" ", quote).strip().strip("|")
+    text = re.sub(r"\s*\|\s*", "; ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;")
+    if len(text) > MAX_QUOTE_CHARS:
+        text = text[:MAX_QUOTE_CHARS].rsplit(" ", 1)[0].rstrip(";,") + " …"
+    return text
+
+
 def protocol_docx(
     header: ProtocolHeader,
     findings: list[Finding],
     *,
     missing_program_documents: Sequence[str] = (),
+    resolved: Sequence[Finding] = (),
+    fixes: Sequence[str] = (),
 ) -> bytes:
+    """Протокол DOCX. `findings` — открытые замечания; `resolved` — нарушения, исправленные в
+    этом запуске, `fixes` — внесённые правки (проверка с исправлением)."""
     violations = [f for f in findings if f.status == "violation"]
     unchecked = [f for f in findings if f.status == "not_checked"]
     doc = Document()
@@ -114,6 +134,15 @@ def protocol_docx(
         for name in missing_documents:
             doc.add_paragraph(name, "List Bullet")
 
+    if resolved or fixes:
+        doc.add_heading("Исправлено в этом запуске", 1)
+        for f in resolved:
+            _finding(doc, f)
+        if fixes:
+            doc.add_heading("Внесённые правки", 2)
+            for line in fixes:
+                doc.add_paragraph(line, "List Bullet")
+
     groups = by_document(violations)
     if groups:
         doc.add_heading("Сводка по документам", 1)
@@ -127,7 +156,7 @@ def protocol_docx(
             errors = sum(f.severity == "error" for f in items)
             row[0].text, row[1].text, row[2].text = name, str(errors), str(len(items) - errors)
 
-        doc.add_heading("Нарушения", 1)
+        doc.add_heading("Не исправлено" if resolved else "Нарушения", 1)
         for name, items in groups.items():
             doc.add_heading(f"{name} ({counts(items)})", 2)
             for f in items:
@@ -152,9 +181,9 @@ def _finding(doc, f: Finding) -> None:
             if line.strip():
                 doc.add_paragraph(line.removeprefix("- "), "List Bullet")
     for e in f.evidence:
-        doc.add_paragraph(f"Цитата ({e.document}): «{e.quote}»")
+        doc.add_paragraph(f"Цитата ({e.document}): «{quote_text(e.quote)}»")
     for opinion in f.opinions:
         doc.add_paragraph(opinion)
     if f.requirement:
         r = f.requirement
-        doc.add_paragraph(f"Основание: {r.clause_id} ({r.edition}): «{r.quote}»")
+        doc.add_paragraph(f"Основание: {r.clause_id} ({r.edition}): «{quote_text(r.quote)}»")

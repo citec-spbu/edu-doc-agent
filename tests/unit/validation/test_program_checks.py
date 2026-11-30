@@ -458,3 +458,20 @@ def test_plan_matches_characteristic_names_each_plan_version() -> None:
         "report.docx: форма обучения: в плане «очная», в характеристике «заочная»\n"
         "plan.xlsx: форма обучения: в плане «очная», в характеристике «заочная»"
     )
+
+
+def test_plan_rows_missing_from_matrix_are_listed_per_course() -> None:
+    curriculum = plan(
+        entry("Хинди. Часть 1, тр 1 сем", ["УК-4"], semester=1),
+        entry("Хинди. Часть 1, тр 2 сем", ["УК-4"], semester=2),
+        entry("Физика", ["УК-1"], semester=3),
+    )
+    matrix = CompetenceMatrix(
+        file="m.xlsx",
+        rows=[MatrixRow(number=1, discipline="Алгебра", semester=1, source=SRC)],
+    )
+    result = matrix_covers_plan(ProgramDocuments(plan=curriculum, matrix=matrix))
+    assert result.message.splitlines() == [
+        "- «Хинди. Часть 1» (семестры 1, 2)",
+        "- «Физика» (семестр 3)",
+    ]

@@ -552,6 +552,33 @@ def patch_docx(content: bytes, patches: list[Patch]) -> PatchResult:
             applied.append(patch.label)
         else:
             manual.append(f"{patch.label}: {reason}")
+    # замена, место которой не найдено, уже видна в документе, если других правок хватило:
+    # прежнего значения в тексте нет, новое есть (код компетенции в перечне результатов
+    # обучения меняется вместе с кодом в таблице компетенций)
+    text = "\n".join(p.text for p in _paragraphs(doc))
+    shown = {
+        p.label
+        for p in patches
+        if p.op == "set" and p.label not in applied and _shown(p.old, p.new, text)
+    }
+    applied += sorted(shown)
+    manual = [m for m in manual if m.split(": ", 1)[0] not in shown]
     out = io.BytesIO()
     doc.save(out)
     return PatchResult(out.getvalue(), applied, manual)
+
+
+def _values(value: Any) -> set[str]:
+    items = value if isinstance(value, list) else [value]
+    return {t for v in items for t in _text(v)}
+
+
+def _shown(old: Any, new: Any, text: str) -> bool:
+    """В тексте документа нет ни одного прежнего значения, которое правка убирает, и есть все
+    новые, которые она добавляет."""
+    gone, added = _values(old) - _values(new), _values(new) - _values(old)
+    return (
+        bool(gone)
+        and not any(_token(v, text) for v in gone)
+        and all(_token(v, text) for v in added)
+    )

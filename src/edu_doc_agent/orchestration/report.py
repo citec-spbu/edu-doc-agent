@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from datetime import datetime
 
 from langchain_core.language_models import BaseChatModel
@@ -17,6 +18,7 @@ from pydantic import BaseModel
 
 from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.orchestration.deps import GraphDeps
+from edu_doc_agent.orchestration.draft import RESOLVES
 from edu_doc_agent.orchestration.edits import edit_text
 from edu_doc_agent.orchestration.program import load_program
 from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
@@ -31,6 +33,7 @@ from edu_doc_agent.reporting.protocol import (
     missing_rpd_items,
     order,
     protocol_docx,
+    quote_text,
     rule_name,
     violation_title,
 )
@@ -44,6 +47,7 @@ MAX_CHAT_UNCHECKED = 5
 MAX_CHAT_DOCUMENTS = 10  # строк «По документам» в чате
 MAX_MESSAGE_LINES = 5  # строк сообщения одного нарушения в чате
 MAX_CHAT_MISSING_RPDS = 5
+MAX_LINE_CHARS = 300  # символов строки сообщения в чате: длинный перечень — в протоколе
 _CHANGE_STATUS = {
     "draft": "ожидает подтверждения",
     "applied": "внесено в данные",
@@ -58,12 +62,24 @@ REPORTER_PROMPT = """\
 нарушений и какие самые важные; после изменения — что изменено или почему не удалось. \
 Протокол будет показан под твоим итогом, не повторяй его целиком.
 
+После проверки с исправлением назови, сколько нарушений найдено, сколько исправлено и сколько \
+осталось. Если итога проверки в протоколе нет, о нарушениях и их отсутствии не пиши: проверка \
+не запускалась. Что внести в документ вручную, упоминай, только если протокол это перечисляет.
+
 Пересказывай только протокол: не делай выводов о том, чего в нём нет, и не пиши, что что-то \
 «соответствует» или «совпадает», если это не следует из перечисленных правил."""
 
 
 class ReporterAnswer(BaseModel):
     message: str
+
+
+def _short(line: str) -> str:
+    """Строка сообщения для чата: длинный перечень обрезается по границе слова."""
+    if len(line) <= MAX_LINE_CHARS:
+        return line
+    cut = line[:MAX_LINE_CHARS].rsplit(" ", 1)[0].rstrip(";,")
+    return f"{cut} … (полностью в протоколе)"
 
 
 def _finding_lines(i: int, f: Finding) -> list[str]:
@@ -76,26 +92,35 @@ def _finding_lines(i: int, f: Finding) -> list[str]:
     details = []
     if not f.missing_rpds:
         details = [line.removeprefix("- ") for line in f.message.splitlines() if line.strip()]
-    shown = details[:MAX_MESSAGE_LINES]
+    shown = [_short(line) for line in details[:MAX_MESSAGE_LINES]]
     if len(details) > MAX_MESSAGE_LINES:
         shown.append(f"…и ещё строк: {len(details) - MAX_MESSAGE_LINES} (в полном протоколе)")
-    shown += [f"Цитата ({e.document}): «{e.quote}»" for e in f.evidence[:MAX_QUOTES]]
+    shown += [f"Цитата ({e.document}): «{quote_text(e.quote)}»" for e in f.evidence[:MAX_QUOTES]]
     if len(f.evidence) > MAX_QUOTES:
         shown.append(f"…и ещё цитат: {len(f.evidence) - MAX_QUOTES}")
     shown += f.opinions
     if f.requirement:
         r = f.requirement
-        shown.append(f"Основание: {r.clause_id} ({r.edition}): «{r.quote}»")
+        shown.append(f"Основание: {r.clause_id} ({r.edition}): «{quote_text(r.quote)}»")
     return [head + violation_title(f)] + [" " * len(head) + f"- {line}" for line in shown]
 
 
-def verdict(summary: CheckSummary, violations: list[Finding], unchecked: list[Finding]) -> str:
-    """Итоговый вердикт проверки (ADR-0003): нарушения важнее неполноты."""
+def verdict(
+    summary: CheckSummary,
+    violations: list[Finding],
+    unchecked: list[Finding],
+    resolved: Sequence[Finding] = (),
+) -> str:
+    """Итоговый вердикт проверки (ADR-0003): нарушения важнее неполноты. `resolved` —
+    нарушения, исправленные в этом же запуске (проверка с исправлением)."""
     if violations:
         return "есть нарушения"
-    if unchecked or summary["missing"] or summary["unknown_courses"] or not summary["rules"]:
-        return "проверка неполная"
-    return "нарушений нет"
+    incomplete = (
+        unchecked or summary["missing"] or summary["unknown_courses"] or not summary["rules"]
+    )
+    if resolved:
+        return "нарушения исправлены" + (", проверка неполная" if incomplete else "")
+    return "проверка неполная" if incomplete else "нарушений нет"
 
 
 def _unchecked_lines(unchecked: list[Finding]) -> list[str]:
@@ -115,22 +140,36 @@ def _unchecked_lines(unchecked: list[Finding]) -> list[str]:
     return lines
 
 
-def totals(summary: CheckSummary, violations: list[Finding], unchecked: list[Finding]) -> str:
-    return (
-        f"Без замечаний: {summary['passed']}, нарушений: {len(violations)}, "
-        f"не проверено: {len(unchecked)}."
+def totals(
+    summary: CheckSummary,
+    violations: list[Finding],
+    unchecked: list[Finding],
+    resolved: Sequence[Finding] = (),
+) -> str:
+    """Счёт проверки; нарушения — найденные проверкой, включая исправленные в этом запуске."""
+    found = len(violations) + len(resolved)
+    text = (
+        f"Без замечаний: {summary['passed']}, нарушений: {found}, не проверено: {len(unchecked)}."
     )
+    if resolved:
+        text += f" Исправлено: {len(resolved)}, осталось: {len(violations)}."
+    return text
 
 
 def check_report(
-    summary: CheckSummary, findings: list[Finding], protocol_file: str | None = None
+    summary: CheckSummary,
+    findings: list[Finding],
+    protocol_file: str | None = None,
+    resolved: Sequence[Finding] = (),
 ) -> str:
-    """Итог проверки для чата; полный протокол — файл `protocol_file`."""
+    """Итог проверки для чата; полный протокол — файл `protocol_file`. `findings` — открытые
+    после запуска, `resolved` — нарушения, исправленные в нём."""
     violations = order(f for f in findings if f.status == "violation")
     unchecked = order(f for f in findings if f.status == "not_checked")
+    resolved = order(resolved)
     lines = [
-        f"Проверка завершена. {totals(summary, violations, unchecked)}",
-        f"Итог: {verdict(summary, violations, unchecked)}.",
+        f"Проверка завершена. {totals(summary, violations, unchecked, resolved)}",
+        f"Итог: {verdict(summary, violations, unchecked, resolved)}.",
     ]
     if not summary["rules"]:
         sets = ", ".join(summary["rule_sets"]) or "все"
@@ -156,7 +195,9 @@ def check_report(
         missing_documents.append(f"и ещё {len(rpds) - MAX_CHAT_MISSING_RPDS} РПД/РПП")
     if missing_documents:
         lines += ["", f"{MISSING_DOCUMENTS}:", "", *(f"- {name}" for name in missing_documents)]
-    lines += _document_lines(violations) + _violation_lines(violations)
+    if resolved:
+        lines += ["", "Исправлено:", *(f"- {violation_title(f)}" for f in resolved)]
+    lines += _document_lines(violations) + _violation_lines(violations, bool(resolved))
     if unchecked:
         grouped = _unchecked_lines(unchecked)
         lines += ["", "Не проверено (проверка неполная):", *grouped[:MAX_CHAT_UNCHECKED]]
@@ -183,10 +224,15 @@ def _document_lines(violations: list[Finding]) -> list[str]:
     return lines
 
 
-def _violation_lines(violations: list[Finding]) -> list[str]:
+def _violation_lines(violations: list[Finding], after_fixes: bool = False) -> list[str]:
     if not violations:
         return []
-    title = "Нарушения" if len(violations) <= MAX_CHAT_FINDINGS else "Самые важные нарушения"
+    if after_fixes:
+        title = "Не исправлено"
+    elif len(violations) <= MAX_CHAT_FINDINGS:
+        title = "Нарушения"
+    else:
+        title = "Самые важные нарушения"
     lines = ["", f"{title}:"]
     for i, f in enumerate(violations[:MAX_CHAT_FINDINGS], start=1):
         lines += _finding_lines(i, f)
@@ -196,10 +242,17 @@ def _violation_lines(violations: list[Finding]) -> list[str]:
 
 
 async def save_protocol(
-    deps: GraphDeps, session_id: str, run_id: str, summary: CheckSummary, findings: list[Finding]
+    deps: GraphDeps,
+    session_id: str,
+    run_id: str,
+    summary: CheckSummary,
+    findings: list[Finding],
+    resolved: Sequence[Finding] = (),
+    fixes: Sequence[str] = (),
 ) -> OutputFile | None:
     """Полный протокол проверки файлом DOCX в хранилище сессии; None — без хранилища или если
-    файл не записался (итог в чате остаётся)."""
+    файл не записался (итог в чате остаётся). `resolved` — исправленные в запуске нарушения,
+    `fixes` — внесённые правки строками «было, стало»."""
     if deps.storage is None:
         return None
     program, _ = await load_program(deps, session_id)
@@ -211,8 +264,8 @@ async def save_protocol(
     created = datetime.now()
     header = ProtocolHeader(
         program=", ".join(x for x in (title, direction) if x) or "Программа",
-        verdict=verdict(summary, violations, unchecked),
-        totals=totals(summary, violations, unchecked),
+        verdict=verdict(summary, violations, unchecked, resolved),
+        totals=totals(summary, violations, unchecked, resolved),
         catalog_version=summary["catalog_version"],
         editions=summary["editions"],
         created=created,
@@ -224,6 +277,8 @@ async def save_protocol(
             header,
             findings,
             missing_program_documents=summary.get("missing_program_documents", []),
+            resolved=order(resolved),
+            fixes=fixes,
         )
         key = await deps.storage.save(
             session_id=session_id, doc_id=f"protocol-{run_id}", filename=filename, content=content
@@ -240,11 +295,21 @@ async def save_protocol(
     }
 
 
-def change_report(change: Change, titles: dict[str, str]) -> str:
+def change_report(change: Change, titles: dict[str, str], *, after_check: bool = False) -> str:
+    """Изменение в отчёте. Снятые нарушения применённого изменения после проверки показывает
+    отчёт проверки («Исправлено», `after_check`); без проверки — здесь."""
     lines = [f"Изменение: {_CHANGE_STATUS[change.status]}."]
     for i, e in enumerate(change.edits, start=1):
         lines.append(f"{i}. {edit_text(e, titles)}")
-    lines += [f"- {c}" for c in change.consequences]
+    if change.status == "applied":
+        lines += [f"- {c}" for c in change.consequences if not c.startswith(RESOLVES)]
+        lines += [
+            f"- снято замечание {rule_name(f['rule_title'])} ({f.get('course') or 'программа'})"
+            for f in change.resolved_findings
+            if not after_check
+        ]
+    elif change.status == "draft":  # отклонённое или неудачное ничего не меняет
+        lines += [f"- {c}" for c in change.consequences]
     lines += [f"- Документ: {note}" for note in change.document_notes]
     if change.problems:
         lines.append("Проблемы: " + "; ".join(change.problems))
@@ -264,4 +329,8 @@ async def reporter_message(model: BaseChatModel, protocol: str) -> str | None:
         )
     except Exception:
         return None
-    return answer.message
+    message = answer.message.strip()
+    # итог, который повторяет протокол, не нужен: протокол и так показан под ним
+    if not message or " ".join(message.split())[:200] in " ".join(protocol.split()):
+        return None
+    return message

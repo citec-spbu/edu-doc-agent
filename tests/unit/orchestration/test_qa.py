@@ -84,3 +84,16 @@ def test_missing_clause_tells_the_agent_how_to_ask() -> None:
     assert asyncio.run(clause(id="spbu-os:2.2.4.3", edition="11144/1 от 24.08.2026")) == {
         "id": "spbu-os:2.2.4.3"
     }
+
+
+def test_last_step_reminds_the_agent_of_the_question() -> None:
+    # агент читает документ, пока не кончатся шаги: на последнем шаге — исходный вопрос
+    steps = [call("get_document_outline", course_id="doc:a.md")] * 11
+    models = Models(qa=[*steps, call("QAAnswer", answer="ok")])
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика"))})
+
+    run(graph, make_input("r1", "сколько з.е. у физики?", action="qa", files=inputs("a.md")))
+
+    last = models.calls("qa")[-1][-1].content
+    assert "Шаги закончились" in last
+    assert "Ответь на вопрос пользователя «сколько з.е. у физики?»" in last

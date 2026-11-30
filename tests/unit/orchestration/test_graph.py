@@ -385,7 +385,6 @@ def test_scope_courses_must_be_session_documents() -> None:
         orchestrator=[
             decision(kind="question", scope={"courses": [name]}),  # программа — не дисциплина
             decision(kind="question", scope={"missing_courses": [name]}),  # и не «нет в документах»
-            decision(kind="question"),
         ],
         qa=[call("QAAnswer", answer="ok")],
     )
@@ -396,9 +395,27 @@ def test_scope_courses_must_be_session_documents() -> None:
     refused = models.calls("orchestrator")[1][-1]
     assert "среди документов нет дисциплин: Программирование и информационные" in (refused.content)
     assert "Загружены: «Физика»" in refused.content
-    invented = models.calls("orchestrator")[2][-1]
-    assert f"дисциплин {name} пользователь не называл" in invented.content
+    # дисциплину, которую пользователь не называл, код убирает из объёма сам
+    assert len(models.calls("orchestrator")) == 2
     assert state.values["scope"]["courses"] == []
+
+
+def test_named_course_missing_from_documents_is_asked_again() -> None:
+    models = Models(
+        orchestrator=[
+            decision(kind="question", scope={"courses": ["Химия"]}),
+            decision(kind="question", scope={"missing_courses": ["Химия"]}),
+        ],
+        qa=[call("QAAnswer", answer="ok")],
+    )
+    graph, _ = make_graph(models, RPD_FILES)
+
+    state, _ = run(graph, make_input("r1", "что в РПД по химии?", files=inputs("a.md")))
+
+    refused = models.calls("orchestrator")[1][-1]
+    assert "среди документов нет дисциплин: Химия" in refused.content
+    assert "Загружены: «Физика»" in refused.content
+    assert state.values["scope"]["courses"] == ["Химия"]
 
 
 def test_unknown_courses() -> None:
@@ -633,8 +650,7 @@ def test_course_scope_needs_a_course_named_by_the_user() -> None:
 
     state, _ = run(graph, make_input("r1", "проверь документы", files=inputs("a.md")))
 
-    refused = models.calls("orchestrator")[1][-1]
-    assert "пользователь не называл дисциплин — объём не ограничен" in refused.content
+    assert len(models.calls("orchestrator")) == 1  # объём исправлен кодом
     assert state.values["scope"]["courses"] == []
 
 

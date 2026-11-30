@@ -25,15 +25,19 @@ from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
 from edu_doc_agent.dao.storage import LocalFileStorage
-from edu_doc_agent.extraction.models import LearningOutcome
+from edu_doc_agent.extraction.models import AssessmentLink, Indicator, LearningOutcome
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.orchestration import make_input
 from edu_doc_agent.orchestration.agent import answer_message
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.corrected import _document_patches, _patches
-from edu_doc_agent.orchestration.draft import review_draft, unsupported_edits
+from edu_doc_agent.orchestration.draft import new_places, review_draft, unsupported_edits
 from edu_doc_agent.orchestration.edits import apply_edits, edit_text, get_value
-from edu_doc_agent.orchestration.generation import _checked_documents, fix_groups
+from edu_doc_agent.orchestration.generation import (
+    _change_edits,
+    _checked_documents,
+    fix_groups,
+)
 from edu_doc_agent.orchestration.state import empty_scope
 from edu_doc_agent.orchestration.stores import ChangeEdit, StoredDocument
 from edu_doc_agent.validation.catalog import load_rules
@@ -286,6 +290,12 @@ def test_check_and_fix_confirms_each_document() -> None:
     reply = done.values["reply"]
     assert "Изменение: внесено в данные." in reply
     assert "Изменение: отклонено пользователем." in reply
+    # найденное проверкой: исправленное «Физика» и оставшееся «Химия»
+    assert "нарушений: 2, не проверено: 44. Исправлено: 1, осталось: 1." in reply
+    assert "Итог: есть нарушения." in reply
+    assert "Исправлено:\n- Ошибка. Физика: не выполнено правило «Трудоёмкость" in reply
+    assert "Не исправлено:\n1. Ошибка. Химия:" in reply
+    assert "снято замечание" not in reply  # снятое — в «Исправлено» отчёта проверки
     goal = models.calls("generator")[1][-1].content
     assert "Химия" in goal and "Физика" not in goal  # цель — замечания одного документа
     # следующий документ генератор начинает с чистой работы, а не с работы над прежним
@@ -370,6 +380,37 @@ def test_whole_item_edit_shows_and_transfers_changed_fields() -> None:
         "УК-1",
         "| УК-12 способен",
     )
+
+
+def test_renamed_competence_code_follows_into_its_references() -> None:
+    """Код компетенции — одна сущность: правка кода в перечне переносит его в индикаторы,
+    связи с оценочными средствами и результаты обучения того же документа."""
+    from edu_doc_agent.orchestration.generation import Edit
+
+    src = SourceRef(file="a.docx", line=1)
+    course = rpd(competences=["УК-12", "ОПК-1"])
+    course.indicators = [
+        Indicator(code="УК-1.1", competence_code="УК-12", text="ищет", source=src),
+        Indicator(code="ОПК-1.1", competence_code="ОПК-1", text="решает", source=src),
+    ]
+    course.assessments = [
+        AssessmentLink(competence_code="УК-12", materials_raw="Опрос", source=src),
+    ]
+    course.learning_outcomes = [
+        LearningOutcome(text="знает", competence_codes=["УК-12", "ОПК-1"], source=src),
+    ]
+    doc = StoredDocument("d1", "s1", "rpd", course, "a.docx")
+    renamed = course.competences[0].model_dump(mode="json") | {"code": "УК-1"}
+
+    edits = _change_edits(
+        [Edit(course_id="d1", path="competences/0", op="set", value=renamed)], {"d1": doc}
+    )
+
+    assert [(e.path, e.old, e.new) for e in edits[1:]] == [
+        ("indicators/0/competence_code", "УК-12", "УК-1"),
+        ("assessments/0/competence_code", "УК-12", "УК-1"),
+        ("learning_outcomes/0/competence_codes", ["УК-12", "ОПК-1"], ["УК-1", "ОПК-1"]),
+    ]
 
 
 def test_removals_never_lose_document_content() -> None:
@@ -814,8 +855,9 @@ def test_whole_list_edit_is_checked_per_element() -> None:
     guessed = [{**competences[0], "code": "УК-8"}]
     (problem,) = _problems("competences", guessed, old=competences)
     assert "competences/0: код УК-8 не подтверждён" in problem
-    (problem,) = _problems("competences", [], old=competences)  # список без компетенции
-    assert "компетенцию не удаляй без согласия пользователя" in problem
+    shrunk, removed = _problems("competences", [], old=competences)  # список без компетенции
+    assert "правка заменяет весь список «компетенции» и убирает элементов: 1" in shrunk
+    assert "компетенцию не удаляй без согласия пользователя" in removed
 
     outcomes = [{"text": "Знать физику.", "competence_codes": ["УК-1"]}]
     invented = [{**outcomes[0], "text": "Знать оптику."}]
@@ -1123,3 +1165,66 @@ def test_plan_edit_needs_the_value_in_the_answer() -> None:
 
     assert unsupported_edits([edit], ["q1"], {"p1": curriculum}, [], history) != []
     assert unsupported_edits([edit], ["q2"], {"p1": curriculum}, [], history) == []
+
+
+def test_new_place_inside_a_violated_program_rule_is_a_problem() -> None:
+    before = "- РПД: коды, которых нет в «план»: УК-20\n- УКБ-1: название в «РПД» отличается"
+    after = "- УКБ-1: название в «РПД» отличается\n- УК-2: название в «РПД» отличается от «план»"
+    assert new_places(before, after) == ["УК-2: название в «РПД» отличается от «план»"]
+    # список того же места сократился — не новое место
+    assert new_places("- не загружены РПД: А; Б", "- не загружены РПД: А") == []
+
+
+def test_goals_request_does_not_rewrite_learning_outcomes() -> None:
+    """«Замени цели» в РПД без раздела целей: правка всех результатов обучения одним
+    элементом не принимается — ни поле, ни сокращение списка."""
+    course = rpd()
+    documents = {"d1": StoredDocument("d1", "s1", "rpd", course, "a.docx")}
+    old = [{"kind": "умеет", "text": "строить речь"}, {"kind": "владеет", "text": "методами"}]
+    edit = ChangeEdit(
+        document_id="d1", path="learning_outcomes", old=old, new=[{"text": "Новые цели."}]
+    )
+
+    problems = unsupported_edits(
+        [edit], [None], documents, [], [], request="Замени цели дисциплины на: «Новые цели.»"
+    )
+
+    assert any("пользователь просит изменить «цели дисциплины» (goals)" in p for p in problems)
+    assert any("убирает элементов: 1" in p for p in problems)
+    goals = ChangeEdit(document_id="d1", path="goals", old=None, new="Новые цели.")
+    assert not any(
+        "просит изменить" in p
+        for p in unsupported_edits([goals], [None], documents, [], [], request="Замени цели")
+    )
+
+
+def test_section_that_already_exists_is_not_added_again() -> None:
+    course = rpd(goals="Целью курса является логика.")
+    course.sources["goals"] = SourceRef(
+        file="a.docx", section="1.1. Цели и задачи учебных занятий", line=3
+    )
+    text = "# Раздел 1\n## 1.1. Цели и задачи учебных занятий\nЦелью курса является логика."
+    documents = {"d1": StoredDocument("d1", "s1", "rpd", course, "a.docx", text=text)}
+    section = {"title": "1.1. Цели и задачи учебных занятий", "text": "Новые цели."}
+    edit = ChangeEdit(document_id="d1", path="sections", op="add_section", new=section)
+
+    problems = unsupported_edits([edit], ["q1"], documents, [], [])
+
+    assert any("уже есть, новый не добавляй: измени поле goals (set)" in p for p in problems)
+
+
+def test_goals_section_under_another_title_is_not_added() -> None:
+    """Раздел целей не прочитан (текст оформлен заголовками), но он в документе есть:
+    «Цели дисциплины» вторым разделом не добавляется."""
+    text = "# Раздел 1\n## 1.1. Цели и задачи учебных занятий\n## Целью курса является логика."
+    documents = {"d1": StoredDocument("d1", "s1", "rpd", rpd(), "a.docx", text=text)}
+    section = {"title": "Цели дисциплины", "text": "Новые цели."}
+    edit = ChangeEdit(document_id="d1", path="sections", op="add_section", new=section)
+
+    problems = unsupported_edits([edit], ["q1"], documents, [], [])
+
+    assert any(
+        "«1.1. Цели и задачи учебных занятий» в документе уже есть" in p
+        and "измени поле goals (set)" in p
+        for p in problems
+    )

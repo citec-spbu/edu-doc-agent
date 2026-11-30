@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.curriculum import CurriculumPlan
 from edu_doc_agent.extraction.models import RPDExtraction
+from edu_doc_agent.generation.document import heading_key
 from edu_doc_agent.orchestration.agent import user_answer
 from edu_doc_agent.orchestration.checker import check_rule
 from edu_doc_agent.orchestration.deps import GraphDeps
@@ -27,8 +28,10 @@ from edu_doc_agent.orchestration.edits import (
     get_value,
     path_parts,
     rules_using,
+    section_value,
     top_field,
 )
+from edu_doc_agent.orchestration.fields import field_title
 from edu_doc_agent.orchestration.program import program_documents
 from edu_doc_agent.orchestration.stores import ChangeEdit, StoredDocument
 from edu_doc_agent.validation.catalog import Rule
@@ -38,6 +41,7 @@ from edu_doc_agent.validation.runner import CheckResults, check_with_code
 from edu_doc_agent.validation.units import plan_entries_for, units
 
 # поля, текст которых пишет автор документа
+RESOLVES = "будет снято замечание"  # последствие черновика: правило станет выполнено
 _AUTHORED = re.compile(r"^(goals|mission|annotation|learning_outcomes(/\d+(/text)?)?)$")
 _CODE_PATH = re.compile(r"^competences/\d+/code$")
 # ссылки на компетенцию: код должен быть у одной из компетенций дисциплины или иметь опору
@@ -65,6 +69,23 @@ class DraftReview:
 
 def _violations(results: CheckResults) -> dict[str, Finding]:
     return {f.id: f for f in results.findings if f.status == "violation"}
+
+
+def _item(line: str) -> str:
+    """Место в сообщении нарушения: текст строки до первого «: » (код, строка плана, файл)."""
+    return line.removeprefix("- ").split(": ", 1)[0].strip()
+
+
+def new_places(before: str, after: str) -> list[str]:
+    """Строки сообщения нарушения о местах, которых в нём не было. Правило уровня программы —
+    одно нарушение со списком мест: новое расхождение внутри уже нарушенного правила иначе
+    не видно по идентификатору нарушения."""
+    known = {_item(line) for line in before.splitlines() if line.strip()}
+    return [
+        line.removeprefix("- ")
+        for line in after.splitlines()
+        if line.strip() and _item(line) not in known
+    ]
 
 
 async def review_draft(
@@ -103,12 +124,8 @@ async def review_draft(
     ]
     using = rules_using(rules, {top_field(e.path) for e in edits})
     consequences = _hours(draft, edits)
-    if using:
-        consequences.append(
-            "изменённые данные используют правила: " + "; ".join(r.title for r in using)
-        )
     consequences += [
-        f"будет снято замечание «{f.rule_title}» ({f.course or 'программа'})"
+        f"{RESOLVES} «{f.rule_title}» ({f.course or 'программа'})"
         for fid, f in old.items()
         if fid not in new
     ]
@@ -116,6 +133,11 @@ async def review_draft(
         f"появится нарушение «{f.rule_title}» ({f.course}): {f.message}"
         for fid, f in new.items()
         if fid not in old
+    ]
+    problems += [
+        f"в нарушении «{f.rule_title}» ({f.course or 'программа'}) появится: {'; '.join(added)}"
+        for fid, f in new.items()
+        if fid in old and (added := new_places(old[fid].message, f.message))
     ]
     remaining = [fid for fid in targets if fid in new]
     problems += [
@@ -177,9 +199,11 @@ def unsupported_edits(
     documents: dict[str, StoredDocument],
     rules: list[Rule],
     history: list[BaseMessage],
+    request: str = "",
 ) -> list[str]:
     """Правки без опоры в данных или в ответе пользователя (`answer_ids` — answer_id правок,
-    ответ ищется по вызову ask_user в работе агента)."""
+    ответ ищется по вызову ask_user в работе агента). `request` — просьба пользователя: правка
+    авторского текста — в том поле, которое она называет."""
     plan = next((d.data for d in documents.values() if isinstance(d.data, CurriculumPlan)), None)
     wordings = fgos_wordings(rules)
     problems = []
@@ -194,11 +218,81 @@ def unsupported_edits(
                 "который с ним расходится; менять план можно, только если об этом попросил "
                 "пользователь и новое значение есть в его ответе (укажи answer_id ответа)"
             )
+        problems += _shrunk_list_problem(whole) + _other_field_problem(whole, request)
+        problems += _existing_section_problem(whole, documents[whole.document_id])
         for e in _elements(whole):
             problems += _edit_problems(e, whole is not e, given, answer is not None, answer_id)
             problems += _grounding_problems(e, documents, plan, wordings, given)
             problems += _total_row_problem(e, documents[e.document_id])
     return problems
+
+
+# авторские поля и слова, которыми их называет пользователь
+_FIELD_WORDS = {
+    "goals": re.compile(r"\bцел(ь|и|ей|ям|ями|ях)\b", re.IGNORECASE),
+    "mission": re.compile(r"\bмисси\w*", re.IGNORECASE),
+    "annotation": re.compile(r"\bаннотаци\w*", re.IGNORECASE),
+    "learning_outcomes": re.compile(r"\bрезультат\w* обучения", re.IGNORECASE),
+}
+
+
+def _other_field_problem(e: ChangeEdit, request: str) -> list[str]:
+    """Просьба называет авторское поле, а правка меняет другое: «замени цели» — не повод
+    переписать результаты обучения, даже если раздела целей в документе нет."""
+    field = top_field(e.path)
+    named = [f for f, words in _FIELD_WORDS.items() if words.search(request)]
+    if field not in _FIELD_WORDS or not named or field in named:
+        return []
+    wanted = ", ".join(f"«{field_title(f)}» ({f})" for f in named)
+    return [
+        f"{e.path}: пользователь просит изменить {wanted}, а правка меняет "
+        f"«{field_title(field)}». Правь названное поле (set), даже если в данных оно пустое; "
+        "раздел добавляй (add_section), только если в документе его нет"
+    ]
+
+
+def _existing_section_problem(e: ChangeEdit, document: StoredDocument) -> list[str]:
+    """Новый раздел с заголовком раздела, который в документе уже есть: получился бы второй
+    такой же раздел. Текст есть в данных — правится поле этого раздела."""
+    section = section_value(e.new) if e.op == "add_section" else None
+    if not isinstance(section, dict):
+        return []
+    key = heading_key(section["title"])
+    headings = [
+        ln.lstrip("#").strip() for ln in (document.text or "").split("\n") if ln.startswith("#")
+    ]
+    same = next((h for h in headings if heading_key(h) == key), None)
+    if same:
+        sources = getattr(document.data, "sources", None) or {}
+        fields = [
+            f for f, ref in sources.items() if ref.section and heading_key(ref.section) == key
+        ]
+        where = f": измени поле {', '.join(fields)} (set)" if fields else ": измени его текст"
+        return [f"раздел «{section['title']}» в документе уже есть, новый не добавляй{where}"]
+    # раздел авторского поля под другим заголовком: «Цели дисциплины» при «1.1. Цели и задачи»
+    for field, words in _FIELD_WORDS.items():
+        if words.search(section["title"]) and (
+            h := next((h for h in headings if words.search(h)), None)
+        ):
+            return [
+                f"раздел «{h}» в документе уже есть, второй такой не добавляй: измени поле "
+                f"{field} (set), даже если в данных оно пустое — что внести в файл вручную, "
+                "сообщит перенос правок"
+            ]
+    return []
+
+
+def _shrunk_list_problem(e: ChangeEdit) -> list[str]:
+    """Замена списка целиком, после которой элементов меньше: удаление скрыто в замене."""
+    if e.op != "set" or not isinstance(e.old, list) or not isinstance(e.new, list):
+        return []
+    if len(e.new) >= len(e.old):
+        return []
+    return [
+        f"{e.path}: правка заменяет весь список «{field_title(top_field(e.path))}» и убирает "
+        f"элементов: {len(e.old) - len(e.new)}. Меняй элементы по одному (путь с номером), "
+        "удаляй явно (remove) и только если об этом просил пользователь"
+    ]
 
 
 def _elements(e: ChangeEdit) -> list[ChangeEdit]:

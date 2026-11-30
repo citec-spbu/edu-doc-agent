@@ -356,3 +356,18 @@ def test_value_is_replaced_as_a_whole_word_only() -> None:
     assert patched_quote(patches[0]) == (
         "Трудоемкость дисциплины: 4 зачетные единицы, 108 часов, из них 36 часов."
     )
+
+
+def test_replacement_already_shown_by_other_patches_is_not_manual() -> None:
+    """Код в перечне результатов обучения своего места не имеет: его замену показывает правка
+    кода в перечне компетенций. Замена, прежнее значение которой осталось, — вручную."""
+    patches = [
+        Patch("competences/0/code", "set", "УК-12", "УК-1", "| УК-12 способен осуществлять поиск"),
+        Patch("learning_outcomes/0/competence_codes", "set", ["УК-12"], ["УК-1"], None),
+        Patch("learning_outcomes/1/competence_codes", "set", ["ОПК-1"], ["ОПК-2"], None),
+    ]
+
+    result = patch_docx(source_docx(), patches)
+
+    assert "learning_outcomes/0/competence_codes" in result.applied
+    assert [m.split(": ")[0] for m in result.manual] == ["learning_outcomes/1/competence_codes"]

@@ -368,6 +368,12 @@ async def apply_draft(
     )
     # правила method: llm снимаются, только если на черновике они проверены и выполнены
     passed = results.passed_ids + change.verified_finding_ids
+    # снятые нарушения — в изменение: отчёт показывает, что найдено и исправлено
+    resolved = [
+        f.model_dump(mode="json")
+        for f in await deps.stores.get_findings(session_id, passed)
+        if f.status == "violation"
+    ]
     await deps.stores.delete_findings(session_id, passed)
     await deps.stores.save_findings(session_id, results.findings)
     evaluated = set(passed) | {f.id for f in results.findings}
@@ -380,6 +386,7 @@ async def apply_draft(
                 "document_notes": notes,
                 "snapshot": [],
                 "open_finding_ids": open_ids,
+                "resolved_findings": resolved,
                 "files": [dict(f) for f in files],
             }
         )

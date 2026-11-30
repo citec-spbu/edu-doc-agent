@@ -247,20 +247,14 @@ async def decide(
                 "исправить («исправь», «поправь») или согласию на исправление, которое "
                 "предложила система. Просьба только проверить — kind=check"
             )
-        if invented := [c for c in result.scope.missing_courses if not _named(c, history)]:
-            problems.append(
-                f"дисциплин {', '.join(invented)} пользователь не называл. В missing_courses — "
-                "только дисциплины, которые пользователь назвал в диалоге, а среди документов "
-                "их нет; название программы — не дисциплина. Если пользователь объём не "
-                "ограничивал, courses и missing_courses пустые"
-            )
+        # Дисциплины, которых пользователь не называл, код убирает из объёма сам: верный
+        # объём известен (не ограничен), а модель на повторный запрос делает ту же ошибку.
+        scope = result.scope
+        scope.missing_courses = [c for c in scope.missing_courses if _named(c, history)]
         said = [str(m.content) for m in history if isinstance(m, HumanMessage)]
-        named = [*titles, *result.scope.missing_courses]
-        if result.scope.courses and not any(course_mentioned(t, x) for t in named for x in said):
-            problems.append(
-                "пользователь не называл дисциплин — объём не ограничен: courses пустой, "
-                "проверяются все документы и правила программы"
-            )
+        named = [*titles, *scope.missing_courses, *scope.courses]
+        if scope.courses and not any(course_mentioned(t, x) for t in named for x in said):
+            scope.courses = []
         if unknown := unknown_courses(result.scope.courses, titles):
             loaded = ", ".join(f"«{t}»" for t in titles) or "нет ни одной"
             problems.append(

@@ -42,7 +42,7 @@ from edu_doc_agent.orchestration.draft import (
     unsupported_edits,
     user_paths,
 )
-from edu_doc_agent.orchestration.edits import get_value, section_value
+from edu_doc_agent.orchestration.edits import get_value, path_parts, section_value
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import session_id_of
 from edu_doc_agent.orchestration.state import (
@@ -416,8 +416,12 @@ async def _prepare(
     edits = _change_edits(result.edits, by_id)
     if isinstance(edits, str):
         return [edits], {}
+    # ссылки на переименованный код (`_code_references`) — после правок агента, без ответа
     answer_ids = [e.answer_id for e in result.edits]
-    if problems := unsupported_edits(edits, answer_ids, by_id, rules, history):
+    answer_ids += [None] * (len(edits) - len(answer_ids))
+    if problems := unsupported_edits(
+        edits, answer_ids, by_id, rules, history, request=state["message"]
+    ):
         return problems, {}
     paths = user_paths(edits, answer_ids, history)
     targets = list(dict.fromkeys([*state["target_ids"], *result.finding_ids]))
@@ -524,7 +528,58 @@ def _change_edits(raw: list[Edit], documents: dict[str, StoredDocument]) -> list
                 new=None if e.op == "remove" else e.value,
             )
         )
-    return edits
+    return edits + _code_references(edits, documents)
+
+
+def _renamed_code(edit: ChangeEdit) -> tuple[str, str] | None:
+    """Прежний и новый код компетенции, если правка меняет код элемента `competences`."""
+    parts = path_parts(edit.path)
+    if edit.op != "set" or len(parts) not in (2, 3) or parts[0] != "competences":
+        return None
+    if len(parts) == 3 and parts[2] != "code":
+        return None
+    old, new = edit.old, edit.new
+    if len(parts) == 2:
+        old = old.get("code") if isinstance(old, dict) else None
+        new = new.get("code") if isinstance(new, dict) else None
+    if isinstance(old, str) and isinstance(new, str) and old != new:
+        return old, new
+    return None
+
+
+def _code_references(
+    edits: list[ChangeEdit], documents: dict[str, StoredDocument]
+) -> list[ChangeEdit]:
+    """Ссылки на переименованный код компетенции в том же документе: индикаторы, связи с
+    оценочными средствами и результаты обучения получают новый код. Код компетенции — одна
+    сущность: замена в перечне без ссылок оставила бы их на несуществующую компетенцию."""
+    edited = {(e.document_id, e.path) for e in edits}
+    out: list[ChangeEdit] = []
+    for edit in edits:
+        renamed = _renamed_code(edit)
+        if renamed is None:
+            continue
+        old, new = renamed
+        data = documents[edit.document_id].data.model_dump(mode="json")
+        refs = [
+            (f"{field}/{i}/competence_code", item.get("competence_code"))
+            for field in ("indicators", "assessments")
+            for i, item in enumerate(data.get(field) or [])
+        ]
+        for path, code in refs:
+            if code == old and (edit.document_id, path) not in edited:
+                out.append(ChangeEdit(document_id=edit.document_id, path=path, old=old, new=new))
+                edited.add((edit.document_id, path))
+        for i, outcome in enumerate(data.get("learning_outcomes") or []):
+            codes = outcome.get("competence_codes") or []
+            path = f"learning_outcomes/{i}/competence_codes"
+            if old in codes and (edit.document_id, path) not in edited:
+                changed = [new if c == old else c for c in codes]
+                out.append(
+                    ChangeEdit(document_id=edit.document_id, path=path, old=codes, new=changed)
+                )
+                edited.add((edit.document_id, path))
+    return out
 
 
 async def _outcome(

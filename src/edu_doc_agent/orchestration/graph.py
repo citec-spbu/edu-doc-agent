@@ -30,7 +30,7 @@ from edu_doc_agent.orchestration.agent import answer_message
 from edu_doc_agent.orchestration.check import build_check_subgraph, fgos_codes, select_rules
 from edu_doc_agent.orchestration.corrected import apply_draft
 from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
-from edu_doc_agent.orchestration.edits import change_text
+from edu_doc_agent.orchestration.edits import change_text, edit_text
 from edu_doc_agent.orchestration.generation import build_generation_subgraph
 from edu_doc_agent.orchestration.history import question_turn, remember
 from edu_doc_agent.orchestration.ingest import UnknownDocumentError
@@ -53,6 +53,7 @@ from edu_doc_agent.orchestration.state import (
     question,
 )
 from edu_doc_agent.orchestration.tools import SessionTools, document_title
+from edu_doc_agent.validation.findings import Finding
 
 _APPLY = "Применить"
 _REJECT = "Отклонить"
@@ -274,23 +275,34 @@ def build_graph(
                 + "\n".join(f"- {e}" for e in state["ingest_errors"])
             )
         files: list[OutputFile] = list(state["files"])  # исправленные документы
+        changes = [
+            c
+            for i in state["run_change_ids"]
+            if (c := await deps.stores.get_change(session_id, i)) and c.status != "superseded"
+        ]
+        applied = [c for c in changes if c.status == "applied"]
+        titles = {}
+        if changes:
+            documents = await deps.stores.list_documents(session_id)
+            titles = {d.document_id: document_title(d) for d in documents}
         if (summary := state["check_summary"]) is not None:
+            # проверка с исправлением: найденное проверкой = открытые + снятые правками
+            resolved = [Finding.model_validate(f) for c in applied for f in c.resolved_findings]
+            fixes = [edit_text(e, titles) for c in applied for e in c.edits]
+            fixes += [f"Документ: {note}" for c in applied for note in c.document_notes]
             findings = await deps.stores.get_findings(session_id, summary["finding_ids"])
-            saved = await save_protocol(deps, session_id, state["run_id"], summary, findings)
+            saved = await save_protocol(
+                deps, session_id, state["run_id"], summary, findings, resolved, fixes
+            )
             files += [saved] if saved else []
-            parts.append(check_report(summary, findings, saved["filename"] if saved else None))
+            name = saved["filename"] if saved else None
+            parts.append(check_report(summary, findings, name, resolved))
         if state["kind"] in ("change", "check_and_fix"):
-            changes = [
-                c
-                for i in state["run_change_ids"]
-                if (c := await deps.stores.get_change(session_id, i)) and c.status != "superseded"
-            ]
             if not changes:
                 parts.append("Изменений нет: нет исправимых нарушений или цели изменения.")
             else:
-                documents = await deps.stores.list_documents(session_id)
-                titles = {d.document_id: document_title(d) for d in documents}
-                parts += [change_report(c, titles) for c in changes]
+                after_check = summary is not None
+                parts += [change_report(c, titles, after_check=after_check) for c in changes]
         protocol = "\n\n".join(parts)
         message = await reporter_message(deps.models("reporter"), protocol) if protocol else None
         return {"reply": "\n\n".join(p for p in (message, protocol) if p), "files": files}

@@ -230,12 +230,14 @@ async def run_agent_turn(
     validate: Validate | None = None,
     max_steps: int = MAX_STEPS,
     ask: type[Question] | None = None,
+    last_step_hint: str = "",
 ) -> AgentTurn:
     """Работа агента до итога или (`ask`) до вопроса пользователю.
 
     `messages` — начало работы или прежняя работа агента с ответом пользователя в конце:
     агент продолжает с полным контекстом. Ответ не по схеме или не прошедший `validate`
-    возвращается модели с ошибками, всего не более `MAX_SCHEMA_RETRIES` раз."""
+    возвращается модели с ошибками, всего не более `MAX_SCHEMA_RETRIES` раз. `last_step_hint`
+    добавляется к сообщению о последнем шаге: например, исходный вопрос, чтобы итог был о нём."""
     by_name = {t.name: t for t in tools}
     specs = [_final_spec(n, s) for n, s in finals.items()]
     if ask is not None:
@@ -254,7 +256,8 @@ async def run_agent_turn(
         started = time.monotonic()
         final_only = step >= max_steps - 1
         if step == max_steps - 1:
-            history.append(HumanMessage(f"Шаги закончились: дай итог ({ending})."))
+            hint = f" {last_step_hint}" if last_step_hint else ""
+            history.append(HumanMessage(f"Шаги закончились: дай итог ({ending}).{hint}"))
         ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
         _log_step(finals, step + 1, started, ai)
         if not isinstance(ai, AIMessage) or not ai.tool_calls:
@@ -344,6 +347,7 @@ async def run_agent[T: BaseModel](
     final: type[T],
     validate: Validate | None = None,
     max_steps: int = MAX_STEPS,
+    last_step_hint: str = "",
 ) -> T:
     """Итог агента по схеме `final` без вопросов пользователю."""
     turn = await run_agent_turn(
@@ -354,6 +358,7 @@ async def run_agent[T: BaseModel](
         finals={final.__name__: final},
         validate=validate,
         max_steps=max_steps,
+        last_step_hint=last_step_hint,
     )
     assert isinstance(turn.result, final)
     return turn.result

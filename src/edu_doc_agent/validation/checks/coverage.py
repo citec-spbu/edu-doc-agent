@@ -5,6 +5,7 @@
 `ПКП-МО-1` в плане — один код.
 """
 
+import re
 from collections import Counter
 
 from edu_doc_agent.extraction.codes import canonical_code
@@ -193,7 +194,7 @@ def matrix_covers_plan(program: ProgramDocuments) -> CheckOutcome:
         for e in _plan_rows(plan.entries, row.discipline, row.semester, row.profile)
     }
     missing = [e for e in plan.entries if id(e) not in covered]
-    names = list(dict.fromkeys(_entry_title(e) for e in missing))
+    names = _by_course(missing)
     sources = [e.source for e in missing]
     if plan.final_attestation and not any(
         normalize(row.discipline).startswith(_GIA) for row in matrix.rows
@@ -202,7 +203,32 @@ def matrix_covers_plan(program: ProgramDocuments) -> CheckOutcome:
         sources.extend(a.source for a in plan.final_attestation)
     if not names:
         return passed()
-    return violation("в матрице нет строк учебного плана: " + "; ".join(names), sources)
+    return violation("\n".join(f"- {name}" for name in names), sources)
+
+
+_SEMESTER_SUFFIX = re.compile(r",?\s*тр\s*\d+\s*сем\.?$")
+
+
+def _by_course(entries: list[PlanEntry]) -> list[str]:
+    """Строки плана по дисциплинам: одна строка на дисциплину и профиль, семестры списком.
+    Суффикс «тр N сем» в названии повторяет семестр и не разделяет дисциплины."""
+    groups: dict[tuple[str | None, str, str | None], list[PlanEntry]] = {}
+    for e in entries:
+        name = _SEMESTER_SUFFIX.sub("", e.name).strip()
+        groups.setdefault((e.code, normalize(name), e.profile), []).append(e)
+    lines = []
+    for (code, _, profile), group in groups.items():
+        semesters = sorted({e.semester for e in group if e.semester is not None})
+        details = [f"код {code}"] if code else []
+        if len(semesters) == 1:
+            details.append(f"семестр {semesters[0]}")
+        elif semesters:
+            details.append("семестры " + ", ".join(map(str, semesters)))
+        if profile:
+            details.append(profile)
+        name = _SEMESTER_SUFFIX.sub("", group[0].name).strip()
+        lines.append(f"«{name}»" + (f" ({', '.join(details)})" if details else ""))
+    return lines
 
 
 @register("no_duplicate_codes", fields=("competences",))

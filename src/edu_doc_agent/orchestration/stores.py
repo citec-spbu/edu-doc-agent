@@ -83,6 +83,7 @@ class Change(BaseModel):
     document_notes: list[str] = []  # перенос правок в файлы документов: что внести вручную
     snapshot: list[dict] = []  # затронутые документы до применения (`document_value`)
     open_finding_ids: list[str] = []  # итог применения: открытые замечания сессии
+    resolved_findings: list[dict] = []  # итог применения: снятые нарушения (Finding)
     files: list[dict] = []  # итог применения: исправленные файлы (OutputFile)
 
 

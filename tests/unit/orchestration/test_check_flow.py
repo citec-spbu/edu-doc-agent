@@ -31,6 +31,7 @@ from edu_doc_agent.orchestration.state import CheckSummary, empty_scope
 from edu_doc_agent.reporting.protocol import (
     ProtocolHeader,
     protocol_docx,
+    quote_text,
     unchecked_line,
     violation_title,
 )
@@ -635,6 +636,12 @@ def test_chat_shows_most_important_findings_first() -> None:
     assert "\n   - строка 4" in reply and "строка 5" not in reply  # детали — вложенным списком
     assert "…и ещё строк: 4 (в полном протоколе)" in reply
 
+    rows = "; ".join(f"«Дисциплина {i}» (код {i:06d}, семестр 1)" for i in range(40))
+    wide = findings[8].model_copy(update={"message": f"не загружены РПД для строк плана: {rows}"})
+    reply = check_report(summary, [wide])
+    assert "«Дисциплина 3»" in reply and "«Дисциплина 39»" not in reply
+    assert "… (полностью в протоколе)" in reply
+
 
 def test_document_rule_without_plan_is_not_checked() -> None:
     from edu_doc_agent.orchestration.checker import check_rule
@@ -781,3 +788,77 @@ def test_chat_details_are_nested_list_items() -> None:
     ]
     tenth = lines.index("10. Ошибка. Не выполнено правило «Правило 10».")
     assert lines[tenth + 1].startswith("    - «Физика»")  # отступ под текст пункта «10. »
+
+
+def test_report_after_fixes_shows_what_was_found_and_fixed() -> None:
+    """Проверка с исправлением: итог — всё найденное проверкой, а не только оставшееся."""
+    fixed = Finding(
+        id="f1",
+        session_id="s1",
+        run_id="r1",
+        rule_id="credits",
+        rule_title="Трудоёмкость совпадает",
+        rule_set="cross_check",
+        severity="error",
+        fixable=True,
+        document_id="d1",
+        course="Физика",
+        status="violation",
+        message="в РПД 8 з.е., в плане 6",
+    )
+    unchecked = fixed.model_copy(
+        update={"id": "f2", "rule_title": "Оценочные материалы", "status": "not_checked"}
+    )
+    summary = {
+        "rules": 12,
+        "rule_sets": [],
+        "passed": 10,
+        "finding_ids": ["f1", "f2"],
+        "missing": [],
+        "unknown_courses": [],
+        "catalog_version": "v1",
+        "editions": [],
+    }
+
+    reply = check_report(summary, [unchecked], resolved=[fixed])
+
+    assert reply.splitlines()[:2] == [
+        "Проверка завершена. Без замечаний: 10, нарушений: 1, не проверено: 1. "
+        "Исправлено: 1, осталось: 0.",
+        "Итог: нарушения исправлены, проверка неполная.",
+    ]
+    assert "Исправлено:\n- Ошибка. Физика: не выполнено правило «Трудоёмкость совпадает»." in reply
+    header = ProtocolHeader("Программа", "Итог", "", "v1", [], datetime(2026, 1, 1))
+    content = protocol_docx(
+        header, [unchecked], resolved=[fixed], fixes=["Физика, з.е.: было «8», стало «6»"]
+    )
+    texts = [p.text for p in Document(io.BytesIO(content)).paragraphs]
+    start = texts.index("Исправлено в этом запуске")
+    assert texts[start + 1 : start + 5] == [
+        "Ошибка. Не выполнено правило «Трудоёмкость совпадает».",
+        "в РПД 8 з.е., в плане 6",
+        "Внесённые правки",
+        "Физика, з.е.: было «8», стало «6»",
+    ]
+
+
+def test_table_row_quote_reads_as_text() -> None:
+    row = "| УК-12 способен к поиску | умеет:<br>строить речь;<br/>владеет: | УК-1.1 Анализирует |"
+    assert quote_text(row) == (
+        "УК-12 способен к поиску; умеет: строить речь; владеет:; УК-1.1 Анализирует"
+    )
+    assert quote_text("слово " * 200).endswith(" …")
+
+
+def test_summary_that_repeats_the_protocol_is_dropped() -> None:
+    from graph_helpers import call
+
+    from edu_doc_agent.llm import FakeChatModel
+    from edu_doc_agent.orchestration.report import reporter_message
+
+    protocol = "Изменение: внесено в данные.\n1. Физика, цели дисциплины: было «», стало «Цели.»"
+    echo = FakeChatModel(messages=iter([call("ReporterAnswer", message=protocol)]))
+    short = FakeChatModel(messages=iter([call("ReporterAnswer", message="Цели заменены.")]))
+
+    assert asyncio.run(reporter_message(echo, protocol)) is None
+    assert asyncio.run(reporter_message(short, protocol)) == "Цели заменены."
