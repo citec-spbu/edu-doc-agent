@@ -1,5 +1,5 @@
 .PHONY: help sync lint fmt test test-llm cov run-api run-ui run-worker up up-db \
-	migrate migrate-down migrate-docker down logs clean
+	up-ollama init-ollama migrate migrate-down migrate-docker down logs clean
 
 help:  ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -38,6 +38,12 @@ up:  ## Вся система в Docker
 
 up-db:  ## Только база в Docker (для локальной разработки)
 	docker compose up -d db
+
+up-ollama:  ## Запустить Ollama в Docker и дождаться готовности
+	docker compose --profile local-llm up -d --wait --wait-timeout 90 ollama
+
+init-ollama: up-ollama  ## Первый запуск Ollama и загрузка bge-m3
+	docker compose --profile local-llm exec -T ollama ollama pull bge-m3
 
 migrate:  ## Применить все миграции к БД
 	uv run alembic upgrade head
