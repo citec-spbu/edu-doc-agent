@@ -34,6 +34,7 @@ from edu_doc_agent.dao import (
 from edu_doc_agent.main import app
 from edu_doc_agent.worker.outcomes import OutputFileSpec
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
+from tests.integration.worker_fakes import install_session_logic
 
 pytestmark = pytest.mark.integration
 ALL_STATUSES = (*ACTIVE_STATUSES, *TERMINAL_STATUSES)
@@ -117,6 +118,10 @@ def test_get_run_returns_concrete_status_scoped_results(
         previous = await seed_run(run_sessions, run_dao, "completed", "results")
         foreign = await seed_run(run_sessions, run_dao, "completed", "foreign")
         run = await seed_run(run_sessions, run_dao, status, "results")
+        if status == "completed":
+            async with run_sessions() as db:
+                await db.execute(update(Run).where(Run.id == run.id).values(resume_seq=1))
+                await db.commit()
         output_id = uuid4()
         async with run_sessions() as db:
             await db.execute(
@@ -1079,19 +1084,26 @@ def test_old_arq_job_cannot_claim_a_new_generation_on_last_try(
             )
 
         logic = AsyncMock(return_value=None, side_effect=asyncio.CancelledError)
-        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        install_session_logic(monkeypatch, tasks, logic)
         payload = {"expected_reconcile_attempts": job_generation} if job_generation else {}
-        result = await tasks.process_session_task(
-            {"dao": run_dao, "job_try": 3}, run.session_id, str(run.id), **payload
-        )
+        context = {
+            "dao": run_dao,
+            "graph": None,
+            "document_dao": None,
+            "message_dao": None,
+            "storage": None,
+            "job_try": 3,
+        }
+        result = await tasks.process_session_task(context, run.session_id, str(run.id), **payload)
         assert result["status"] == "skipped"
         logic.assert_not_awaited()
         unchanged = await read_run(run_sessions, run.id)
         assert (unchanged.status, unchanged.reconcile_attempts) == ("queued", 2)
 
         logic.side_effect = None
+        context["job_try"] = 1
         result = await tasks.process_session_task(
-            {"dao": run_dao, "job_try": 1},
+            context,
             run.session_id,
             str(run.id),
             expected_reconcile_attempts=2,
@@ -1205,12 +1217,12 @@ def test_db_fences_worker_writes_from_previous_resume_step(
         assert (stored.status, stored.resume_seq, stored.pending_question) == ("running", 1, None)
         assert stored.last_heartbeat_at == active.last_heartbeat_at
         async with run_sessions() as db:
-            assert (
-                await db.scalar(
-                    select(func.count()).select_from(Message).where(Message.role == "assistant")
-                )
-                == 0
-            )
+            assistant_messages = (
+                await db.scalars(select(Message).where(Message.role == "assistant"))
+            ).all()
+            assert [(message.sequence, message.content) for message in assistant_messages] == [
+                (0, question["question"])
+            ]
             assert await db.scalar(select(func.count()).select_from(Document)) == 0
         assert await run_dao.mark_run_completed(run.id, expected_resume_seq=1)
 

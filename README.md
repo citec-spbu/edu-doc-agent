@@ -52,6 +52,14 @@ data/                реальные документы — вне git
 | Data Science | Мухсин Карим |
 | Backend | Епишкин Роман |
 
+## Документация
+
+- [Разбор проекта](docs/project-review.md)
+- [Архитектура](docs/architecture.md)
+- [Интерфейс](docs/ui.md)
+- [Как мы работаем](docs/contributing.md)
+- [Решения (ADR)](docs/adr/index.md)
+
 ## Лицензия
 
 Код и документация проекта распространяются под лицензией [MIT](LICENSE).

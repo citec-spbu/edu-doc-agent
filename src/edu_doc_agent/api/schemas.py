@@ -222,6 +222,9 @@ class SessionSummaryResponse(BaseModel):
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
+    last_message_at: datetime | None = Field(
+        default=None, description="Время последнего сообщения в диалоге"
+    )
     last_run_status: str | None = Field(
         default=None,
         description="Статус активного или последнего запуска (None, если запусков не было)",

@@ -274,9 +274,17 @@ def test_arq_task_uses_reconciler_threshold_for_local_lease(
         async def logic(session_id: str) -> None:
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(tasks, "_stub_session_logic", logic)
+        monkeypatch.setattr(tasks, "GraphSessionAdapter", lambda **_: logic)
         result = await tasks.process_session_task(
-            {"dao": dao, "heartbeat_interval": 0.01, "stale_running_seconds": 0.08},
+            {
+                "dao": dao,
+                "graph": object(),
+                "document_dao": object(),
+                "message_dao": object(),
+                "storage": object(),
+                "heartbeat_interval": 0.01,
+                "stale_running_seconds": 0.08,
+            },
             run.session_id,
             str(run.id),
         )
@@ -340,7 +348,11 @@ def test_runner_cancellation_when_heartbeat_finishes_is_not_swallowed(
             await task
         assert run.status == "completed"
         completed.assert_awaited_once_with(
-            run.id, expected_reconcile_attempts=0, expected_resume_seq=0
+            run.id,
+            expected_reconcile_attempts=0,
+            expected_resume_seq=0,
+            reply=None,
+            files=(),
         )
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=2))

@@ -28,7 +28,7 @@ run-api:  ## API локально с автоперезагрузкой
 	uv run uvicorn edu_doc_agent.main:app --reload
 
 run-ui:  ## UI локально
-	uv run streamlit run ui/app.py
+	uv run streamlit run ui/app.py --server.address=0.0.0.0 --server.port=8501
 
 run-worker:  ## ARQ-воркер локально
 	uv run arq edu_doc_agent.worker.settings.WorkerSettings
@@ -41,13 +41,14 @@ up-db:  ## Только база в Docker (для локальной разра
 
 migrate:  ## Применить все миграции к БД
 	uv run alembic upgrade head
+	uv run python -m edu_doc_agent.orchestration.init_db
 
 migrate-down:  ## Откатить последнюю миграцию на один шаг назад
 	uv run alembic downgrade -1
 
-migrate-docker:  ## Применить миграции из Docker-образа API
+migrate-docker:  ## Применить миграции и подготовить таблицы LangGraph из Docker-образа API
 	docker compose up -d --wait db
-	docker compose run --rm --no-deps --build api alembic upgrade head
+	docker compose run --rm --no-deps --build api sh -c 'alembic upgrade head && python -m edu_doc_agent.orchestration.init_db'
 
 down:  ## Остановить Docker
 	docker compose down

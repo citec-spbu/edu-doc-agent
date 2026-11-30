@@ -92,14 +92,17 @@ def _build_run_status_response(
 
 
 def _extract_run_reply(messages: list[Message], run: Run) -> str | None:
-    """Извлекает последний ответ assistant для completed-запуска из уже загруженной истории."""
+    """Извлекает финальный ответ assistant для completed-запуска из уже загруженной истории."""
     if run.status != "completed":
         return None
-    assistant_messages = [m for m in messages if m.run_id == run.id and m.role == "assistant"]
-    if not assistant_messages:
-        return None
-    latest = max(assistant_messages, key=lambda m: (m.sequence, m.created_at, m.id))
-    return latest.content
+    for message in messages:
+        if (
+            message.run_id == run.id
+            and message.role == "assistant"
+            and message.sequence == run.resume_seq
+        ):
+            return message.content
+    return None
 
 
 async def run_with_deadline[T](coro: Coroutine[Any, Any, T], timeout: float) -> T:
@@ -282,9 +285,11 @@ async def get_run_status(
 
     reply: str | None = None
     if run.status == "completed":
-        reply = await message_dao.get_latest_assistant_reply(
+        reply = await message_dao.get_message_content(
             session_id=session_id,
             run_id=run_id,
+            role="assistant",
+            sequence=run.resume_seq,
         )
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
@@ -526,6 +531,7 @@ async def list_sessions(
                 updated_at=item.updated_at,
                 last_run_status=item.last_run_status,
                 documents_count=item.documents_count,
+                last_message_at=item.last_message_at,
             )
             for item in summaries
         ]
