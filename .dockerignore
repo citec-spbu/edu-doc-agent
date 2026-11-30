@@ -31,7 +31,6 @@ models
 *.safetensors
 
 # not needed in docker image
-notebooks
 docs
 site
 tests
