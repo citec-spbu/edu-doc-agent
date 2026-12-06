@@ -43,6 +43,9 @@ def refresh_documents(project: Project, api: APIClient) -> None:
 
 
 def _set_documents(project: Project, documents: list[Document]) -> None:
+    # A document GET can reveal a successful upload whose POST response was lost.
+    for doc in documents:
+        project.record_activity(doc.created_at)
     # в панели — загруженные пользователем; протоколы и исправленные документы — в диалоге
     project.documents = [doc for doc in documents if doc.kind == "input"]
     project.documents_loaded = True
@@ -104,6 +107,7 @@ def _upload_document(
 ) -> UploadOutcome:
     try:
         doc = api.upload(project.session_id, filename, content, content_type, doc_type)
+        project.record_activity(doc.created_at)
         project.notices.append(("success", f"Загружен {doc.filename}"))
         return UploadOutcome(filename, "confirmed")
     except APIError as exc:
@@ -246,7 +250,6 @@ def load_conversation(project: Project, api: APIClient) -> None:
 def apply_snapshot(project: Project, snapshot: Snapshot) -> None:
     project.apply_metadata(snapshot)
     project.messages = snapshot.messages
-    project.last_message_at = snapshot.messages[-1].created_at if snapshot.messages else None
     project.outputs = [doc for doc in snapshot.documents if doc.kind != "input"]
     _set_documents(project, snapshot.documents)
     project.run = snapshot.active_run or snapshot.last_run

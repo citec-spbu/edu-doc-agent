@@ -8,23 +8,27 @@
 }
 .st-key-attachments_menu {
     position: fixed;
-    top: 4rem;
-    right: 1.25rem;
+    top: 0.625rem;
+    right: 3.75rem;
     width: auto;
-    z-index: 1002;
+    z-index: 999991;
 }
 .st-key-attachments_panel {
     position: fixed;
-    top: 3.75rem;
-    bottom: 0;
+    inset-block: 0;
     right: 0;
-    width: 340px;
-    padding: 1.15rem 1rem 2rem;
+    width: min(340px, calc(100vw - 0.75rem));
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
+    box-sizing: border-box;
+    padding: max(1.15rem, env(safe-area-inset-top)) 1rem max(2rem, env(safe-area-inset-bottom));
     gap: 0.45rem;
     overflow-y: auto;
+    overscroll-behavior: contain;
     background: light-dark(#ffffff, #262624);
     border-left: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    z-index: 1001;
+    z-index: 999992;
 }
 .st-key-conversation {
     max-width: 860px;
@@ -197,8 +201,8 @@
 /* Root chat_input stays natively pinned, including when the mobile drawer is open. */
 @media (max-width: 900px) {
     .st-key-attachments_panel {
-        width: min(340px, calc(100vw - 1rem));
-        bottom: 6.5rem;
+        inset-block: 0;
+        width: min(340px, calc(100vw - 0.75rem));
         box-shadow: -4px 0 16px #0001;
     }
     .st-key-conversation [data-testid="stChatMessage"] {
@@ -284,7 +288,7 @@
 [data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:first-child {
     flex: 1 1 0 !important;
 }
-[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child {
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:not(:first-child) {
     flex: 0 0 1.9rem !important;
 }
 [data-testid="stSidebar"] [class*="st-key-project_row_"] button {
@@ -302,28 +306,25 @@
 [data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:first-child button p {
     font-size: 0.9rem;
 }
-[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button {
-    opacity: 0;
-    pointer-events: none;
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:not(:first-child) button {
     width: 1.9rem;
     padding: 0;
 }
-[data-testid="stSidebar"] [class*="st-key-project_row_"]:hover [data-testid="stColumn"]:last-child button,
-[data-testid="stSidebar"] [class*="st-key-project_row_"]:focus-within [data-testid="stColumn"]:last-child button {
-    opacity: 1;
-    pointer-events: auto;
+[data-testid="stSidebar"] [class*="st-key-project_row_"] button[kind="primary"] {
+    color: light-dark(#245b86, #7cb9f2) !important;
 }
-[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button [data-testid="stMarkdownContainer"] {
+[data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:not(:first-child) button [data-testid="stMarkdownContainer"] {
     position: absolute;
     width: 1px;
     height: 1px;
     overflow: hidden;
     clip-path: inset(50%);
 }
-@media (hover: none) {
-    [data-testid="stSidebar"] [class*="st-key-project_row_"] [data-testid="stColumn"]:last-child button {
-        opacity: 1;
-        pointer-events: auto;
+@media (hover: hover) {
+    [data-testid="stSidebar"] [class*="st-key-project_row_"]:not(:hover, :focus-within)
+    [data-testid="stColumn"]:not(:first-child) button[kind="tertiary"] {
+        opacity: 0;
+        pointer-events: none;
     }
 }
 /* The document counter is a direct shortcut, with the same neutral states as the menu. */

@@ -1,8 +1,9 @@
 """Streamlit workspace: проекты, документы и диалог с системой проверки."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, tzinfo
 from html import escape
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import streamlit as st
 
@@ -55,6 +56,102 @@ STATUS_LABELS = {
     RunStatus.CANCELLED: "Отменён",
 }
 
+PIN_STORAGE = st.components.v2.component(
+    "project_pin_storage",
+    js="""
+    export default function(component) {
+      const { data, setTriggerValue, parentElement } = component;
+      const host = parentElement.host || parentElement;
+      const key = 'edu-doc-agent:pinned-projects:v1';
+      const marker = 'data-pins';
+      const current = JSON.stringify(data.pins);
+      const previous = host.getAttribute(marker);
+      if (previous === null) {
+        let pins = data.pins;
+        try {
+          const stored = JSON.parse(window.localStorage.getItem(key));
+          if (Array.isArray(stored)) {
+            pins = stored.filter(id => typeof id === 'string');
+          }
+        } catch {
+          // The session remains usable with unavailable or malformed storage.
+        }
+        host.setAttribute(marker, JSON.stringify(pins));
+        setTriggerValue('restored', pins);
+      } else if (previous !== current) {
+        host.setAttribute(marker, current);
+        try {
+          window.localStorage.setItem(key, current);
+        } catch {
+          // Keep the updated pins in the current session if storage is blocked.
+        }
+      }
+    }
+    """,
+)
+
+DRAWER_OUTSIDE_CLICK = st.components.v2.component(
+    "attachments_drawer_outside_click",
+    js="""
+    export default function(component) {
+      const { setTriggerValue, parentElement } = component;
+      const host = parentElement.host || parentElement;
+      const onClick = (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target) return;
+        if (target.closest([
+          '.st-key-attachments_panel', '.st-key-attachments_menu',
+          '[data-testid="stDialog"]', '[role="dialog"]',
+          '[data-testid="stToast"]', '[data-testid="stNotification"]', '[role="alert"]',
+          '[data-testid="stChatMessage"]', '[data-testid="stChatInput"]',
+          'p', 'h1', 'h2', 'h3', 'h4', 'li', 'blockquote', '[data-testid="stMarkdownContainer"]',
+          'button', 'a', 'input', 'textarea', 'select', 'label', 'summary',
+          '[role="button"]', '[role="menuitem"]', '[role="tab"]',
+          '[contenteditable="true"]', '[data-baseweb]'
+        ].join(','))) return;
+        // Only dismiss on empty app backgrounds; preserve clicks on visible text and widgets.
+        if (!target.closest('.stApp, body')) return;
+        setTriggerValue('dismiss', true);
+      };
+      if (host.__eduDrawerOutsideClick) {
+        document.removeEventListener('click', host.__eduDrawerOutsideClick, true);
+      }
+      host.__eduDrawerOutsideClick = onClick;
+      document.addEventListener('click', onClick, true);
+      return () => {
+        document.removeEventListener('click', onClick, true);
+        if (host.__eduDrawerOutsideClick === onClick) delete host.__eduDrawerOutsideClick;
+      };
+    }
+    """,
+)
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+
+
+def _browser_timezone() -> tzinfo:
+    timezone_name = st.context.timezone
+    try:
+        return ZoneInfo(timezone_name) if timezone_name else UTC
+    except (ValueError, ZoneInfoNotFoundError):
+        return UTC
+
+
+def _local_time(moment: datetime) -> datetime:
+    return _aware(moment).astimezone(_browser_timezone())
+
+
+def _show_date(local_moment: datetime, previous_date: date | None) -> date:
+    current_date = local_moment.date()
+    if current_date != previous_date:
+        st.markdown(
+            f'<div style="text-align:center">{current_date:%d.%m.%Y}</div>',
+            unsafe_allow_html=True,
+        )
+    return current_date
+
 
 def select(project: Project) -> None:
     st.session_state.selected_session = project.session_id
@@ -67,6 +164,65 @@ def sync_url(project: Project) -> None:
         st.query_params["run_id"] = project.run_id
     elif "run_id" in st.query_params:
         del st.query_params["run_id"]
+
+
+def _toggle_project_pin(session_id: str) -> None:
+    pinned = st.session_state.pinned_projects
+    if session_id in pinned:
+        pinned.remove(session_id)
+    else:
+        pinned.add(session_id)
+
+
+def _render_sidebar_project(item: Project, *, pinned: bool = False) -> None:
+    active_prefix = "active_" if item.session_id == st.session_state.selected_session else ""
+    with st.container(key=f"project_row_{active_prefix}{item.session_id}"):
+        name_column, edit_column, pin_column = st.columns(
+            [7, 1, 1], vertical_alignment="center", gap="small"
+        )
+        if name_column.button(
+            item.name,
+            key=f"select_{item.session_id}",
+            type="tertiary",
+            width="stretch",
+        ):
+            item.documents_loaded = False
+            select(item)
+            st.rerun()
+        if edit_column.button(
+            "Редактировать проект",
+            icon=":material/edit:",
+            type="tertiary",
+            key=f"edit_{item.session_id}",
+        ):
+            st.session_state.editing_project = item.session_id
+        pin_label = "Открепить проект" if pinned else "Закрепить проект"
+        pin_column.button(
+            pin_label,
+            icon=":material/push_pin:",
+            type="primary" if pinned else "tertiary",
+            key=f"pin_{item.session_id}",
+            help=pin_label,
+            on_click=_toggle_project_pin,
+            args=(item.session_id,),
+        )
+
+
+def _project_group(item: Project, today: date, timezone: tzinfo) -> str:
+    stamp = item.updated_at or item.created_at
+    if stamp is None:
+        return "Без даты"
+    local_day = _aware(stamp).astimezone(timezone).date()
+    age = (today - local_day).days
+    if age <= 0:
+        return "Сегодня"
+    if age == 1:
+        return "Вчера"
+    if age <= 6:
+        return "За последнюю неделю"
+    if age <= 29:
+        return "За последний месяц"
+    return local_day.strftime("%Y-%m")
 
 
 if "projects" not in st.session_state:
@@ -92,7 +248,7 @@ st.html("<style>" + Path(__file__).with_name("layout.css").read_text(encoding="u
 if st.session_state.attachments_open:
     st.html("""<style>
     @media (min-width: 901px) {
-        [data-testid="stMainBlockContainer"], [data-testid="stBottomBlockContainer"] {
+        [data-testid="stMainBlockContainer"] {
             padding-right: calc(340px + 2rem);
         }
     }
@@ -163,7 +319,7 @@ def render_documents() -> None:
         "Закрыть прикреплённые документы",
         icon=":material/close:",
         type="tertiary",
-        on_click=toggle_attachments,
+        on_click=close_attachments,
         key="close_attachments",
     )
     if refresh.button(
@@ -278,9 +434,11 @@ def render_documents() -> None:
                     help=filename,
                 )
                 if document.size_bytes < 1024 * 1024:
-                    st.caption(f"{document.size_bytes / 1024:.1f} КиБ")
+                    size = f"{document.size_bytes / 1024:.1f} КиБ"
                 else:
-                    st.caption(f"{document.size_bytes / (1024 * 1024):.1f} МиБ")
+                    size = f"{document.size_bytes / (1024 * 1024):.1f} МиБ"
+                uploaded_at = _local_time(document.created_at).strftime("%d.%m.%Y %H:%M")
+                st.caption(f"{size} · {uploaded_at}")
             with download:
                 st.download_button(
                     "Скачать",
@@ -450,33 +608,10 @@ def edit_project(session_id: str) -> None:
 
 
 with st.sidebar:
-    st.title("Проекты")
-    for item in sorted(projects.values(), key=lambda item: item.sidebar_order, reverse=True):
-        active_prefix = "active_" if item.session_id == st.session_state.selected_session else ""
-        with st.container(key=f"project_row_{active_prefix}{item.session_id}"):
-            name_column, edit_column = st.columns([7, 1], vertical_alignment="center", gap="small")
-            if name_column.button(
-                item.name,
-                key=f"select_{item.session_id}",
-                type="tertiary",
-                width="stretch",
-            ):
-                item.documents_loaded = False
-                select(item)
-                st.rerun()
-            if edit_column.button(
-                "Редактировать проект",
-                icon=":material/edit:",
-                type="tertiary",
-                key=f"edit_{item.session_id}",
-            ):
-                st.session_state.editing_project = item.session_id
     with st.expander("＋ Новый проект"):
         with st.form("create-project", clear_on_submit=True):
             name = st.text_input(
-                "Название ОП",
-                placeholder="Например, Математика 2026",
-                max_chars=255,
+                "Название ОП", placeholder="Например, Математика 2026", max_chars=255
             )
             description = st.text_area("Описание", height=80)
             submitted = st.form_submit_button("Создать", type="primary", use_container_width=True)
@@ -496,6 +631,39 @@ with st.sidebar:
                     st.rerun()
             else:
                 st.warning("Введите название проекта.")
+
+    pinned = st.session_state.setdefault("pinned_projects", set())
+    pin_state = PIN_STORAGE(
+        data={"pins": sorted(pinned)},
+        key="project_pin_storage",
+        on_restored_change=lambda: None,
+    )
+    restored = pin_state.get("restored")
+    if isinstance(restored, list):
+        pinned = {session_id for session_id in restored if isinstance(session_id, str)}
+        st.session_state.pinned_projects = pinned
+
+    timezone = _browser_timezone()
+    today = datetime.now(timezone).date()
+    ordered = sorted(projects.values(), key=lambda item: item.sidebar_order, reverse=True)
+    pinned_items = [item for item in ordered if item.session_id in pinned]
+    if pinned_items:
+        st.caption("Закреплённые")
+    grouped: dict[str, list[Project]] = {}
+    for item in ordered:
+        if item.session_id not in pinned:
+            grouped.setdefault(_project_group(item, today, timezone), []).append(item)
+    for item in pinned_items:
+        _render_sidebar_project(item, pinned=True)
+    recent = ("Сегодня", "Вчера", "За последнюю неделю", "За последний месяц")
+    months = sorted(grouped.keys() - {*recent, "Без даты"}, reverse=True)
+    for title in (*recent, *months, "Без даты"):
+        items = grouped.get(title)
+        if items:
+            st.caption(title)
+            for item in items:
+                _render_sidebar_project(item)
+
     if project is None:
         st.caption("Создайте первый проект, чтобы начать работу.")
     else:
@@ -535,25 +703,34 @@ if bulk_target:
         close_bulk_confirmation()
 
 
-def toggle_attachments() -> None:
+def open_attachments() -> None:
     if not st.session_state.attachments_open:
         project.last_deletion = None
-    else:
+        st.session_state.attachments_open = True
+
+
+def close_attachments() -> None:
+    if st.session_state.attachments_open:
         cancel_document_selection()
-    st.session_state.attachments_open = not st.session_state.attachments_open
+        st.session_state.attachments_open = False
 
 
 if not st.session_state.attachments_open:
     with st.container(key="attachments_menu"):
         st.button(
             f"Документы · {len(project.documents)}",
+            icon=":material/folder_open:",
             type="tertiary",
-            on_click=toggle_attachments,
+            on_click=open_attachments,
             key="open_attachments",
         )
 if st.session_state.attachments_open:
     with st.container(key="attachments_panel"):
         render_documents()
+    DRAWER_OUTSIDE_CLICK(
+        key="attachments_drawer_outside_click",
+        on_dismiss_change=close_attachments,
+    )
 
 
 def render_upload_report(report: UploadReport) -> None:
@@ -582,10 +759,6 @@ QUICK_REQUESTS = [
 ]
 ASSISTANT_AVATAR = ":material/auto_awesome:"
 BUSY = {RunStatus.QUEUED, RunStatus.RUNNING}
-
-
-def _aware(moment: datetime) -> datetime:
-    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def render_files(documents: list[Document]) -> None:
@@ -648,7 +821,7 @@ def render_question(question) -> None:
 
 
 @st.fragment(run_every="2s" if project.run and project.run.status in BUSY else None)
-def render_active_run() -> None:
+def render_active_run(last_visible_date: date | None) -> None:
     run = project.run
     if run is None:
         return
@@ -663,9 +836,16 @@ def render_active_run() -> None:
             st.rerun()
     run = project.run
     if run.status in BUSY or run.status == RunStatus.WAITING_FOR_INPUT:
+        question = run.question if run.status == RunStatus.WAITING_FOR_INPUT else None
+        question_time = (run.updated_at or run.created_at) if question is not None else None
+        local_question_time = _local_time(question_time) if question_time is not None else None
+        if local_question_time is not None:
+            _show_date(local_question_time, last_visible_date)
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            if run.status == RunStatus.WAITING_FOR_INPUT and run.question is not None:
-                render_question(run.question)
+            if question is not None:
+                render_question(question)
+                if local_question_time is not None:
+                    st.caption(local_question_time.strftime("%H:%M"))
             else:
                 st.markdown(
                     '<div class="thinking"><span></span><span></span><span></span></div>',
@@ -697,6 +877,7 @@ with (
     ),
     st.container(key="conversation"),
 ):
+    timezone = _browser_timezone()
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
     timeline += [
         (_aware(entry.created_at), 1, entry)
@@ -712,13 +893,17 @@ with (
     }
     if not timeline and project.run is None:
         render_empty_state()
-    for _, _, entry in timeline:
+    previous_date = None
+    for timestamp, _, entry in timeline:
+        local_moment = timestamp.astimezone(timezone)
+        previous_date = _show_date(local_moment, previous_date)
         if isinstance(entry, UserSubmission):
             with st.chat_message("user"):
                 if len(entry.filenames) == 1:
                     st.text(f"📎 {entry.filenames[0]}")
                 elif entry.filenames:
                     st.caption(f"Прикреплено файлов: {len(entry.filenames)}")
+                st.caption(local_moment.strftime("%H:%M"))
             if entry.upload_report is not None:
                 render_upload_report(entry.upload_report)
             elif entry.notices:
@@ -728,6 +913,7 @@ with (
         if entry.role == "user":
             with st.chat_message("user"):
                 st.markdown(entry.content)
+                st.caption(local_moment.strftime("%H:%M"))
             if (
                 entry.run_id not in last_assistant_message_ids
                 and unanswered.get(entry.run_id) == entry.id
@@ -736,6 +922,7 @@ with (
             continue
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             st.markdown(entry.content)
+            st.caption(local_moment.strftime("%H:%M"))
             if last_assistant_message_ids[entry.run_id] == entry.id:
                 files = [doc for doc in project.outputs if doc.run_id == entry.run_id]
                 if files:
@@ -747,7 +934,7 @@ with (
     for run_id in orphans:
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             render_files([doc for doc in project.outputs if doc.run_id == run_id])
-    render_active_run()
+    render_active_run(previous_date)
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)

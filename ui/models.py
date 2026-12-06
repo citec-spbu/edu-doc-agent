@@ -69,7 +69,7 @@ class SessionMetadata(BaseModel):
     title: str | None = None
     description: str | None = None
     created_at: datetime | None = None
-    last_message_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class SessionList(BaseModel):
@@ -157,11 +157,11 @@ class Project:
     messages: list[Message] = field(default_factory=list)  # диалог с сервера
     outputs: list[Document] = field(default_factory=list)  # протоколы и исправленные документы
     created_at: datetime | None = None
-    last_message_at: datetime | None = None
+    updated_at: datetime | None = None
 
     @classmethod
     def from_session(cls, session: SessionMetadata) -> "Project":
-        project = cls(session.session_id, "", last_message_at=session.last_message_at)
+        project = cls(session.session_id, "")
         project.apply_metadata(session)
         return project
 
@@ -170,11 +170,26 @@ class Project:
         self.description = session.description or ""
         if session.created_at is not None:
             self.created_at = session.created_at
+        if session.updated_at is not None:
+            self.record_activity(session.updated_at)
+
+    def record_activity(self, moment: datetime) -> None:
+        current = self.updated_at
+        if current is None or moment.replace(tzinfo=moment.tzinfo or UTC) > current.replace(
+            tzinfo=current.tzinfo or UTC
+        ):
+            self.updated_at = moment
 
     @property
-    def sidebar_order(self) -> tuple[bool, datetime]:
-        moment = self.last_message_at or self.created_at or datetime.min
-        return self.last_message_at is not None, moment.replace(tzinfo=moment.tzinfo or UTC)
+    def sidebar_order(self) -> tuple[datetime, datetime, str]:
+        """Match server recency, then its stable created_at/id tiebreakers."""
+        moment = self.updated_at or self.created_at or datetime.min
+        created = self.created_at or datetime.min
+        return (
+            moment.replace(tzinfo=moment.tzinfo or UTC),
+            created.replace(tzinfo=created.tzinfo or UTC),
+            self.session_id,
+        )
 
     @property
     def active(self) -> bool:

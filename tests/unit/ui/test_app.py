@@ -1,11 +1,16 @@
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
+
+from ui.models import Message, Run
 
 from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
 
@@ -36,7 +41,13 @@ def http(http):
                 if method == "GET":
                     return httpx.Response(200, json={"items": list(outer.sessions.values())[::-1]})
                 session_id = f"test-project-{len(outer.sessions) + 1}"
-                metadata = {"session_id": session_id, **json.loads(request.content)}
+                created_at = "2026-12-06T12:00:00Z"
+                metadata = {
+                    "session_id": session_id,
+                    "created_at": created_at,
+                    "updated_at": created_at,
+                    **json.loads(request.content),
+                }
                 outer.sessions[session_id] = metadata
                 return httpx.Response(201, json=metadata)
             session_id = session_path[1]
@@ -120,6 +131,72 @@ def test_start_poll_and_rerun_never_posts_again(http):
     assert len(requests) == get_count  # terminal run no longer polled
 
 
+def test_sidebar_groups_projects_and_unpins_to_original_position(http, monkeypatch):
+    handler, _ = http
+    monkeypatch.setattr(st, "context", SimpleNamespace(timezone="UTC"))
+    now = datetime.now(UTC)
+    days = {"current": 0, "previous": 1, "week": 6, "month": 7, "old": 30, "first": 75}
+    for session_id, age in days.items():
+        stamp = (now - timedelta(days=age)).isoformat()
+        handler.sessions[session_id] = {
+            "session_id": session_id,
+            "title": session_id,
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+    app = AppTest.from_file(APP_FILE).run()
+
+    def order():
+        return [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+
+    expected_order = [f"select_{session_id}" for session_id in days]
+    assert not app.exception
+    assert app.sidebar[0].label == "＋ Новый проект"
+    assert not any(item.value == "Проекты" for item in app.sidebar.title)
+    assert [item.value for item in app.sidebar.caption] == [
+        "Сегодня",
+        "Вчера",
+        "За последнюю неделю",
+        "За последний месяц",
+        (now - timedelta(days=30)).strftime("%Y-%m"),
+        (now - timedelta(days=75)).strftime("%Y-%m"),
+    ]
+    assert order() == expected_order
+
+    app.sidebar.button(key="pin_old").click().run()
+    assert app.session_state["selected_session"] == "current"
+    assert app.sidebar.caption[0].value == "Закреплённые"
+    assert order() == ["select_old", *[key for key in expected_order if key != "select_old"]]
+    assert app.sidebar.button(key="pin_old").label == "Открепить проект"
+
+    app.sidebar.button(key="pin_old").click().run()
+    assert app.session_state["selected_session"] == "current"
+    assert app.sidebar.button(key="pin_old").label == "Закрепить проект"
+    assert "Закреплённые" not in [item.value for item in app.sidebar.caption]
+    assert order() == expected_order
+
+
+def test_sidebar_restores_saved_browser_pins_and_sends_changes_back(http, monkeypatch):
+    handler, _ = http
+    handler.sessions["saved"] = {"session_id": "saved", "title": "Сохранённый проект"}
+    storage_requests = []
+
+    def storage(*, data, **kwargs):
+        storage_requests.append(data["pins"])
+        return {"restored": ["saved"]} if len(storage_requests) == 1 else {}
+
+    monkeypatch.setattr(st.components.v2, "component", lambda *args, **kwargs: storage)
+    app = AppTest.from_file(APP_FILE).run()
+    assert not app.exception
+    assert app.sidebar.button(key="pin_saved").label == "Открепить проект"
+
+    app.run()
+    app.sidebar.button(key="pin_saved").click().run()
+    assert not app.exception
+    assert app.sidebar.button(key="pin_saved").label == "Закрепить проект"
+    assert storage_requests == [[], ["saved"], []]
+
+
 def test_url_restore_and_workspace_switch(http):
     handler, requests = http
     handler.sessions.update(session={"session_id": "session"})
@@ -152,11 +229,26 @@ def test_url_restore_and_workspace_switch(http):
 
 def test_sidebar_reorders_projects_after_new_message(http):
     handler, _ = http
-    stamps = {name: f"2026-11-28T10:0{index}:00Z" for index, name in enumerate("abcn")}
+    stamps = {name: f"2026-11-28T10:0{index}:00Z" for index, name in enumerate("cabn")}
     handler.sessions.update(
-        a={"session_id": "a", "title": "Older chat", "last_message_at": stamps["a"]},
-        b={"session_id": "b", "title": "Newer chat", "last_message_at": stamps["b"]},
-        c={"session_id": "c", "title": "Empty project", "created_at": stamps["c"]},
+        a={
+            "session_id": "a",
+            "title": "Older chat",
+            "created_at": stamps["a"],
+            "updated_at": stamps["a"],
+        },
+        b={
+            "session_id": "b",
+            "title": "Newer chat",
+            "created_at": stamps["b"],
+            "updated_at": stamps["b"],
+        },
+        c={
+            "session_id": "c",
+            "title": "Empty project",
+            "created_at": stamps["c"],
+            "updated_at": stamps["c"],
+        },
     )
     sent = False
 
@@ -170,7 +262,10 @@ def test_sidebar_reorders_projects_after_new_message(http):
         messages = [message]
         if session_id == "a" and sent:
             messages.append({**MESSAGE, "id": "new-message", "created_at": stamps["n"]})
-        return {"messages": messages}
+        return {
+            "updated_at": stamps["n"] if session_id == "a" and sent else stamps[session_id],
+            "messages": messages,
+        }
 
     def respond(request):
         nonlocal sent
@@ -193,6 +288,100 @@ def test_sidebar_reorders_projects_after_new_message(http):
     app.chat_input[0].set_value("Новая реплика").run()
     assert not app.exception
     assert order() == ["select_a", "select_b", "select_c"]
+
+
+def test_sidebar_uses_server_tiebreaks_and_url_selection_does_not_reorder(http):
+    handler, _ = http
+    same = "2026-12-05T10:00:00Z"
+    handler.sessions.update(
+        a={"session_id": "a", "title": "A", "created_at": same, "updated_at": same},
+        b={"session_id": "b", "title": "B", "created_at": same, "updated_at": same},
+        c={
+            "session_id": "c",
+            "title": "C",
+            "created_at": "2026-12-05T10:01:00Z",
+            "updated_at": same,
+        },
+    )
+    handler.snapshot = lambda request: {}
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "a"
+    app.run()
+
+    def order():
+        return [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+
+    assert app.session_state["selected_session"] == "a"
+    assert order() == ["select_c", "select_b", "select_a"]
+
+
+def test_new_project_moves_to_top_by_server_created_at(http):
+    handler, _ = http
+    old = "2026-12-05T10:00:00Z"
+    handler.sessions["older"] = {
+        "session_id": "older",
+        "title": "Старый проект",
+        "created_at": old,
+        "updated_at": old,
+        "last_message_at": old,
+    }
+    handler.snapshot = lambda request: {
+        "messages": [{**MESSAGE, "session_id": "older", "created_at": old}]
+    }
+    app = AppTest.from_file(APP_FILE).run()
+    text_input(app, "Название ОП").set_value("Новый проект")
+    button(app, "Создать").click().run()
+    assert not app.exception
+    order = [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+    assert order[0] == f"select_{app.session_state['selected_session']}"
+
+
+def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, monkeypatch):
+    handler, _ = http
+    older = "2026-12-05T10:00:00Z"
+    newer = "2026-12-06T11:00:00Z"
+    handler.sessions.update(
+        older={
+            "session_id": "older",
+            "title": "Старый",
+            "created_at": older,
+            "updated_at": older,
+        },
+        newer={
+            "session_id": "newer",
+            "title": "Новее",
+            "created_at": older,
+            "updated_at": newer,
+        },
+    )
+    handler.snapshot = lambda request: {}
+    submitted = [
+        SimpleNamespace(
+            text="",
+            files=[SimpleNamespace(name="a.pdf", type="application/pdf", getvalue=lambda: b"pdf")],
+        )
+    ]
+    monkeypatch.setattr(
+        st, "chat_input", lambda *args, **kwargs: submitted.pop(0) if submitted else None
+    )
+    recent_doc = {**DOC, "session_id": "older", "created_at": "2026-12-07T10:00:00Z"}
+
+    def respond(request):
+        if request.method == "POST" and request.url.path.endswith("/documents"):
+            return httpx.Response(201, json=recent_doc)
+        if request.method == "GET" and request.url.path.endswith("/documents"):
+            return httpx.Response(503)
+        return httpx.Response(200, json={})
+
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "older"
+    app.run()
+    assert not app.exception
+    order = [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
+    assert order == ["select_older", "select_newer"]
+    assert app.session_state["projects"]["older"].documents == []
+    assert any("Список не обновлён" in item.value for item in app.error)
 
 
 def test_failed_process_reports_unknown_run_without_retry(http):
@@ -416,8 +605,11 @@ def test_missing_url_session_is_not_created_and_snapshot_failure_allows_retry(ht
 def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http):
     app = app_with_project()
     assert not app.exception
-    assert any(item.value == "Проекты" for item in app.sidebar.title)
-    assert app.sidebar.button[0].proto.type == "tertiary"
+    assert not any(item.value == "Проекты" for item in app.sidebar.title)
+    assert (
+        next(item for item in app.sidebar.button if item.label == "Тестовый проект").proto.type
+        == "tertiary"
+    )
     new_project = next(item for item in app.sidebar.expander if item.label == "＋ Новый проект")
     assert [item.label for item in new_project.text_input] == ["Название ОП"]
     assert not new_project.proto.expanded
@@ -622,7 +814,7 @@ def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     assert app.chat_input[0].placeholder.startswith("Попросите проверить документы")
     assert not any("через ＋" in caption.value for caption in app.caption)
     assert document_button(app).proto.type == "tertiary"
-    assert not document_button(app).proto.icon
+    assert document_button(app).proto.icon == ":material/folder_open:"
     document_button(app).click().run()
     assert app.session_state["attachments_open"]
     assert not app.get("popover")
@@ -631,9 +823,13 @@ def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     assert button(app, "Обновить список").key != button(app, "Закрыть прикреплённые документы").key
     assert not button(app, "Обновить список").proto.help
     assert not button(app, "Закрыть прикреплённые документы").proto.help
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.selection_mode = True
+    project.selected_documents.add("stale-selection")
     button(app, "Закрыть прикреплённые документы").click().run()
     assert document_button(app).label == "Документы · 0"
     assert not app.session_state["attachments_open"]
+    assert not project.selection_mode and not project.selected_documents
 
 
 def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
@@ -854,8 +1050,8 @@ def test_document_sizes_use_kib_and_mib(http):
     app = app_with_project()
     assert document_button(app).label == "Документы · 2"
     document_button(app).click().run()
-    assert any(item.value == "0.5 КиБ" for item in app.caption)
-    assert any(item.value == "2.0 МиБ" for item in app.caption)
+    assert any(item.value.startswith("0.5 КиБ · ") for item in app.caption)
+    assert any(item.value.startswith("2.0 МиБ · ") for item in app.caption)
 
 
 def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
@@ -1105,3 +1301,117 @@ def test_successful_bulk_delete_exits_selection_and_results_hide_when_reopened(h
     document_button(app).click().run()
     assert project.last_deletion is None
     assert not any(item.label == "Результаты удаления" for item in app.expander)
+
+
+def test_chat_timestamps_use_browser_timezone_and_separate_local_days(http, monkeypatch):
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    project = app.session_state["projects"][session_id]
+    project.messages = [
+        Message(
+            id=f"m-{index}",
+            run_id="run-1",
+            role="user" if index != 2 else "assistant",
+            content=f"Запись {index}",
+            sequence=index,
+            created_at=timestamp,
+        )
+        for index, timestamp in enumerate(
+            (
+                "2026-11-28T07:55:00Z",
+                "2026-11-28T08:00:00Z",
+                "2026-11-28T08:01:00Z",
+            )
+        )
+    ]
+    project.run = Run(
+        **{
+            **RUN,
+            "status": "waiting_for_input",
+            "updated_at": "2026-11-28T08:02:00Z",
+            "question": QUESTION,
+        }
+    )
+    monkeypatch.setattr(st, "context", SimpleNamespace(timezone="America/Los_Angeles"))
+
+    app.run()
+
+    assert not app.exception
+    assert [
+        item.value
+        for item in app.markdown
+        if "text-align:center" in item.value or "Запись " in item.value
+    ] == [
+        '<div style="text-align:center">27.11.2026</div>',
+        "Запись 0",
+        '<div style="text-align:center">28.11.2026</div>',
+        "Запись 1",
+        "Запись 2",
+    ]
+    captions = [item.value for item in app.caption]
+    assert all(value in captions for value in ("23:55", "00:00", "00:01", "00:02"))
+
+
+def test_document_panel_shows_local_upload_date_and_time(http, monkeypatch):
+    handler, _ = http
+    handler.side_effect = lambda request: (
+        httpx.Response(200, content=b"synthetic")
+        if not request.url.path.endswith("/documents")
+        else httpx.Response(200, json={"items": [DOC]})
+    )
+    app = app_with_project()
+    monkeypatch.setattr(st, "context", SimpleNamespace(timezone="America/Los_Angeles"))
+
+    document_button(app).click().run()
+
+    assert not app.exception
+    assert any("28.11.2026 02:00" in item.value for item in app.caption)
+
+
+@pytest.mark.parametrize("timezone_name", [None, "Invalid/Browser-Zone"])
+def test_chat_timestamps_fall_back_to_utc_without_valid_browser_timezone(
+    http, monkeypatch, timezone_name
+):
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.messages = [
+        Message(
+            id="m-utc",
+            run_id="run-1",
+            role="user",
+            content="UTC timestamp",
+            sequence=0,
+            created_at="2026-11-28T00:30:00Z",
+        )
+    ]
+    monkeypatch.setattr(st, "context", SimpleNamespace(timezone=timezone_name))
+
+    app.run()
+
+    assert not app.exception
+    assert any("28.11.2026" in item.value for item in app.markdown)
+    assert "00:30" in [item.value for item in app.caption]
+
+
+def test_chat_timestamps_follow_daylight_saving_transition(http, monkeypatch):
+    app = app_with_project()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    project.messages = [
+        Message(
+            id=f"m-dst-{index}",
+            run_id="run-1",
+            role="user",
+            content=f"Запись {index}",
+            sequence=index,
+            created_at=timestamp,
+        )
+        for index, timestamp in enumerate(("2026-03-08T06:59:00Z", "2026-03-08T07:01:00Z"))
+    ]
+    monkeypatch.setattr(st, "context", SimpleNamespace(timezone="America/New_York"))
+
+    app.run()
+
+    assert not app.exception
+    assert [item.value for item in app.caption].count("01:59") == 1
+    assert [item.value for item in app.caption].count("03:01") == 1
+    assert sum("08.03.2026" in item.value for item in app.markdown) == 1

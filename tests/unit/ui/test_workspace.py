@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
@@ -30,6 +31,19 @@ def test_partial_upload_and_server_list():
     assert project.documents == [doc]
     assert project.upload_epoch == 1
     api.process.assert_not_called()
+
+
+def test_document_list_activity_advances_project_after_unknown_upload():
+    api = Mock(spec=APIClient)
+    doc = Document(**DOC)
+    api.upload.side_effect = APIError("Сбой", 503)
+    api.documents.return_value = [doc]
+    project = Project("session", "Local", updated_at=datetime(2026, 11, 27, tzinfo=UTC))
+
+    upload_files(project, api, [(doc.filename, b"file", doc.content_type)])
+
+    assert project.updated_at == doc.created_at
+    assert project.documents == [doc]
 
 
 def test_hidden_delete_retains_id_until_confirmed():
