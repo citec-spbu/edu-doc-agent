@@ -88,6 +88,29 @@ def text_input(app, label):
     return next(item for item in app.text_input if item.label == label)
 
 
+def select_chat_action(app, session_id, action, monkeypatch):
+    mount_component = st.components.v2.component
+    selected = False
+
+    def component(name, **kwargs):
+        if name == "sidebar_chat_menu":
+
+            def mount(*, key, **options):
+                nonlocal selected
+                if selected or key != f"project_menu_{session_id}":
+                    return {}
+                assert any(item["id"] == action for item in options["data"]["actions"])
+                selected = True
+                return {"action": action}
+
+            return mount
+        return mount_component(name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(st.components.v2, "component", component)
+        app.run()
+
+
 def document_button(app):
     return next(item for item in app.button if item.key == "open_attachments")
 
@@ -170,34 +193,33 @@ def test_sidebar_groups_projects_and_unpins_to_original_position(http, monkeypat
     assert app.session_state["selected_session"] == "current"
     assert group_labels()[0] == "Закреплённые"
     assert order() == ["select_old", *[key for key in expected_order if key != "select_old"]]
-    assert app.sidebar.button(key="pin_old").label == "Открепить проект"
+    assert app.sidebar.button(key="pin_old").label == "Открепить чат"
 
     app.sidebar.button(key="pin_old").click().run()
     assert app.session_state["selected_session"] == "current"
-    assert app.sidebar.button(key="pin_old").label == "Закрепить проект"
+    assert app.sidebar.button(key="pin_old").label == "Закрепить чат"
     assert "Закреплённые" not in group_labels()
     assert order() == expected_order
 
 
-def test_sidebar_restores_saved_browser_pins_and_sends_changes_back(http, monkeypatch):
+def test_sidebar_reads_server_pins_in_a_new_session_and_updates_them(http):
     handler, _ = http
-    handler.sessions["saved"] = {"session_id": "saved", "title": "Сохранённый проект"}
-    storage_requests = []
-
-    def storage(*, data, **kwargs):
-        storage_requests.append(data["pins"])
-        return {"restored": ["saved"]} if len(storage_requests) == 1 else {}
-
-    monkeypatch.setattr(st.components.v2, "component", lambda *args, **kwargs: storage)
+    handler.sessions["saved"] = {
+        "session_id": "saved",
+        "title": "Сохранённый проект",
+        "pinned": True,
+    }
     app = AppTest.from_file(APP_FILE).run()
     assert not app.exception
-    assert app.sidebar.button(key="pin_saved").label == "Открепить проект"
+    assert app.sidebar.button(key="pin_saved").label == "Открепить чат"
 
-    app.run()
     app.sidebar.button(key="pin_saved").click().run()
     assert not app.exception
-    assert app.sidebar.button(key="pin_saved").label == "Закрепить проект"
-    assert storage_requests == [[], ["saved"], []]
+    [patch] = [request for request in handler.session_requests if request.method == "PATCH"]
+    assert json.loads(patch.content) == {"pinned": False}
+    reopened = AppTest.from_file(APP_FILE).run()
+    assert not reopened.exception
+    assert reopened.sidebar.button(key="pin_saved").label == "Закрепить чат"
 
 
 def test_url_restore_and_workspace_switch(http):
@@ -378,10 +400,14 @@ def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, mon
     recent_doc = {**DOC, "session_id": "older", "created_at": "2026-12-07T10:00:00Z"}
 
     def respond(request):
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            payload = json.loads(request.content)
+            return httpx.Response(
+                201, json={**MESSAGE, **payload, "id": payload["message_id"], "run_id": None}
+            )
         if request.method == "POST" and request.url.path.endswith("/documents"):
+            handler.session_error["GET", f"{SESSIONS}/older"] = httpx.Response(503)
             return httpx.Response(201, json=recent_doc)
-        if request.method == "GET" and request.url.path.endswith("/documents"):
-            return httpx.Response(503)
         return httpx.Response(200, json={})
 
     handler.side_effect = respond
@@ -392,7 +418,7 @@ def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, mon
     order = [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
     assert order == ["select_older", "select_newer"]
     assert app.session_state["projects"]["older"].documents == []
-    assert any("Список не обновлён" in item.value for item in app.error)
+    assert any("подтвержд" in item.value for item in app.warning)
 
 
 def test_failed_process_reports_unknown_run_without_retry(http):
@@ -484,8 +510,11 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
 
     handler, requests = http
     uploaded = []
+    saved = []
+    documents = []
     submissions = []
-    message = "Проверь документы"
+    message = "  Проверь документы  "
+    handler.snapshot = lambda request: {"messages": saved, "documents": documents}
 
     def chat_input(*args, **kwargs):
         return submissions.pop(0) if submissions else None
@@ -493,25 +522,42 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     monkeypatch.setattr(st, "chat_input", chat_input)
 
     def respond(request):
-        if request.url.path.endswith("/process"):
-            return httpx.Response(202, json=RUN)
-        if request.method == "POST":
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/messages"):
+            payload = json.loads(request.content)
+            entry = {**MESSAGE, **payload, "id": payload["message_id"], "run_id": None}
+            saved.append(entry)
+            return httpx.Response(201, json=entry)
+        if request.method == "POST" and path.endswith("/documents"):
             uploaded.append(request.content)
+            [entry] = saved
+            item = next(
+                item
+                for attachment in entry["attachments"]
+                for item in attachment["items"]
+                if item["upload_id"].encode() in request.content
+            )
             if len(uploaded) == 2:
                 return httpx.Response(413)
-            return httpx.Response(201, json=DOC)
-        if "/runs/" in request.url.path:
-            return httpx.Response(200, json={**RUN, "status": "completed"})
-        return httpx.Response(200, json={"items": [DOC] if uploaded else []})
+            doc = {**DOC, "id": f"doc-{len(uploaded)}", "filename": item["filename"]}
+            item.update(status="uploaded", document_id=doc["id"])
+            documents.append(doc)
+            return httpx.Response(201, json=doc)
+        if request.method == "PATCH" and path.endswith("/attachments"):
+            [entry] = saved
+            stored = {
+                attachment["attachment_id"]: attachment for attachment in entry["attachments"]
+            }
+            for attachment in json.loads(request.content)["attachments"]:
+                [item] = stored[attachment["attachment_id"]]["items"]
+                [update] = attachment["items"]
+                item.update(update)
+            return httpx.Response(200, json=entry)
+        raise AssertionError(f"Unexpected request: {request.method} {path}")
 
     handler.side_effect = respond
     app = app_with_project()
     assert not uploaded
-    handler.snapshot = {
-        "messages": [{**MESSAGE, "content": message}],
-        "documents": [DOC],
-        "last_run": {**RUN, "status": "completed"},
-    }
     submissions.append(
         SimpleNamespace(
             text=message,
@@ -531,20 +577,24 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     app.run()
     assert not app.exception
     assert len(app.chat_message) == 1
-    assert app.chat_message[0].markdown[0].value == message
+    assert app.chat_message[0].markdown[0].value == message.strip()
     assert len(uploaded) == 3
     assert b"%PDF-a" in uploaded[0] and b"%PDF-b" in uploaded[1]
-    assert any("Загружено: 2; не подтверждено: 1" in item.value for item in app.caption)
-    assert any(
-        item.label == "Результаты загрузки" and not item.proto.expanded for item in app.expander
-    )
-    assert any(item.value == "b.pdf: Не подтверждено" for item in app.text)
-    assert any("мог сохраниться" in notice.value for notice in app.warning)
+    [entry] = saved
+    assert entry["content"] == message and entry["run_id"] is None
+    assert [attachment["items"][0]["status"] for attachment in entry["attachments"]] == [
+        "uploaded",
+        "rejected",
+        "uploaded",
+    ]
+    assert app.session_state["upload_notices"][0]["warning"]
+    app.button(key=f"upload_indicator_{entry['id']}").click().run()
+    assert any("b.pdf" in row.value and "Отклонён" in row.value for row in app.text)
+    assert any("лимит" in row.value for row in app.caption)
     app.run()
     assert len(uploaded) == 3
     processes = [request for request in requests if request.url.path.endswith("/process")]
-    assert len(processes) == 1  # текст — запрос после загрузки файлов
-    assert json.loads(processes[0].content)["message"] == message
+    assert processes == []
 
 
 def test_workspaces_survive_new_streamlit_session_and_root_url(http):
@@ -562,6 +612,7 @@ def test_workspaces_survive_new_streamlit_session_and_root_url(http):
     assert len(refreshed.session_state["projects"]) == 2
     project = refreshed.session_state["projects"][second_id]
     assert project.name == "Сохранённая область" and project.description == "Сохранённое описание"
+    assert not any(caption.value == project.description for caption in refreshed.sidebar.caption)
     assert refreshed.query_params["session_id"] == second_id
     assert [(r.method, r.url.path) for r in handler.session_requests[-2:]] == [
         ("GET", SESSIONS),
@@ -571,6 +622,70 @@ def test_workspaces_survive_new_streamlit_session_and_root_url(http):
     again.query_params["session_id"] = first_id
     again.run()
     assert again.session_state["selected_session"] == first_id
+
+
+def test_archive_lists_chats_by_recency_and_restores_to_the_active_list(http, monkeypatch):
+    handler, requests = http
+    handler.sessions.update(
+        old={"session_id": "old", "status": "archived", "updated_at": "2026-12-01T12:00:00Z"},
+        recent={"session_id": "recent", "status": "archived", "updated_at": "2026-12-11T12:00:00Z"},
+        active={"session_id": "active", "status": "active", "updated_at": "2026-12-12T12:00:00Z"},
+    )
+
+    def respond(request):
+        if request.url.path == f"{SESSIONS}/recent/restore":
+            handler.sessions["recent"].update(status="active", pinned=False)
+            return httpx.Response(200, json=handler.sessions["recent"])
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE).run()
+    archive = next(item for item in app.sidebar.expander if item.label == "Архив")
+    assert [item.key for item in archive.button] == ["select_recent", "select_old"]
+    assert not archive.caption
+
+    select_chat_action(app, "recent", "restore", monkeypatch)
+    assert not app.exception
+    restored = app.session_state["projects"]["recent"]
+    assert not restored.archived and not restored.pinned
+    assert app.session_state["selected_session"] == "active"
+    archive = next(item for item in app.sidebar.expander if item.label == "Архив")
+    assert [item.key for item in archive.button] == ["select_old"]
+    assert [(r.method, r.url.path) for r in requests] == [("POST", f"{SESSIONS}/recent/restore")]
+    reopened = AppTest.from_file(APP_FILE).run()
+    assert reopened.sidebar.button(key="select_recent")
+    archive = next(item for item in reopened.sidebar.expander if item.label == "Архив")
+    assert [item.key for item in archive.button] == ["select_old"]
+
+
+def test_restore_route_404_keeps_existing_chat_in_the_archive(http, monkeypatch):
+    handler, requests = http
+    handler.sessions.update(
+        archived={"session_id": "archived", "status": "archived"},
+        active={"session_id": "active", "status": "active"},
+    )
+
+    def respond(request):
+        if request.url.path == f"{SESSIONS}/archived/restore":
+            return httpx.Response(404, json={"detail": "Not Found"})
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "archived"
+    app.run()
+    handler.session_requests.clear()
+    select_chat_action(app, "archived", "restore", monkeypatch)
+
+    assert not app.exception
+    archive = next(item for item in app.sidebar.expander if item.label == "Архив")
+    assert [item.key for item in archive.button] == ["select_archived"]
+    assert app.query_params["session_id"] == "archived"
+    assert any("Не удалось восстановить" in error.value for error in app.sidebar.error)
+    assert [(r.method, r.url.path) for r in handler.session_requests] == [
+        ("GET", f"{SESSIONS}/archived")
+    ]
+    assert [(r.method, r.url.path) for r in requests] == [("POST", f"{SESSIONS}/archived/restore")]
 
 
 def test_saved_run_is_read_again_after_reload_without_process(http):
@@ -853,7 +968,7 @@ def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     assert not project.selection_mode and not project.selected_documents
 
 
-def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
+def test_edit_project_retains_identity_and_documents_and_survives_reload(http, monkeypatch):
     from ui.models import Document
 
     handler, _ = http
@@ -865,7 +980,7 @@ def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
     project = app.session_state["projects"][selected]
     project.documents = [Document(**{**DOC, "session_id": selected})]
     project.pending_deletes = {"pending-document": "synthetic.pdf"}
-    next(item for item in app.button if item.key == f"edit_{selected}").click().run()
+    select_chat_action(app, selected, "edit", monkeypatch)
     text_input(app, "Название проекта").set_value("  Обновлённое название  ")
     next(item for item in app.text_area if item.label == "Описание проекта").set_value(
         "  Описание  "
@@ -888,11 +1003,11 @@ def test_edit_project_retains_identity_and_documents_and_survives_reload(http):
     assert restored.session_state["projects"][selected].description == "Описание"
 
 
-def test_edit_project_rejects_blank_name_without_changing_saved_data(http):
+def test_edit_project_rejects_blank_name_without_changing_saved_data(http, monkeypatch):
     handler, _ = http
     app = app_with_project()
     sid = app.session_state["selected_session"]
-    next(item for item in app.button if item.key == f"edit_{sid}").click().run()
+    select_chat_action(app, sid, "edit", monkeypatch)
     text_input(app, "Название проекта").set_value("   ")
     next(item for item in app.text_area if item.label == "Описание проекта").set_value(
         "Не сохранять"
@@ -927,7 +1042,7 @@ def test_empty_database_has_no_automatic_project(http):
     assert len(restored.session_state["projects"]) == 1
 
 
-def test_unconfirmed_create_and_edit_do_not_change_local_project_metadata(http):
+def test_unconfirmed_create_and_edit_do_not_change_local_project_metadata(http, monkeypatch):
     handler, _ = http
     app = app_with_project()
     sid = app.session_state["selected_session"]
@@ -937,21 +1052,21 @@ def test_unconfirmed_create_and_edit_do_not_change_local_project_metadata(http):
     assert set(app.session_state["projects"]) == {sid}
     assert "Не удалось подтвердить создание" in app.error[0].value
     handler.session_error["PATCH", f"{SESSIONS}/{sid}"] = httpx.Response(503)
-    app.button(key=f"edit_{sid}").click().run()
+    select_chat_action(app, sid, "edit", monkeypatch)
     text_input(app, "Название проекта").set_value("Новое название")
     button(app, "Сохранить").click().run()
     assert app.session_state["projects"][sid].name == "Тестовый проект"
     assert "Не удалось подтвердить сохранение" in app.error[0].value
 
 
-def test_pencil_edits_its_project_without_switching_active_project(http):
+def test_chat_menu_edits_its_project_without_switching_active_project(http, monkeypatch):
     app = app_with_project()
     first = app.session_state["selected_session"]
     text_input(app, "Название ОП").set_value("Второй проект")
     button(app, "Создать").click().run()
     selected = app.session_state["selected_session"]
     assert not any(item.label == "Редактировать проект" for item in app.expander)
-    next(item for item in app.button if item.key == f"edit_{first}").click().run()
+    select_chat_action(app, first, "edit", monkeypatch)
     text_input(app, "Название проекта").set_value("Переименован первый")
     button(app, "Сохранить").click().run()
     assert not app.exception
@@ -961,7 +1076,7 @@ def test_pencil_edits_its_project_without_switching_active_project(http):
     assert "editing_project" not in app.session_state
 
 
-def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http, monkeypatch):
+def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http, monkeypatch):
     from types import SimpleNamespace
 
     import streamlit as st
@@ -974,12 +1089,31 @@ def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http
         st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
     )
     sent = []
+    saved = []
+    documents = []
+    handler.snapshot = lambda request: {"messages": saved, "documents": documents}
 
     def respond(request):
-        if request.method == "POST":
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/messages"):
+            payload = json.loads(request.content)
+            message = {**MESSAGE, **payload, "id": payload["message_id"], "run_id": None}
+            saved.append(message)
+            return httpx.Response(201, json=message)
+        if request.method == "POST" and path.endswith("/documents"):
             sent.append(request)
-            return httpx.Response(201, json=DOC)
-        return httpx.Response(200, json={"items": [DOC] if sent else []})
+            [message] = saved
+            [archive] = message["attachments"]
+            item = next(
+                item for item in archive["items"] if item["upload_id"].encode() in request.content
+            )
+            doc = {**DOC, "id": f"zip-doc-{len(sent)}", "filename": item["filename"].split("/")[-1]}
+            item.update(status="uploaded", document_id=doc["id"])
+            documents.append(doc)
+            return httpx.Response(201, json=doc)
+        if request.method == "PATCH" and path.endswith("/attachments"):
+            return httpx.Response(200, json=saved[0])
+        raise AssertionError(f"Unexpected request: {request.method} {path}")
 
     handler.side_effect = respond
     app = app_with_project()
@@ -1011,10 +1145,25 @@ def test_zip_chat_upload_has_one_bounded_warning_and_never_reposts_on_rerun(http
     assert b'filename="plan.pdf"' in sent[0].content and b"synthetic-plan" in sent[0].content
     assert b'filename="rpd.docx"' in sent[1].content and b"synthetic-rpd" in sent[1].content
     assert all(b'filename="package.zip"' not in request.content for request in sent)
-    assert len(app.warning) == 1
-    warning = app.warning[0].value
-    assert "….txt" in warning and "и 1 других" in warning and "fourth.json" not in warning
+    [message] = saved
+    [archive] = message["attachments"]
+    assert archive["filename"] == "package.zip"
+    assert [(item["filename"], item["status"]) for item in archive["items"]] == [
+        ("folder/plan.pdf", "uploaded"),
+        ("rpd.docx", "uploaded"),
+        ("Очень-длинное-начало" + "x" * 70 + ".txt", "skipped"),
+        ("second.png", "skipped"),
+        ("third.exe", "skipped"),
+        ("fourth.json", "skipped"),
+    ]
+    [notice] = app.session_state["upload_notices"]
     app.run()
+    assert app.session_state["upload_notices"] == [notice]
+    reopened = AppTest.from_file(APP_FILE).run()
+    assert not reopened.exception and len(reopened.chat_message) == 1
+    assert "upload_notices" not in reopened.session_state
+    reopened.button(key=f"upload_indicator_{message['id']}").click().run()
+    assert any("fourth.json" in row.value and "Пропущен" in row.value for row in reopened.text)
     assert len(sent) == 2
     assert not any(request.url.path.endswith("/process") for request in requests)
 
@@ -1114,7 +1263,6 @@ def test_failed_attachment_empty_submit_does_not_create_a_bubble_or_http_request
     app.run()
     assert not app.exception
     assert not app.chat_message
-    assert app.session_state["projects"][sid].submissions == []
     assert app.session_state["projects"][sid].upload_epoch == epoch + 1
     assert len(requests) == before
     assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
@@ -1143,16 +1291,6 @@ def test_chat_file_limit_matches_streamlit_upload_server_configuration(http, mon
     app = app_with_project()
     assert not app.exception
     assert app.chat_input[0].proto.max_upload_size_mb == 37
-
-
-def test_preexisting_empty_local_entry_is_not_rendered(http):
-    from ui.models import UserSubmission
-
-    app = app_with_project()
-    project = app.session_state["projects"][app.session_state["selected_session"]]
-    project.submissions.append(UserSubmission(text=""))
-    app.run()
-    assert not app.exception and not app.chat_message
 
 
 def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http):

@@ -144,6 +144,52 @@ def test_session_metadata_requests_and_list_pagination(http):
     assert json.loads(requests[-1].content) == {"title": "Программа", "description": None}
 
 
+def test_message_upload_archive_pin_and_lifecycle_wire_contracts(http):
+    handler, requests = http
+    api = APIClient("http://api:8000")
+    message = {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "session",
+        "run_id": None,
+        "role": "user",
+        "content": "",
+        "sequence": 0,
+        "created_at": "2026-12-11T10:00:00Z",
+        "attachments": [],
+    }
+    handler.return_value = httpx.Response(201, json=message)
+    api.create_message("session", message["id"], "", [])
+    assert requests[-1].url.path.endswith("/messages")
+    assert json.loads(requests[-1].content) == {
+        "message_id": message["id"],
+        "content": "",
+        "attachments": [],
+    }
+    handler.return_value = httpx.Response(200, json=message)
+    api.update_message_attachments("session", message["id"], [])
+    assert requests[-1].url.path.endswith(f"/messages/{message['id']}/attachments")
+    assert json.loads(requests[-1].content) == {"attachments": []}
+    handler.return_value = httpx.Response(201, json=DOC)
+    api.upload_message_document(
+        "session", message["id"], "upload-id", "folder/план.pdf", b"pdf", "application/pdf"
+    )
+    assert b'name="message_id"' in requests[-1].content
+    assert b'name="upload_id"' in requests[-1].content
+    assert b'filename="\xd0\xbf\xd0\xbb\xd0\xb0\xd0\xbd.pdf"' in requests[-1].content
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "pinned": True})
+    api.update_pin("session", True)
+    assert json.loads(requests[-1].content) == {"pinned": True}
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "status": "archived"})
+    api.archive_session("session")
+    assert requests[-1].url.path.endswith("/archive")
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "status": "active"})
+    assert api.restore_session("session").status == "active"
+    assert requests[-1].method == "POST" and requests[-1].url.path.endswith("/restore")
+    handler.return_value = httpx.Response(204)
+    api.delete_session("session")
+    assert requests[-1].method == "DELETE"
+
+
 @pytest.mark.parametrize("status", [400, 404, 409, 413, 415, 422, 500, 503])
 @pytest.mark.parametrize("operation", ["upload", "delete", "process"])
 def test_mutations_are_never_retried_and_errors_are_safe(http, status, operation):

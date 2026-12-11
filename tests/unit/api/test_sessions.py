@@ -392,8 +392,13 @@ def test_openapi_exposes_process_contract(client: TestClient) -> None:
         "$ref": "#/components/schemas/ProcessRequest"
     }
     request_schema = schema["components"]["schemas"]["ProcessRequest"]
-    assert request_schema["required"] == ["message"]
-    assert request_schema["properties"]["message"]["type"] == "string"
+    assert request_schema.get("required", []) == []
+    assert request_schema["properties"]["message"]["anyOf"][0]["type"] == "string"
+    assert request_schema["properties"]["message_id"]["anyOf"][0] == {
+        "format": "uuid",
+        "type": "string",
+    }
+    assert request_schema["description"] == ProcessRequest.__doc__
     assert request_schema["properties"]["action"]["anyOf"] == [
         {"type": "string", "enum": ["check", "generate", "qa"]},
         {"type": "null"},

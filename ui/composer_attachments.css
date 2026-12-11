@@ -1,0 +1,16 @@
+/*
+ * Streamlit renders stFileChips in the chat input only once files are selected.
+ * A native chip has a 2rem icon and 0.25rem padding on each side.
+ */
+[data-testid="stChatInput"] [data-testid="stFileChips"] {
+    --composer-attachment-row: 2.5rem;
+    --composer-attachment-gap: 0.5rem;
+    max-width: 100%;
+    max-height: calc(3 * var(--composer-attachment-row) + 2 * var(--composer-attachment-gap));
+    row-gap: var(--composer-attachment-gap);
+    overflow-x: hidden;
+    overflow-y: auto;
+    align-content: flex-start;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}

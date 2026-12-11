@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
-from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -58,11 +57,27 @@ class Run(BaseModel):
 
 class Message(BaseModel):
     id: str
-    run_id: str
+    run_id: str | None = None
     role: Literal["user", "assistant"]
     content: str
     sequence: int
     created_at: datetime
+    attachments: list["MessageAttachment"] = []
+
+
+class AttachmentItem(BaseModel):
+    upload_id: str
+    filename: str
+    status: Literal["unknown", "rejected", "skipped", "uploaded"] = "unknown"
+    detail: str | None = None
+    document_id: str | None = None
+
+
+class MessageAttachment(BaseModel):
+    attachment_id: str
+    filename: str
+    kind: Literal["file", "zip"]
+    items: list[AttachmentItem] = []
 
 
 class SessionMetadata(BaseModel):
@@ -71,6 +86,8 @@ class SessionMetadata(BaseModel):
     description: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    status: Literal["active", "archived", "deleted"] = "active"
+    pinned: bool = False
 
 
 class SessionList(BaseModel):
@@ -124,19 +141,6 @@ class DeleteReport:
 
 
 @dataclass
-class UserSubmission:
-    """Local presentation of an input; never a server conversation record."""
-
-    text: str
-    filenames: tuple[str, ...] = ()
-    notices: tuple[tuple[str, str], ...] = ()
-    upload_report: UploadReport | None = None
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    id: str = field(default_factory=lambda: uuid4().hex)
-    run_id: str | None = None
-
-
-@dataclass
 class Project:
     """Server session and the transient state of its widgets."""
 
@@ -151,7 +155,6 @@ class Project:
     downloads: dict[str, bytes] = field(default_factory=dict)
     notices: list[tuple[str, str]] = field(default_factory=list)
     upload_epoch: int = 0
-    submissions: list[UserSubmission] = field(default_factory=list)
     last_upload: UploadReport | None = None
     selection_mode: bool = False
     selected_documents: set[str] = field(default_factory=set)
@@ -161,6 +164,11 @@ class Project:
     outputs: list[Document] = field(default_factory=list)  # протоколы и исправленные документы
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    archived: bool = False
+    pinned: bool = False
+    pending_messages: dict[str, dict] = field(default_factory=dict)
+    last_submitted_message_id: str | None = None
+    last_submission_outcome: bool | None = None
 
     @classmethod
     def from_session(cls, session: SessionMetadata) -> "Project":
@@ -171,6 +179,8 @@ class Project:
     def apply_metadata(self, session: SessionMetadata) -> None:
         self.name = session.title or f"Проект {self.session_id[:8]}"
         self.description = session.description or ""
+        self.archived = session.status == "archived"
+        self.pinned = session.pinned
         if session.created_at is not None:
             self.created_at = session.created_at
         if session.updated_at is not None:

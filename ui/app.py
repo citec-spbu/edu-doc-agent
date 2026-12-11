@@ -11,37 +11,49 @@ if __package__:
     from .api_client import APIClient, APIError
     from .archives import pack_documents, selected_download, short_filename
     from .chat_attachments import render_attachment_chips
-    from .models import Document, Project, RunStatus, UploadReport, UserSubmission
+    from .chat_menu import chat_menu
+    from .models import Document, Message, Project, RunStatus
+    from .upload_notices import emit_upload_notice, render_upload_notices
     from .workspace import (
-        UNKNOWN_UPLOAD,
+        add_files_to_message,
         answer_question,
         apply_snapshot,
         cancel_run,
+        check_message_uploads,
         delete_document,
         delete_documents,
         load_conversation,
         refresh_documents,
         refresh_run,
+        replace_rejected_zip,
+        retry_message_upload,
+        retry_pending_message,
         start_run,
-        upload_files,
+        submit_message,
     )
 else:
     from api_client import APIClient, APIError
     from archives import pack_documents, selected_download, short_filename
     from chat_attachments import render_attachment_chips
-    from models import Document, Project, RunStatus, UploadReport, UserSubmission
+    from chat_menu import chat_menu
+    from models import Document, Message, Project, RunStatus
+    from upload_notices import emit_upload_notice, render_upload_notices
     from workspace import (
-        UNKNOWN_UPLOAD,
+        add_files_to_message,
         answer_question,
         apply_snapshot,
         cancel_run,
+        check_message_uploads,
         delete_document,
         delete_documents,
         load_conversation,
         refresh_documents,
         refresh_run,
+        replace_rejected_zip,
+        retry_message_upload,
+        retry_pending_message,
         start_run,
-        upload_files,
+        submit_message,
     )
 
 st.set_page_config(
@@ -58,40 +70,6 @@ STATUS_LABELS = {
     RunStatus.CANCELLED: "Отменён",
 }
 
-PIN_STORAGE = st.components.v2.component(
-    "project_pin_storage",
-    js="""
-    export default function(component) {
-      const { data, setTriggerValue, parentElement } = component;
-      const host = parentElement.host || parentElement;
-      const key = 'edu-doc-agent:pinned-projects:v1';
-      const marker = 'data-pins';
-      const current = JSON.stringify(data.pins);
-      const previous = host.getAttribute(marker);
-      if (previous === null) {
-        let pins = data.pins;
-        try {
-          const stored = JSON.parse(window.localStorage.getItem(key));
-          if (Array.isArray(stored)) {
-            pins = stored.filter(id => typeof id === 'string');
-          }
-        } catch {
-          // The session remains usable with unavailable or malformed storage.
-        }
-        host.setAttribute(marker, JSON.stringify(pins));
-        setTriggerValue('restored', pins);
-      } else if (previous !== current) {
-        host.setAttribute(marker, current);
-        try {
-          window.localStorage.setItem(key, current);
-        } catch {
-          // Keep the updated pins in the current session if storage is blocked.
-        }
-      }
-    }
-    """,
-)
-
 DRAWER_ESCAPE = st.components.v2.component(
     "attachments_drawer_escape",
     js="""
@@ -99,7 +77,10 @@ DRAWER_ESCAPE = st.components.v2.component(
       function onKeyDown(event) {
         if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return;
         // Let the frontmost dialog or menu handle Escape first.
-        if (document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return;
+        const popup = '[role="dialog"], [role="menu"], [role="listbox"]';
+        const expandedChatMenu = '.chat-menu-trigger[aria-expanded="true"]';
+        if (document.querySelector(popup) ||
+            event.composedPath().some(el => el.matches?.(popup + ', ' + expandedChatMenu))) return;
         event.preventDefault();
         setTriggerValue('dismiss', true);
       }
@@ -205,19 +186,26 @@ def sync_url(project: Project) -> None:
 
 
 def _toggle_project_pin(session_id: str) -> None:
-    pinned = st.session_state.pinned_projects
-    if session_id in pinned:
-        pinned.remove(session_id)
+    item = projects[session_id]
+    try:
+        updated = api.update_pin(session_id, not item.pinned)
+    except APIError as exc:
+        if exc.status == 404:
+            _clear_selected_project(session_id)
+            projects.pop(session_id, None)
+            st.rerun()
+        st.session_state.pin_error = str(exc)
     else:
-        pinned.add(session_id)
+        item.apply_metadata(updated)
 
 
-def _render_sidebar_project(item: Project, *, pinned: bool = False) -> None:
+def _render_sidebar_project(item: Project) -> None:
     active_prefix = "active_" if item.session_id == st.session_state.selected_session else ""
     with st.container(key=f"project_row_{active_prefix}{item.session_id}"):
-        name_column, edit_column, pin_column = st.columns(
-            [7, 1, 1], vertical_alignment="center", gap="small"
+        columns = st.columns(
+            [7, 1] if item.archived else [7, 1, 1], vertical_alignment="center", gap="small"
         )
+        name_column, menu_column = columns[:2]
         if name_column.button(
             item.name,
             key=f"select_{item.session_id}",
@@ -227,23 +215,132 @@ def _render_sidebar_project(item: Project, *, pinned: bool = False) -> None:
             item.documents_loaded = False
             select(item)
             st.rerun()
-        if edit_column.button(
-            "Редактировать проект",
-            icon=":material/edit:",
-            type="tertiary",
-            key=f"edit_{item.session_id}",
-        ):
+        with menu_column:
+            action = chat_menu(item.session_id, archived=item.archived, active=item.active)
+        if action == "edit":
             st.session_state.editing_project = item.session_id
-        pin_label = "Открепить проект" if pinned else "Закрепить проект"
-        pin_column.button(
-            pin_label,
-            icon=":material/push_pin:",
-            type="primary" if pinned else "tertiary",
-            key=f"pin_{item.session_id}",
-            help=pin_label,
-            on_click=_toggle_project_pin,
-            args=(item.session_id,),
+        elif action in {"archive", "restore"}:
+            _change_project_visibility(item.session_id, archived=action == "archive")
+            st.rerun()
+        elif action == "delete":
+            st.session_state.confirming_chat_deletion = item.session_id
+        pin_label = "Открепить чат" if item.pinned else "Закрепить чат"
+        if not item.archived:
+            columns[2].button(
+                pin_label,
+                icon=":material/push_pin:",
+                type="primary" if item.pinned else "tertiary",
+                key=f"pin_{item.session_id}",
+                help=pin_label,
+                on_click=_toggle_project_pin,
+                args=(item.session_id,),
+            )
+
+
+def _clear_selected_project(session_id: str) -> None:
+    item = projects.get(session_id)
+    if item is not None:
+        message_ids = {message.id for message in item.messages}
+        upload_ids = {
+            attachment.attachment_id
+            for message in item.messages
+            for attachment in message.attachments
+        } | {
+            upload.upload_id
+            for message in item.messages
+            for attachment in message.attachments
+            for upload in attachment.items
+        }
+        item.documents = []
+        item.documents_loaded = False
+        item.messages = []
+        item.outputs = []
+        item.downloads.clear()
+        item.run = None
+        item.run_id = None
+        item.selected_documents.clear()
+        item.selection_mode = False
+        for key in list(st.session_state):
+            if isinstance(key, str) and (
+                any(message_id in key for message_id in message_ids)
+                or any(upload_id in key for upload_id in upload_ids)
+            ):
+                st.session_state.pop(key, None)
+    st.session_state.upload_details_message_id = None
+    if st.session_state.get("selected_session") == session_id:
+        st.session_state.selected_session = None
+        st.session_state.pop("attachments_open", None)
+        st.session_state.pop("deleting_document", None)
+        st.session_state.pop("deleting_documents", None)
+        for key in list(st.session_state):
+            if (
+                isinstance(key, str)
+                and session_id in key
+                and key.startswith(("chat_attachments_", "attachments_"))
+            ):
+                st.session_state.pop(key, None)
+        st.query_params.clear()
+
+
+def _change_project_visibility(session_id: str, *, archived: bool) -> None:
+    change = api.archive_session if archived else api.restore_session
+    action = "архивировать" if archived else "восстановить"
+    expected_status = "archived" if archived else "active"
+    try:
+        updated = change(session_id)
+    except APIError as exc:
+        if exc.status != 404:
+            st.session_state.project_action_error = f"Не удалось {action} чат. {exc}"
+            return
+        # A missing action route also returns 404 on an older API.
+        try:
+            updated = api.snapshot(session_id)
+        except APIError:
+            st.session_state.project_action_error = (
+                f"Не удалось {action} чат. API вернул HTTP 404, а состояние чата не подтверждено."
+            )
+            return
+        if updated is None:
+            _clear_selected_project(session_id)
+            projects.pop(session_id, None)
+            return
+        if updated.status != expected_status:
+            st.session_state.project_action_error = (
+                f"Не удалось {action} чат. Запущенный API вернул HTTP 404 для этой операции."
+            )
+            return
+    if updated.session_id != session_id or updated.status != expected_status:
+        st.session_state.project_action_error = (
+            f"Не удалось {action} чат. API не подтвердил новый статус."
         )
+        return
+    _clear_selected_project(session_id)
+    projects[session_id] = Project.from_session(updated)
+
+
+def _delete_project(session_id: str) -> None:
+    try:
+        api.delete_session(session_id)
+    except APIError as exc:
+        if exc.status == 404:
+            _clear_selected_project(session_id)
+            projects.pop(session_id, None)
+            return
+        st.session_state.project_action_error = str(exc)
+    else:
+        _clear_selected_project(session_id)
+        projects.pop(session_id, None)
+
+
+@st.dialog("Удалить чат без возможности восстановления?")
+def confirm_delete_project(session_id: str) -> None:
+    st.write(f"Чат «{projects[session_id].name}» будет мягко удалён и исчезнет из списка.")
+    left, right = st.columns(2)
+    if left.button("Отмена", key="cancel_project_delete"):
+        st.rerun()
+    if right.button("Удалить чат", type="primary", key="confirm_project_delete"):
+        _delete_project(session_id)
+        st.rerun()
 
 
 def _project_group(item: Project, today: date, timezone: tzinfo) -> str:
@@ -273,6 +370,7 @@ if "projects" not in st.session_state:
     requested = st.query_params.get("session_id")
     if requested and requested not in projects:
         st.warning("Проект из ссылки не найден.")
+        st.query_params.clear()
     latest = max(projects.values(), key=lambda item: item.sidebar_order, default=None)
     selected = requested if requested in projects else (latest.session_id if latest else None)
     st.session_state.projects = projects
@@ -282,7 +380,12 @@ projects = st.session_state.projects
 project = projects.get(st.session_state.selected_session)
 st.session_state.setdefault("attachments_open", False)
 
-st.html("<style>" + Path(__file__).with_name("layout.css").read_text(encoding="utf-8") + "</style>")
+styles = "\n".join(
+    Path(__file__).with_name(filename).read_text(encoding="utf-8")
+    for filename in ("layout.css", "composer_attachments.css")
+)
+st.html(f"<style>{styles}</style>")
+render_upload_notices()
 if st.session_state.attachments_open:
     st.html("""<style>
     @media (min-width: 901px) {
@@ -300,7 +403,9 @@ if project is not None and not project.documents_loaded:
         project_error = f"Не удалось загрузить проект. {exc}"
     else:
         if snapshot is None:
-            project_error = "Проект больше недоступен. Обновите страницу или выберите другой."
+            _clear_selected_project(project.session_id)
+            projects.pop(project.session_id, None)
+            st.rerun()
         else:
             apply_snapshot(project, snapshot)
 if project is not None and project_error is None:
@@ -406,7 +511,7 @@ def render_documents() -> None:
                 icon=":material/delete:",
                 type="tertiary",
                 help="Удалить выбранные",
-                disabled=project.active or not project.selected_documents,
+                disabled=project.active or project.archived or not project.selected_documents,
                 key="delete_selected",
             ):
                 chosen = [
@@ -496,7 +601,7 @@ def render_documents() -> None:
                 type="tertiary",
                 help=f"Удалить {document.filename}",
                 key=f"delete_{project.session_id}_{document.id}",
-                disabled=project.active,
+                disabled=project.active or project.archived,
             ):
                 st.session_state.deleting_document = (
                     project.session_id,
@@ -547,7 +652,7 @@ def render_documents() -> None:
         )
     if project.documents and not all_ready:
         st.caption("ZIP доступен, когда прочитаны все документы, которые в него входят.")
-    for doc_id, filename in list(project.pending_deletes.items()):
+    for doc_id, filename in list(project.pending_deletes.items()) if not project.archived else []:
         st.warning(f"Неподтверждённое удаление: {filename}")
         if st.button("Повторить удаление", key=f"retry_{project.session_id}_{doc_id}"):
             delete_document(project, api, doc_id, filename)
@@ -678,29 +783,22 @@ with st.sidebar:
             else:
                 st.warning("Введите название проекта.")
 
-    pinned = st.session_state.setdefault("pinned_projects", set())
-    pin_state = PIN_STORAGE(
-        data={"pins": sorted(pinned)},
-        key="project_pin_storage",
-        on_restored_change=lambda: None,
-    )
-    restored = pin_state.get("restored")
-    if isinstance(restored, list):
-        pinned = {session_id for session_id in restored if isinstance(session_id, str)}
-        st.session_state.pinned_projects = pinned
-
     timezone = _browser_timezone()
     today = datetime.now(timezone).date()
-    ordered = sorted(projects.values(), key=lambda item: item.sidebar_order, reverse=True)
-    pinned_items = [item for item in ordered if item.session_id in pinned]
+    ordered = sorted(
+        (item for item in projects.values() if not item.archived),
+        key=lambda item: item.sidebar_order,
+        reverse=True,
+    )
+    pinned_items = [item for item in ordered if item.pinned and not item.archived]
     if pinned_items:
         st.caption("Закреплённые")
     grouped: dict[str, list[Project]] = {}
     for item in ordered:
-        if item.session_id not in pinned:
+        if not item.pinned or item.archived:
             grouped.setdefault(_project_group(item, today, timezone), []).append(item)
     for item in pinned_items:
-        _render_sidebar_project(item, pinned=True)
+        _render_sidebar_project(item)
     recent = ("Сегодня", "Вчера", "За последнюю неделю", "За последний месяц")
     months = sorted(grouped.keys() - {*recent, "Без даты"}, reverse=True)
     for title in (*recent, *months, "Без даты"):
@@ -709,16 +807,30 @@ with st.sidebar:
             st.caption(title)
             for item in items:
                 _render_sidebar_project(item)
+    archived_items = sorted(
+        (item for item in projects.values() if item.archived),
+        key=lambda item: item.sidebar_order,
+        reverse=True,
+    )
+    if archived_items:
+        with st.container(key="sidebar_archive", gap=None):
+            with st.expander("Архив", expanded=False):
+                for item in archived_items:
+                    _render_sidebar_project(item)
+
+    if st.session_state.get("project_action_error"):
+        st.error(st.session_state.pop("project_action_error"))
 
     if project is None:
         st.caption("Создайте первый проект, чтобы начать работу.")
-    else:
-        if project.description:
-            st.caption(project.description)
 
 editing_project = st.session_state.get("editing_project")
 if editing_project in projects:
     edit_project(editing_project)
+
+deleting_project = st.session_state.pop("confirming_chat_deletion", None)
+if deleting_project in projects:
+    confirm_delete_project(deleting_project)
 
 if project is None:
     with st.container(key="conversation"):
@@ -728,6 +840,9 @@ if project is None:
         )
     st.chat_input("Сообщение", disabled=True)
     st.stop()
+
+if project.archived:
+    st.info("Этот чат находится в архиве и доступен только для чтения.")
 
 if project_error:
     st.error(project_error)
@@ -776,40 +891,132 @@ if st.session_state.attachments_open:
         DRAWER_ESCAPE(key="attachments_drawer_escape", on_dismiss_change=close_attachments)
 
 
-def render_upload_report(report: UploadReport) -> None:
-    st.caption(report.summary)
-    with st.expander("Результаты загрузки"):
-        labels = {
-            "confirmed": "Загружено",
-            "unconfirmed": "Не подтверждено",
-            "not_sent": "Не отправлено",
-        }
-        for item in report.items:
-            st.text(f"{item.filename}: {labels[item.status]}")
-            if item.detail:
-                st.caption(item.detail)
-    if any(item.status == "unconfirmed" for item in report.items):
-        st.warning(UNKNOWN_UPLOAD)
-    for level, message in report.notices:
-        getattr(st, level)(message)
-
-
-def render_user_message(
-    text: str, local_moment: datetime, upload: UserSubmission | None = None
-) -> None:
+def render_user_message(message: Message, local_moment: datetime) -> None:
     with st.chat_message("user"):
-        if upload and upload.filenames:
+        if message.attachments:
             render_attachment_chips(
-                upload.filenames, key=f"chat_attachments_{upload.id}", on_open=open_attachments
+                message.attachments,
+                key=f"chat_attachments_{message.id}",
+                on_open=open_attachments,
             )
-        if text:
-            st.markdown(text)
+        if message.content:
+            st.markdown(message.content)
         st.caption(local_moment.strftime("%H:%M"))
-    if upload and upload.upload_report is not None:
-        render_upload_report(upload.upload_report)
-    elif upload:
-        for level, message in upload.notices:
-            getattr(st, level)(message)
+        if message.attachments:
+            items = [i for a in message.attachments for i in a.items]
+            bad = [i for i in items if i.status in {"unknown", "rejected"}]
+            awaiting_files = message.run_id is None and not any(
+                i.status == "uploaded" for i in items
+            )
+            if bad or awaiting_files or any(i.status == "skipped" for i in items):
+                label = (
+                    "⚠ Загрузка требует проверки"
+                    if bad or awaiting_files
+                    else "⚠ Есть пропущенные файлы"
+                )
+                if st.button(label, key=f"upload_indicator_{message.id}"):
+                    st.session_state.upload_details_message_id = message.id
+                    st.rerun()
+            if st.session_state.get("upload_details_message_id") == message.id:
+                with st.container(border=True, key=f"upload_details_panel_{message.id}"):
+                    st.markdown("**Результаты загрузки**")
+                    for archive_name, filename, status, detail in [
+                        (a.filename, i.filename, i.status, i.detail)
+                        for a in message.attachments
+                        for i in a.items
+                    ]:
+                        label = {
+                            "uploaded": "Загружен",
+                            "unknown": "Исход неизвестен",
+                            "rejected": "Отклонён",
+                            "skipped": "Пропущен",
+                        }.get(status, status)
+                        st.text(f"{filename} ({archive_name}): {label}")
+                        if detail:
+                            st.caption(detail)
+                    if bad and not project.archived:
+                        if st.button("Проверить загруженные", key=f"reconcile_{message.id}"):
+                            check_message_uploads(project, api, message.id)
+                            st.rerun()
+                    if (bad or awaiting_files) and not project.archived:
+                        selected_files = st.file_uploader(
+                            "Добавить недостающие файлы",
+                            type=["pdf", "docx", "xlsx", "zip"],
+                            accept_multiple_files=True,
+                            key=f"add_message_files_{message.id}",
+                        )
+                        if selected_files and st.button(
+                            "Добавить недостающие файлы",
+                            key=f"add_message_files_submit_{message.id}",
+                        ):
+                            complete = add_files_to_message(
+                                project,
+                                api,
+                                message.id,
+                                [
+                                    (f.name, f.getvalue(), f.type or "application/octet-stream")
+                                    for f in selected_files
+                                ],
+                            )
+                            emit_upload_notice(
+                                not complete,
+                                "Файлы загружены." if complete else "Не все файлы подтверждены.",
+                            )
+                            st.rerun()
+                    for attachment in message.attachments if not project.archived else []:
+                        for item in attachment.items:
+                            if item.status not in {"unknown", "rejected"}:
+                                continue
+                            if attachment.kind == "zip" and item.filename == attachment.filename:
+                                selected_file = st.file_uploader(
+                                    f"Выберите исправленный ZIP: {attachment.filename}",
+                                    type=["zip"],
+                                    key=f"retry_zip_{attachment.attachment_id}",
+                                )
+                                if selected_file and st.button(
+                                    "Заменить повреждённый архив",
+                                    key=f"replace_zip_{attachment.attachment_id}",
+                                ):
+                                    complete = replace_rejected_zip(
+                                        project,
+                                        api,
+                                        message.id,
+                                        attachment.attachment_id,
+                                        attachment.filename,
+                                        selected_file.getvalue(),
+                                    )
+                                    emit_upload_notice(
+                                        not complete,
+                                        "Файлы загружены."
+                                        if complete
+                                        else "Не все файлы подтверждены.",
+                                    )
+                                    st.rerun()
+                                continue
+                            selected_file = st.file_uploader(
+                                f"Выберите файл заново: {item.filename}",
+                                type=["pdf", "docx", "xlsx"],
+                                key=f"retry_file_{item.upload_id}",
+                            )
+                            if selected_file and st.button(
+                                "Повторить загрузку", key=f"retry_{item.upload_id}"
+                            ):
+                                complete = retry_message_upload(
+                                    project,
+                                    api,
+                                    message.id,
+                                    item.upload_id,
+                                    item.filename,
+                                    selected_file.getvalue(),
+                                    selected_file.type or "application/octet-stream",
+                                )
+                                emit_upload_notice(
+                                    not complete,
+                                    "Файлы загружены."
+                                    if complete
+                                    else "Не все файлы подтверждены.",
+                                )
+                                st.rerun()
 
 
 # Вид запроса система определяет по тексту.
@@ -940,19 +1147,7 @@ with (
     st.container(key="conversation"),
 ):
     timezone = _browser_timezone()
-    initial_message_runs = {
-        m.run_id for m in project.messages if m.role == "user" and m.sequence == 0
-    }
-    attachments_by_run = {
-        entry.run_id: entry for entry in project.submissions if entry.run_id in initial_message_runs
-    }
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
-    timeline += [
-        (_aware(entry.created_at), 1, entry)
-        for entry in project.submissions
-        if entry.run_id not in attachments_by_run
-        and (entry.filenames or entry.upload_report is not None or entry.notices)
-    ]
     timeline.sort(key=lambda item: (item[0], item[1]))
     last_assistant_message_ids = {m.run_id: m.id for m in project.messages if m.role == "assistant"}
     current = project.run.run_id if project.run else None
@@ -966,14 +1161,11 @@ with (
     for timestamp, _, entry in timeline:
         local_moment = timestamp.astimezone(timezone)
         previous_date = _show_date(local_moment, previous_date)
-        if isinstance(entry, UserSubmission):
-            render_user_message(entry.text, local_moment, entry)
-            continue
         if entry.role == "user":
-            upload = attachments_by_run.get(entry.run_id) if entry.sequence == 0 else None
-            render_user_message(entry.content, local_moment, upload)
+            render_user_message(entry, local_moment)
             if (
-                entry.run_id not in last_assistant_message_ids
+                entry.run_id is not None
+                and entry.run_id not in last_assistant_message_ids
                 and unanswered.get(entry.run_id) == entry.id
             ):
                 st.caption("Ответа нет: запрос не выполнен или остановлен.")
@@ -996,6 +1188,14 @@ with (
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)
+    for message_id in list(project.pending_messages):
+        if st.button("Повторить отправку", key=f"retry_message_{message_id}"):
+            complete = retry_pending_message(project, api, message_id)
+            emit_upload_notice(
+                not complete,
+                "Файлы загружены." if complete else "Не все файлы подтверждены.",
+            )
+            st.rerun()
     st.markdown('<span class="chat-history-end" hidden></span>', unsafe_allow_html=True)
     if previous_date is not None or project.run is not None:
         CHAT_SCROLL_DATE(key=f"chat_scroll_date_{project.session_id}")
@@ -1014,10 +1214,11 @@ submission = st.chat_input(
     key=f"attachments_{project.session_id}_{project.upload_epoch}",
     accept_file=False if waiting else "multiple",
     file_type=["pdf", "docx", "xlsx", "zip"],
-    disabled=busy,
+    disabled=busy or project.archived,
 )
 if submission is not None:
-    text = (submission if isinstance(submission, str) else submission.text).strip()
+    raw_text = submission if isinstance(submission, str) else submission.text
+    text = raw_text.strip()
     files = [] if isinstance(submission, str) else submission.files
     if not text and not files:
         project.notices = [
@@ -1031,31 +1232,28 @@ if submission is not None:
         ]
         project.upload_epoch += 1
         st.rerun()
-    upload = None
-    if files:
-        upload_files(
-            project,
-            api,
-            (
-                (file.name, file.getvalue(), file.type or "application/octet-stream")
-                for file in files
-            ),
-        )
-        upload = UserSubmission(
-            text=text,
-            filenames=tuple(file.name for file in files),
-            notices=tuple(project.notices),
-            upload_report=project.last_upload,
-        )
-        project.submissions.append(upload)
-        project.notices.clear()
-    else:
+    if not files:
         project.notices.clear()
         project.upload_epoch += 1
     if text and waiting:
         answer_question(project, api, text)
-    elif text:
-        run_id = send(text)
-        if upload:
-            upload.run_id = run_id
+    elif text or files:
+        if files:
+            submit_message(
+                project,
+                api,
+                raw_text,
+                [
+                    (file.name, file.getvalue(), file.type or "application/octet-stream")
+                    for file in files
+                ],
+            )
+            partial = project.last_submission_outcome is not True
+            emit_upload_notice(
+                partial,
+                ("Не все файлы подтверждены." if partial else "Файлы загружены."),
+            )
+            sync_url(project)
+        else:
+            run_id = send(text)
     st.rerun()

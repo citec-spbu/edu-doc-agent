@@ -7,14 +7,14 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from edu_doc_agent.api.validation import is_valid_session_id
 
 ActionType = Literal["check", "generate", "qa"]
 QuestionType = Literal["clarification", "missing_data", "confirmation"]
 DocumentKind = Literal["input", "check_protocol", "corrected_document"]
-SessionStatus = Literal["active", "archived"]
+SessionStatus = Literal["active", "archived", "deleted"]
 MessageRole = Literal["user", "assistant"]
 
 
@@ -32,7 +32,8 @@ def _normalize_optional_text(value: str | None, *, max_length: int | None = None
 class ProcessRequest(BaseModel):
     """Тело запроса на запуск обработки сессии."""
 
-    message: str = Field(..., description="Текст запроса пользователя")
+    message: str | None = Field(default=None, description="Текст запроса пользователя (legacy)")
+    message_id: UUID | None = Field(default=None, description="ID сохранённой реплики")
     action: ActionType | None = Field(
         default=None,
         description="Явный вид запроса без оркестратора (check, generate, qa)",
@@ -40,13 +41,20 @@ class ProcessRequest(BaseModel):
 
     @field_validator("message")
     @classmethod
-    def _validate_message(cls, value: str) -> str:
+    def _validate_message(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         if "\x00" in value:
             raise ValueError("Сообщение не должно содержать NUL-символы.")
-        stripped = value.strip()
-        if not stripped:
+        if not value.strip():
             raise ValueError("Сообщение не должно быть пустым.")
-        return stripped
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _require_one_source(self):
+        if (self.message_id is None) == (self.message is None):
+            raise ValueError("Укажите message или message_id.")
+        return self
 
 
 class ReplyRequest(BaseModel):
@@ -185,6 +193,14 @@ class UpdateSessionRequest(BaseModel):
 
     title: str | None = Field(default=None, max_length=255, description="Новое название проекта")
     description: str | None = Field(default=None, description="Новое описание проекта")
+    pinned: bool | None = Field(default=None, description="Закрепить активный чат")
+
+    @field_validator("pinned")
+    @classmethod
+    def _validate_pinned(cls, value: bool | None) -> bool | None:
+        if value is None:
+            raise ValueError("Значение pinned должно быть true или false.")
+        return value
 
     @field_validator("title")
     @classmethod
@@ -209,6 +225,7 @@ class SessionResponse(BaseModel):
     title: str | None = Field(default=None, description="Название проекта/сессии")
     description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    pinned: bool = False
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
 
@@ -220,6 +237,7 @@ class SessionSummaryResponse(BaseModel):
     title: str | None = Field(default=None, description="Название проекта/сессии")
     description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    pinned: bool = False
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
     last_message_at: datetime | None = Field(
@@ -248,11 +266,83 @@ class MessageResponse(BaseModel):
 
     id: UUID = Field(..., description="Уникальный идентификатор сообщения")
     session_id: str = Field(..., description="Идентификатор сессии")
-    run_id: UUID = Field(..., description="ID запуска, к которому относится сообщение")
+    run_id: UUID | None = Field(
+        default=None, description="ID запуска, к которому относится сообщение"
+    )
     role: MessageRole = Field(..., description="Автор сообщения (user или assistant)")
     content: str = Field(..., description="Текст сообщения")
     sequence: int = Field(..., description="Порядковый номер сообщения в рамках run и роли")
     created_at: datetime = Field(..., description="Время создания сообщения")
+    attachments: list["MessageAttachment"] = Field(default_factory=list)
+
+
+AttachmentItemStatus = Literal["unknown", "rejected", "skipped", "uploaded"]
+
+
+class AttachmentItem(BaseModel):
+    upload_id: UUID
+    filename: str
+    status: AttachmentItemStatus
+    detail: str | None = None
+    document_id: UUID | None = None
+
+
+class AttachmentItemInput(BaseModel):
+    upload_id: UUID
+    filename: str
+    status: Literal["unknown", "rejected", "skipped"]
+    detail: str | None = None
+
+    @field_validator("filename", "detail")
+    @classmethod
+    def _validate_attachment_text(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Текст вложения не должен содержать NUL-символы.")
+        return value
+
+
+class MessageAttachmentInput(BaseModel):
+    attachment_id: UUID
+    filename: str
+    kind: Literal["file", "zip"]
+    items: list[AttachmentItemInput] = Field(default_factory=list)
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_attachment_filename(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Имя вложения не должно содержать NUL-символы.")
+        return value
+
+
+class MessageAttachment(BaseModel):
+    attachment_id: UUID
+    filename: str
+    kind: Literal["file", "zip"]
+    items: list[AttachmentItem] = Field(default_factory=list)
+
+
+class MessageSubmissionRequest(BaseModel):
+    message_id: UUID
+    content: str
+    attachments: list[MessageAttachmentInput] = Field(default_factory=list)
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Сообщение не должно содержать NUL-символы.")
+        return value
+
+    @model_validator(mode="after")
+    def _require_content_or_attachments(self):
+        if not self.content.strip() and not self.attachments:
+            raise ValueError("Нужен текст или хотя бы одно вложение.")
+        return self
+
+
+class AttachmentUpdateRequest(BaseModel):
+    attachments: list[MessageAttachmentInput]
 
 
 class SessionSnapshotResponse(BaseModel):
@@ -262,6 +352,7 @@ class SessionSnapshotResponse(BaseModel):
     title: str | None = Field(default=None, description="Название проекта/сессии")
     description: str | None = Field(default=None, description="Описание проекта/сессии")
     status: SessionStatus = Field(..., description="Статус сессии (active или archived)")
+    pinned: bool = False
     created_at: datetime = Field(..., description="Время создания сессии")
     updated_at: datetime = Field(..., description="Время последнего обновления сессии")
     active_run: RunStatusResponse | None = Field(

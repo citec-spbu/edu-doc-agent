@@ -1,15 +1,16 @@
 """Finite, single-attempt HTTP operations. No backend internals or retries."""
 
 import os
+from pathlib import PurePosixPath
 from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
 if __package__:
-    from .models import Document, Run, SessionList, SessionMetadata, Snapshot
+    from .models import Document, Message, Run, SessionList, SessionMetadata, Snapshot
 else:
-    from models import Document, Run, SessionList, SessionMetadata, Snapshot
+    from models import Document, Message, Run, SessionList, SessionMetadata, Snapshot
 
 
 SESSIONS_PATH = "/api/v1/sessions"
@@ -67,13 +68,13 @@ class APIClient:
     def health(self) -> None:
         self._request("GET", "/health")
 
-    def sessions(self) -> list[SessionMetadata]:
+    def sessions(self, status: str = "all") -> list[SessionMetadata]:
         sessions: dict[str, SessionMetadata] = {}
         limit = 200
         offset = 0
         while True:
             response = self._request(
-                "GET", SESSIONS_PATH, params={"status": "all", "limit": limit, "offset": offset}
+                "GET", SESSIONS_PATH, params={"status": status, "limit": limit, "offset": offset}
             )
             page = self._decode(response, SessionList).items
             for session in page:
@@ -88,13 +89,84 @@ class APIClient:
         )
         return self._decode(response, SessionMetadata)
 
-    def update_session(self, session_id: str, title: str, description: str) -> SessionMetadata:
+    def update_session(
+        self,
+        session_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        pinned: bool | None = None,
+    ) -> SessionMetadata:
+        body = {}
+        if title is not None:
+            body["title"] = title
+            body["description"] = description or None
+        if pinned is not None:
+            body["pinned"] = pinned
         response = self._request(
             "PATCH",
             self._path(session_id),
-            json={"title": title, "description": description or None},
+            json=body,
         )
         return self._decode(response, SessionMetadata)
+
+    def update_pin(self, session_id: str, pinned: bool) -> SessionMetadata:
+        return self.update_session(session_id, pinned=pinned)
+
+    def archive_session(self, session_id: str) -> SessionMetadata:
+        response = self._request("POST", self._path(session_id, "archive"))
+        return self._decode(response, SessionMetadata)
+
+    def restore_session(self, session_id: str) -> SessionMetadata:
+        response = self._request("POST", self._path(session_id, "restore"))
+        return self._decode(response, SessionMetadata)
+
+    def delete_session(self, session_id: str) -> None:
+        self._request("DELETE", self._path(session_id), 204)
+
+    def create_message(
+        self, session_id: str, message_id: str, content: str, attachments: list[dict]
+    ) -> Message:
+        response = self._request(
+            "POST",
+            self._path(session_id, "messages"),
+            201,
+            json={"message_id": message_id, "content": content, "attachments": attachments},
+        )
+        return self._decode(response, Message)
+
+    def update_message_attachments(
+        self, session_id: str, message_id: str, attachments: list[dict]
+    ) -> Message:
+        response = self._request(
+            "PATCH",
+            self._path(session_id, "messages", message_id, "attachments"),
+            json={"attachments": attachments},
+        )
+        return self._decode(response, Message)
+
+    def upload_message_document(
+        self,
+        session_id: str,
+        message_id: str,
+        upload_id: str,
+        filename: str,
+        content: bytes,
+        content_type: str,
+        doc_type: str = "",
+    ) -> Document:
+        safe_name = PurePosixPath(filename.replace("\\", "/")).name
+        response = self._request(
+            "POST",
+            self._path(session_id, "documents"),
+            201,
+            files={"file": (safe_name, content, content_type)},
+            data={
+                "message_id": message_id,
+                "upload_id": upload_id,
+                **({"doc_type": doc_type} if doc_type else {}),
+            },
+        )
+        return self._decode(response, Document)
 
     def documents(self, session_id: str) -> list[Document]:
         result = self._decode(
@@ -122,8 +194,16 @@ class APIClient:
     def delete(self, session_id: str, doc_id: str) -> None:
         self._request("DELETE", self._path(session_id, "documents", doc_id), 204)
 
-    def process(self, session_id: str, message: str, action: str | None = None) -> Run:
-        body = {"message": message, **({"action": action} if action else {})}
+    def process(
+        self,
+        session_id: str,
+        message: str = "",
+        action: str | None = None,
+        message_id: str | None = None,
+    ) -> Run:
+        body = ({"message_id": message_id} if message_id else {"message": message}) | (
+            {"action": action} if action else {}
+        )
         response = self._request("POST", self._path(session_id, "process"), 202, json=body)
         return self._decode(response, Run)
 

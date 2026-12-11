@@ -20,9 +20,11 @@ from edu_doc_agent.api.dependencies import (
     get_session_run_dao,
 )
 from edu_doc_agent.api.schemas import (
+    AttachmentUpdateRequest,
     CreateSessionRequest,
     DocumentResponse,
     MessageResponse,
+    MessageSubmissionRequest,
     PendingQuestionResponse,
     ProcessRequest,
     ProcessResponse,
@@ -44,8 +46,15 @@ from edu_doc_agent.dao import (
     MessageDAO,
     PendingQuestionMismatchError,
     Run,
+    Session,
     SessionAlreadyExistsError,
     SessionRunDAO,
+)
+from edu_doc_agent.dao.chat_state import (
+    SessionReadOnlyError,
+    SessionUnavailableError,
+    SubmissionConflictError,
+    SubmissionNotFoundError,
 )
 from edu_doc_agent.job_ids import process_session_job_id
 
@@ -54,6 +63,75 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
 ENQUEUE_DEADLINE_SECONDS = 2.0
+
+
+def _session_response(session: Session) -> SessionResponse:
+    return SessionResponse(
+        session_id=session.id,
+        status=session.status,
+        title=session.title,
+        description=session.description,
+        created_at=session.created_at,
+        updated_at=session.updated_at,
+        pinned=bool(getattr(session, "pinned", False)),
+    )
+
+
+def _message_response(message: Message) -> MessageResponse:
+    payload = message.model_dump() if hasattr(message, "model_dump") else vars(message)
+    return MessageResponse.model_validate(payload)
+
+
+@router.post("/{session_id}/messages", status_code=201, response_model=MessageResponse)
+async def create_message(
+    session_id: Annotated[str, Path(...)],
+    body: MessageSubmissionRequest,
+    dao: Annotated[MessageDAO, Depends(get_message_dao)],
+) -> MessageResponse:
+    validate_session_id(session_id)
+    try:
+        message = await dao.create_submission(
+            session_id=session_id,
+            message_id=body.message_id,
+            content=body.content,
+            attachments=[item.model_dump(mode="json") for item in body.attachments],
+        )
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
+    except SubmissionConflictError as exc:
+        raise HTTPException(409, "Конфликт идентификатора отправки.") from exc
+    except SubmissionNotFoundError as exc:
+        raise HTTPException(404, "Сообщение не найдено.") from exc
+    return _message_response(message)
+
+
+@router.patch(
+    "/{session_id}/messages/{message_id}/attachments",
+    status_code=200,
+    response_model=MessageResponse,
+)
+async def update_message_attachments(
+    session_id: Annotated[str, Path(...)],
+    message_id: Annotated[UUID, Path(...)],
+    body: AttachmentUpdateRequest,
+    dao: Annotated[MessageDAO, Depends(get_message_dao)],
+) -> MessageResponse:
+    validate_session_id(session_id)
+    try:
+        message = await dao.add_attachments(
+            session_id=session_id,
+            message_id=message_id,
+            attachments=[item.model_dump(mode="json") for item in body.attachments],
+        )
+    except (SessionUnavailableError, SubmissionNotFoundError) as exc:
+        raise HTTPException(404, "Сообщение или сессия не найдены.") from exc
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
+    except SubmissionConflictError as exc:
+        raise HTTPException(409, "Конфликт идентификатора вложения.") from exc
+    return _message_response(message)
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -191,20 +269,38 @@ async def process_session(
     """
     validate_session_id(session_id)
     run_id = uuid4()
-    run_id_str = str(run_id)
 
     try:
-        await dao.create_queued_run(
-            session_id=session_id,
-            run_id=run_id,
-            input_message=body.message,
-            action=body.action,
-        )
+        if body.message_id is not None:
+            run, created = await dao.create_queued_run_for_message(
+                session_id, body.message_id, action=body.action
+            )
+            run_id = run.id
+            if not created:
+                return ProcessResponse(run_id=run_id, session_id=session_id, status=run.status)
+        else:
+            await dao.create_queued_run(
+                session_id=session_id,
+                run_id=run_id,
+                input_message=body.message,
+                action=body.action,
+            )
+        run_id_str = str(run_id)
     except ActiveRunConflictError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Для данной сессии уже выполняется активный запуск.",
         ) from e
+    except SessionUnavailableError as e:
+        raise HTTPException(status_code=404, detail="Сессия не найдена.") from e
+    except SessionReadOnlyError as e:
+        raise HTTPException(
+            status_code=409, detail="Архивная сессия доступна только для чтения."
+        ) from e
+    except SubmissionNotFoundError as e:
+        raise HTTPException(status_code=404, detail="Сообщение не найдено.") from e
+    except SubmissionConflictError as e:
+        raise HTTPException(status_code=409, detail="Отправка не готова к обработке.") from e
 
     # Отправляем задачу в очередь Redis
     try:
@@ -321,14 +417,7 @@ async def create_session(
             detail="Сессия с указанным идентификатором уже существует.",
         ) from exc
 
-    return SessionResponse(
-        session_id=session.id,
-        status=session.status,
-        title=session.title,
-        description=session.description,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-    )
+    return _session_response(session)
 
 
 @router.post(
@@ -364,6 +453,8 @@ async def reply_to_run(
             status_code=status.HTTP_409_CONFLICT,
             detail="Запуск не ожидает ответа пользователя.",
         ) from exc
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
 
     if resumed is None:
         raise HTTPException(
@@ -456,6 +547,8 @@ async def cancel_run(
             status_code=status.HTTP_409_CONFLICT,
             detail="Нельзя отменить запуск в текущем статусе.",
         ) from exc
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
 
     if run is None:
         raise HTTPException(
@@ -485,22 +578,65 @@ async def update_session(
         kwargs["title"] = body.title
     if "description" in fields:
         kwargs["description"] = body.description
+    if "pinned" in fields:
+        kwargs["pinned"] = body.pinned
 
-    session = await dao.update_session(session_id, **kwargs)
+    try:
+        session = await dao.update_session(session_id, **kwargs)
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Сессия не найдена.",
         )
 
-    return SessionResponse(
-        session_id=session.id,
-        status=session.status,
-        title=session.title,
-        description=session.description,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-    )
+    return _session_response(session)
+
+
+@router.post("/{session_id}/archive", response_model=SessionResponse)
+async def archive_session(
+    session_id: Annotated[str, Path(...)],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+) -> SessionResponse:
+    validate_session_id(session_id)
+    try:
+        session = await dao.archive_session(session_id)
+    except ActiveRunConflictError as exc:
+        raise HTTPException(409, "Нельзя архивировать сессию с активным запуском.") from exc
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
+    return _session_response(session)
+
+
+@router.post("/{session_id}/restore", response_model=SessionResponse)
+async def restore_session(
+    session_id: Annotated[str, Path(...)],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+) -> SessionResponse:
+    """Возвращает архивный чат в список активных."""
+    validate_session_id(session_id)
+    try:
+        session = await dao.restore_session(session_id)
+    except ActiveRunConflictError as exc:
+        raise HTTPException(409, "Нельзя восстановить сессию с активным запуском.") from exc
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
+    return _session_response(session)
+
+
+@router.delete("/{session_id}", status_code=204)
+async def delete_session(
+    session_id: Annotated[str, Path(...)],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+) -> None:
+    validate_session_id(session_id)
+    try:
+        await dao.delete_session(session_id)
+    except ActiveRunConflictError as exc:
+        raise HTTPException(409, "Нельзя удалить сессию с активным запуском.") from exc
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
 
 
 @router.get(
@@ -532,6 +668,7 @@ async def list_sessions(
                 last_run_status=item.last_run_status,
                 documents_count=item.documents_count,
                 last_message_at=item.last_message_at,
+                pinned=bool(getattr(item, "pinned", False)),
             )
             for item in summaries
         ]
@@ -568,6 +705,7 @@ async def get_session_snapshot(
     return SessionSnapshotResponse(
         session_id=snapshot.session.id,
         status=snapshot.session.status,
+        pinned=bool(getattr(snapshot.session, "pinned", False)),
         title=snapshot.session.title,
         description=snapshot.session.description,
         created_at=snapshot.session.created_at,

@@ -12,6 +12,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import func
 
+from edu_doc_agent.dao.chat_state import (
+    SessionUnavailableError,
+    SubmissionConflictError,
+    get_submission,
+    lock_session,
+)
 from edu_doc_agent.dao.database import async_session_maker
 from edu_doc_agent.dao.models import Document, Message, Run, Session
 
@@ -66,6 +72,7 @@ class SessionSummary:
     last_run_status: str | None
     documents_count: int
     last_message_at: datetime | None = None
+    pinned: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,12 +140,7 @@ class SessionRunDAO:
         """
         actual_run_id = run_id or uuid4()
         async with self._session_factory() as db:
-            stmt = (
-                pg_insert(Session)
-                .values(id=session_id, status="active")
-                .on_conflict_do_nothing(index_elements=[Session.id])
-            )
-            await db.execute(stmt)
+            await lock_session(db, session_id, create=True)
 
             run = Run(
                 id=actual_run_id,
@@ -170,6 +172,53 @@ class SessionRunDAO:
                 raise
 
             return run
+
+    async def create_queued_run_for_message(
+        self, session_id: str, message_id: UUID, *, action: str | None = None
+    ) -> tuple[Run, bool]:
+        """Привязывает запуск к сохранённому тексту; повтор возвращает тот же запуск."""
+        async with self._session_factory() as db:
+            await lock_session(db, session_id)
+            message = await get_submission(db, session_id, message_id)
+            if message.run_id is not None:
+                run = await db.get(Run, message.run_id)
+                if run is None:
+                    raise RuntimeError("Submission references a missing run")
+                if run.action != action:
+                    raise SubmissionConflictError("Run action conflicts with an earlier request")
+                return run, False
+            if not message.content.strip():
+                raise SubmissionConflictError("A submission without text cannot start a run")
+            has_uploaded_document = False
+            for attachment in message.attachments:
+                for item in attachment["items"]:
+                    if item["status"] == "uploaded":
+                        has_uploaded_document = True
+                        continue
+                    if attachment["kind"] == "zip" and item["status"] == "skipped":
+                        continue
+                    raise SubmissionConflictError("Some attachments are not uploaded")
+            if message.attachments and not has_uploaded_document:
+                raise SubmissionConflictError("No document has been uploaded for this submission")
+
+            run = Run(
+                id=uuid4(),
+                session_id=session_id,
+                status="queued",
+                input_message=message.content,
+                action=action,
+            )
+            db.add(run)
+            try:
+                await db.flush()
+                message.run_id = run.id
+                await db.commit()
+            except IntegrityError as exc:
+                await db.rollback()
+                if _is_active_run_conflict(exc):
+                    raise ActiveRunConflictError(session_id) from exc
+                raise
+            return run, True
 
     async def mark_failed_if_queued(
         self,
@@ -466,14 +515,9 @@ class SessionRunDAO:
         Бросает PendingQuestionMismatchError, если ответ относится к другому вопросу.
         """
         async with self._session_factory() as db:
-            # Берём блокировку внешнего ключа Message до Run, чтобы соблюдать порядок
-            # Session -> Run при одновременной регистрации выходного документа.
-            session = await db.scalar(
-                select(Session.id)
-                .where(Session.id == session_id)
-                .with_for_update(read=True, key_share=True)
-            )
-            if session is None:
+            try:
+                await lock_session(db, session_id)
+            except SessionUnavailableError:
                 return None
             run = await db.scalar(
                 select(Run).where(Run.id == run_id, Run.session_id == session_id).with_for_update()
@@ -577,6 +621,10 @@ class SessionRunDAO:
         Бросает InvalidRunStateError для 'running' и уже терминальных статусов.
         """
         async with self._session_factory() as db:
+            try:
+                await lock_session(db, session_id)
+            except SessionUnavailableError:
+                return None
             run = await db.scalar(
                 select(Run).where(Run.id == run_id, Run.session_id == session_id).with_for_update()
             )
@@ -929,7 +977,11 @@ class SessionRunDAO:
     async def get_run(self, session_id: str, run_id: UUID) -> Run | None:
         """Читает Run строго по паре (session_id, run_id)."""
         async with self._session_factory() as db:
-            stmt = select(Run).where(Run.id == run_id, Run.session_id == session_id)
+            stmt = (
+                select(Run)
+                .join(Session, Session.id == Run.session_id)
+                .where(Run.id == run_id, Run.session_id == session_id, Session.status != "deleted")
+            )
             result = await db.execute(stmt)
             return result.scalar_one_or_none()
 
@@ -967,15 +1019,22 @@ class SessionRunDAO:
         *,
         title: str | None | object = _UNSET,
         description: str | None | object = _UNSET,
+        pinned: bool | object = _UNSET,
     ) -> Session | None:
-        """Обновляет метаданные (title/description) существующей сессии."""
+        """Обновляет метаданные и закрепление активного чата."""
         values: dict[str, object] = {"updated_at": func.clock_timestamp()}
         if title is not _UNSET:
             values["title"] = title
         if description is not _UNSET:
             values["description"] = description
+        if pinned is not _UNSET:
+            values["pinned"] = pinned
 
         async with self._session_factory() as db:
+            try:
+                await lock_session(db, session_id)
+            except SessionUnavailableError:
+                return None
             stmt = (
                 update(Session).where(Session.id == session_id).values(**values).returning(Session)
             )
@@ -985,6 +1044,35 @@ class SessionRunDAO:
                 return None
             await db.commit()
             return updated
+
+    async def archive_session(self, session_id: str) -> Session:
+        """Переводит активный чат в архив и снимает закрепление."""
+        return await self._change_session_status(session_id, "archived")
+
+    async def restore_session(self, session_id: str) -> Session:
+        """Восстанавливает архивный чат без закрепления."""
+        return await self._change_session_status(session_id, "active")
+
+    async def delete_session(self, session_id: str) -> None:
+        """Терминально скрывает чат, сохраняя все связанные записи."""
+        await self._change_session_status(session_id, "deleted")
+
+    async def _change_session_status(self, session_id: str, status: str) -> Session:
+        async with self._session_factory() as db:
+            session = await lock_session(db, session_id, allow_archived=True)
+            if session.status == status:
+                return session
+            active_run = await db.scalar(
+                select(Run.id)
+                .where(Run.session_id == session_id, Run.status.in_(ACTIVE_RUN_STATUSES))
+                .limit(1)
+            )
+            if active_run is not None:
+                raise ActiveRunConflictError(session_id)
+            session.status = status
+            session.pinned = False
+            await db.commit()
+            return session
 
     async def list_sessions(
         self,
@@ -1042,6 +1130,7 @@ class SessionRunDAO:
                 Session.status,
                 Session.title,
                 Session.description,
+                Session.pinned,
                 Session.created_at,
                 last_activity.label("last_activity"),
                 message_stats_sq.c.last_message_at,
@@ -1051,8 +1140,9 @@ class SessionRunDAO:
             .outerjoin(latest_run_sq, latest_run_sq.c.session_id == Session.id)
             .outerjoin(doc_stats_sq, doc_stats_sq.c.session_id == Session.id)
             .outerjoin(message_stats_sq, message_stats_sq.c.session_id == Session.id)
+            .where(Session.status != "deleted")
         )
-        if status is not None:
+        if status is not None and status != "all":
             stmt = stmt.where(Session.status == status)
         stmt = (
             stmt.order_by(last_activity.desc(), Session.created_at.desc(), Session.id.desc())
@@ -1074,6 +1164,7 @@ class SessionRunDAO:
                     last_run_status=row.run_status,
                     documents_count=int(row.documents_count),
                     last_message_at=row.last_message_at,
+                    pinned=row.pinned,
                 )
                 for row in result.all()
             ]
@@ -1086,7 +1177,9 @@ class SessionRunDAO:
         async with self._session_factory() as db:
             await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
 
-            session = await db.scalar(select(Session).where(Session.id == session_id))
+            session = await db.scalar(
+                select(Session).where(Session.id == session_id, Session.status != "deleted")
+            )
             if session is None:
                 return None
 

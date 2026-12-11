@@ -29,7 +29,7 @@ class InMemorySessionRunDAO:
         now = datetime.now(UTC)
         self.sessions.setdefault(
             session_id,
-            Session(id=session_id, status="active", created_at=now, updated_at=now),
+            Session(id=session_id, status="active", pinned=False, created_at=now, updated_at=now),
         )
         if any(
             r.session_id == session_id and r.status in ACTIVE_STATUSES for r in self.runs.values()

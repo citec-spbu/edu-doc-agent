@@ -1,5 +1,6 @@
 """Репозиторий для управления метаданными документов сессии в PostgreSQL."""
 
+from datetime import datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -8,8 +9,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import func
 
+from edu_doc_agent.dao.chat_state import (
+    SessionReadOnlyError,
+    SessionUnavailableError,
+    SubmissionConflictError,
+    SubmissionNotFoundError,
+    get_submission,
+)
+from edu_doc_agent.dao.chat_state import (
+    lock_session as lock_chat_session,
+)
 from edu_doc_agent.dao.database import async_session_maker
-from edu_doc_agent.dao.models import Document, DocumentDeletion, Run, Session
+from edu_doc_agent.dao.models import Document, DocumentDeletion, Message, Run, Session
 from edu_doc_agent.dao.repositories import ActiveRunConflictError
 
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
@@ -42,18 +53,19 @@ class DocumentDAO:
         storage_key: str,
         doc_type: str | None = None,
         derived_from: UUID | None = None,
+        message_id: UUID | None = None,
+        upload_id: UUID | None = None,
+        content_digest: str | None = None,
     ) -> Document:
-        """Сохраняет входной документ; только DocumentCreateRolledBackError разрешает компенсацию.
+        """Сохраняет документ и подтверждение загрузки в одной транзакции.
 
-        Любая другая ошибка может означать потерянное подтверждение COMMIT,
-        включая ошибку при возврате/закрытии сессии после успешной фиксации.
+        Ошибки чата/отправки и DocumentCreateRolledBackError разрешают компенсацию.
+        Любая другая ошибка может означать потерянное подтверждение COMMIT.
         """
+        linked = message_id is not None and upload_id is not None
+        if linked != (content_digest is not None) or (message_id is None) != (upload_id is None):
+            raise SubmissionConflictError("Upload requires message ID, upload ID and file digest")
         async with self._session_factory() as db:
-            stmt = (
-                pg_insert(Session)
-                .values(id=session_id, status="active")
-                .on_conflict_do_nothing(index_elements=[Session.id])
-            )
             doc = Document(
                 id=doc_id,
                 session_id=session_id,
@@ -66,10 +78,26 @@ class DocumentDAO:
                 derived_from=derived_from,
             )
             try:
-                await db.execute(stmt)
-                db.add(doc)
-                # Все INSERT и ограничения проверяются до отправки COMMIT.
-                await db.flush()
+                await lock_chat_session(db, session_id, create=not linked)
+                if message_id is not None and upload_id is not None and content_digest is not None:
+                    submission = await get_submission(db, session_id, message_id)
+                    canonical = await self._save_submission_upload(
+                        db, submission, str(upload_id), content_digest, doc
+                    )
+                    if canonical is not doc:
+                        return canonical
+                    await db.flush()
+                else:
+                    db.add(doc)
+                    await db.flush()
+            except (
+                SessionReadOnlyError,
+                SessionUnavailableError,
+                SubmissionConflictError,
+                SubmissionNotFoundError,
+            ):
+                await db.rollback()
+                raise
             except Exception as exc:
                 await db.rollback()
                 raise DocumentCreateRolledBackError("Document creation rolled back") from exc
@@ -77,6 +105,74 @@ class DocumentDAO:
             # после успешного rollback(): сервер мог уже зафиксировать INSERT.
             await db.commit()
             return doc
+
+    @staticmethod
+    async def _save_submission_upload(
+        db: AsyncSession, message: Message, upload_id: str, digest: str, doc: Document
+    ) -> Document:
+        attachments = [
+            {**entry, "items": [dict(item) for item in entry["items"]]}
+            for entry in message.attachments
+        ]
+        item = next(
+            (
+                item
+                for entry in attachments
+                for item in entry["items"]
+                if item["upload_id"] == upload_id
+            ),
+            None,
+        )
+        if item is None:
+            raise SubmissionNotFoundError(upload_id)
+        expected_filename = item["filename"].replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if doc.filename != expected_filename:
+            raise SubmissionConflictError("Upload filename conflicts with the attachment")
+        metadata = {
+            "filename": doc.filename,
+            "content_type": doc.content_type,
+            "size_bytes": doc.size_bytes,
+            "doc_type": doc.doc_type,
+            "derived_from": str(doc.derived_from) if doc.derived_from else None,
+        }
+        receipt = message.upload_receipts.get(upload_id)
+        if receipt is not None:
+            if receipt["digest"] != digest or receipt["metadata"] != metadata:
+                raise SubmissionConflictError("Upload conflicts with the confirmed request")
+            document_id = UUID(item["document_id"])
+            existing = await db.get(Document, document_id)
+            if existing is not None:
+                return existing
+            # Явное удаление документа не отменяет исторический исход загрузки.
+            return Document(
+                id=document_id,
+                session_id=message.session_id,
+                kind="input",
+                storage_key=receipt["storage_key"],
+                created_at=datetime.fromisoformat(receipt["created_at"]),
+                filename=doc.filename,
+                content_type=doc.content_type,
+                size_bytes=doc.size_bytes,
+                doc_type=doc.doc_type,
+                derived_from=doc.derived_from,
+            )
+        if message.run_id is not None:
+            raise SubmissionConflictError("Submission processing has already started")
+
+        db.add(doc)
+        await db.flush()
+        item.update(status="uploaded", document_id=str(doc.id), detail=None)
+        message.attachments = attachments
+        message.upload_receipts = {
+            **message.upload_receipts,
+            upload_id: {
+                "digest": digest,
+                "metadata": metadata,
+                "storage_key": doc.storage_key,
+                "created_at": doc.created_at.isoformat(),
+            },
+        }
+        return doc
 
     async def register_output_document(
         self,
@@ -134,11 +230,10 @@ class DocumentDAO:
 
         actual_doc_id = doc_id or uuid4()
         if lock_session:
-            session = await db.scalar(
-                select(Session.id).where(Session.id == session_id).with_for_update()
-            )
-            if session is None:
-                raise ValueError("Output document session does not exist")
+            try:
+                await lock_chat_session(db, session_id)
+            except (SessionUnavailableError, SessionReadOnlyError) as exc:
+                raise ValueError("Output document session is not active") from exc
         run = await db.scalar(
             select(Run.id)
             .where(Run.id == run_id, Run.session_id == session_id)
@@ -211,12 +306,21 @@ class DocumentDAO:
         """Возвращает доступный пакет сессии без логически удалённых документов."""
         async with self._session_factory() as db:
             stmt = (
-                select(Document)
-                .where(Document.session_id == session_id, Document.deletion_pending.is_(False))
+                select(Session.status, Document)
+                .join_from(
+                    Session,
+                    Document,
+                    (Document.session_id == Session.id) & Document.deletion_pending.is_(False),
+                    isouter=True,
+                )
+                .where(Session.id == session_id)
                 .order_by(Document.created_at.asc(), Document.id.asc())
             )
             result = await db.execute(stmt)
-            return list(result.scalars().all())
+            rows = result.all()
+            if rows and rows[0][0] == "deleted":
+                raise SessionUnavailableError(session_id)
+            return [doc for _, doc in rows if doc is not None]
 
     async def list_by_run(
         self,
@@ -236,7 +340,8 @@ class DocumentDAO:
         async with self._session_factory() as db:
             stmt = (
                 select(Document)
-                .where(*conditions)
+                .join(Session, Session.id == Document.session_id)
+                .where(*conditions, Session.status != "deleted")
                 .order_by(Document.created_at.asc(), Document.id.asc())
             )
             result = await db.execute(stmt)
@@ -245,10 +350,15 @@ class DocumentDAO:
     async def get_document(self, session_id: str, doc_id: UUID) -> Document | None:
         """Публичное чтение по паре (session_id, doc_id), без удаляемых документов."""
         async with self._session_factory() as db:
-            stmt = select(Document).where(
-                Document.id == doc_id,
-                Document.session_id == session_id,
-                Document.deletion_pending.is_(False),
+            stmt = (
+                select(Document)
+                .join(Session, Session.id == Document.session_id)
+                .where(
+                    Document.id == doc_id,
+                    Document.session_id == session_id,
+                    Document.deletion_pending.is_(False),
+                    Session.status != "deleted",
+                )
             )
             result = await db.execute(stmt)
             return result.scalar_one_or_none()
@@ -289,8 +399,9 @@ class DocumentDAO:
         Файловый I/O выполняется после завершения этой транзакции.
         """
         async with self._session_factory() as db:
-            session_stmt = select(Session.id).where(Session.id == session_id).with_for_update()
-            if (await db.execute(session_stmt)).scalar_one_or_none() is None:
+            try:
+                await lock_chat_session(db, session_id)
+            except SessionUnavailableError:
                 return None
 
             doc = await db.scalar(

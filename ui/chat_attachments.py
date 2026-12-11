@@ -1,4 +1,4 @@
-"""Inline attachment chips for transient chat submissions."""
+"""Inline attachment chips for persisted chat messages."""
 
 from collections.abc import Callable
 
@@ -6,8 +6,10 @@ import streamlit as st
 
 if __package__:
     from .archives import short_filename
+    from .models import MessageAttachment
 else:
     from archives import short_filename
+    from models import MessageAttachment
 
 
 CHIPS_CSS = """
@@ -22,6 +24,13 @@ CHIPS_CSS = """
       }
       .chip { display: inline-flex; white-space: nowrap; }
       .chip[hidden] { display: none; }
+      .chip[aria-expanded]::after {
+        content: ''; width: .4em; height: .4em; flex: none; margin-inline-start: .5em;
+        align-self: center; border: solid currentColor; border-width: 0 1px 1px 0;
+        transform: translateY(-.12em) rotate(45deg);
+      }
+      .chip[aria-expanded=true]::after { transform: translateY(.12em) rotate(225deg); }
+      .chip-member { border-style: dashed; }
       .chip-name { overflow: hidden; text-overflow: ellipsis; }
       .toggle { margin-top: 0.28rem; border-color: transparent; text-decoration: underline; }
       .chip:hover, .toggle:hover { background: rgba(128,128,128,.14); }
@@ -40,8 +49,7 @@ CHIPS_JS = """
         root.append(chips);
         parentElement.append(root);
 
-        const nodes = [];
-        for (const item of data.items) {
+        function makeChip(item) {
           const button = document.createElement('button');
           button.type = 'button';
           button.className = 'chip';
@@ -51,12 +59,39 @@ CHIPS_JS = """
           name.textContent = suffixIndex > 0 ? item.short.slice(0, suffixIndex) : item.short;
           button.append(name);
           if (suffixIndex > 0) button.append(item.short.slice(suffixIndex));
-          button.title = item.full;
+          button.title = item.hint || item.full;
+          return button;
+        }
+
+        function documentChip(item, member = false) {
+          const button = makeChip(item);
+          if (member) button.classList.add('chip-member');
           button.setAttribute('aria-label', `Открыть документы: ${item.full}`);
           button.addEventListener('click', () => setTriggerValue('open', true));
-          chips.append(button);
-          nodes.push(button);
+          return button;
         }
+
+        const groups = data.items.map(item => {
+          const members = (item.members ?? []).map(member => documentChip(member, true));
+          if (!item.members) {
+            const button = documentChip(item);
+            chips.append(button);
+            return { button, members, open: false };
+          }
+
+          const button = makeChip(item);
+          const group = { button, members, open: false };
+          button.disabled = !members.length;
+          button.setAttribute('aria-label', `Файлы архива: ${item.full}`);
+          button.setAttribute('aria-expanded', 'false');
+          button.addEventListener('click', () => {
+            group.open = !group.open;
+            button.setAttribute('aria-expanded', String(group.open));
+            update();
+          });
+          chips.append(button, ...members);
+          return group;
+        });
 
         const toggle = document.createElement('button');
         toggle.type = 'button';
@@ -70,15 +105,28 @@ CHIPS_JS = """
         let width;
 
         function update() {
-          // Reveal all chips while measuring their actual wrapped rows.
-          for (const node of nodes) node.hidden = false;
+          const nodes = [];
+          let lastOpenMember = -1;
+          for (const { button, members, open } of groups) {
+            button.hidden = false;
+            nodes.push(button);
+            for (const member of members) member.hidden = !open;
+            if (open) {
+              nodes.push(...members);
+              lastOpenMember = nodes.length - 1;
+            }
+          }
           const tops = nodes.map(node => Math.round(node.getBoundingClientRect().top));
           const secondRow = tops.find(top => top > tops[0]);
-          const firstHidden = secondRow === undefined ? -1 : tops.findIndex(top => top > secondRow);
-          toggle.hidden = firstHidden < 0;
+          const thirdRowStart = secondRow === undefined
+            ? -1 : tops.findIndex(top => top > secondRow);
+          // An explicitly opened archive stays visible, even if its members wrap past row two.
+          const firstHidden = thirdRowStart < 0
+            ? nodes.length : Math.max(thirdRowStart, lastOpenMember + 1);
+          toggle.hidden = firstHidden >= nodes.length;
           toggle.textContent = expanded ? 'Свернуть' : 'Показать все';
           toggle.setAttribute('aria-expanded', String(expanded));
-          if (!expanded && firstHidden >= 0) {
+          if (!expanded) {
             for (const node of nodes.slice(firstHidden)) node.hidden = true;
           }
         }
@@ -103,13 +151,33 @@ CHIPS_JS = """
 """
 
 
+def attachment_chips(attachments: list[MessageAttachment]) -> list[dict]:
+    items = []
+    for attachment in attachments:
+        item = {"short": short_filename(attachment.filename), "full": attachment.filename}
+        if attachment.kind == "zip":
+            item["members"] = [
+                {
+                    "short": short_filename(member.filename),
+                    "full": member.filename,
+                    "hint": f"{member.filename} — {member.detail}" if member.detail else None,
+                }
+                for member in attachment.items
+                if not (
+                    member.filename == attachment.filename
+                    and (
+                        member.status == "rejected"
+                        or "Архив заменён пользователем." in (member.detail or "")
+                    )
+                )
+            ]
+        items.append(item)
+    return items
+
+
 def render_attachment_chips(
-    filenames: tuple[str, ...], *, key: str, on_open: Callable[[], None]
+    attachments: list[MessageAttachment], *, key: str, on_open: Callable[[], None]
 ) -> None:
-    """Render filename chips and dispatch one Streamlit trigger on chip activation."""
+    """Let archive chips expand in place and file chips open the document panel."""
     component = st.components.v2.component("chat_attachment_chips", css=CHIPS_CSS, js=CHIPS_JS)
-    component(
-        data={"items": [{"short": short_filename(name), "full": name} for name in filenames]},
-        key=key,
-        on_open_change=on_open,
-    )
+    component(data={"items": attachment_chips(attachments)}, key=key, on_open_change=on_open)

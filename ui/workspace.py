@@ -1,6 +1,7 @@
 """Workspace operations keep last confirmed state on failed reads."""
 
 from collections.abc import Callable, Iterable, Sequence
+from uuid import uuid4
 
 if __package__:
     from .api_client import APIClient, APIError
@@ -206,6 +207,570 @@ def start_run(
     project.notices.clear()
     load_conversation(project, api)
     return run.run_id
+
+
+def submit_message(
+    project: Project, api: APIClient, content: str, files: Sequence[tuple[str, bytes, str]]
+) -> str | None:
+    """Save a chat message, attach uploads by stable IDs, and enqueue once complete."""
+    attachment_rows: list[dict] = []
+    prepared: dict[str, tuple[str, bytes, str]] = {}
+    for filename, data, media_type in files:
+        if filename.lower().endswith(".zip"):
+            try:
+                archive = unpack_zip(data)
+            except ArchiveError as exc:
+                items = [
+                    {
+                        "upload_id": str(uuid4()),
+                        "filename": filename,
+                        "status": "rejected",
+                        "detail": str(exc),
+                    }
+                ]
+            else:
+                items = []
+                entries = archive.entries or [
+                    (name, data, kind) for name, data, kind in archive.files
+                ]
+                for name, member, kind in entries:
+                    upload_id = str(uuid4())
+                    if member is None:
+                        items.append(
+                            {
+                                "upload_id": upload_id,
+                                "filename": name,
+                                "status": "skipped",
+                                "detail": "Неподдерживаемый формат",
+                            }
+                        )
+                    else:
+                        prepared[upload_id] = (name, member, kind or "application/octet-stream")
+                        items.append(
+                            {"upload_id": upload_id, "filename": name, "status": "unknown"}
+                        )
+            attachment_rows.append(
+                {"attachment_id": str(uuid4()), "filename": filename, "kind": "zip", "items": items}
+            )
+        else:
+            upload_id = str(uuid4())
+            prepared[upload_id] = (filename, data, media_type)
+            attachment_rows.append(
+                {
+                    "attachment_id": str(uuid4()),
+                    "filename": filename,
+                    "kind": "file",
+                    "items": [{"upload_id": upload_id, "filename": filename, "status": "unknown"}],
+                }
+            )
+    message_id = str(uuid4())
+    project.last_submitted_message_id = message_id
+    project.last_submission_outcome = None
+    project.notices.clear()
+    try:
+        created_message = api.create_message(
+            project.session_id, message_id, content, attachment_rows
+        )
+        project.record_activity(created_message.created_at)
+    except APIError as exc:
+        try:
+            snapshot = api.snapshot(project.session_id)
+        except APIError:
+            snapshot = None
+        if snapshot is None or not any(message.id == message_id for message in snapshot.messages):
+            project.pending_messages[message_id] = {
+                "content": content,
+                "attachments": attachment_rows,
+                "files": prepared,
+            }
+            project.notices = [
+                ("warning", f"Ответ на сохранение потерян. Проверьте историю перед повтором. {exc}")
+            ]
+            return None
+    project.upload_epoch += 1
+    for attachment in attachment_rows:
+        for item in attachment["items"]:
+            upload_id = item["upload_id"]
+            if upload_id not in prepared:
+                continue
+            name, data, media_type = prepared[upload_id]
+            try:
+                document = api.upload_message_document(
+                    project.session_id, message_id, upload_id, name, data, media_type
+                )
+                project.record_activity(document.created_at)
+                item["status"] = "uploaded"
+            except APIError as exc:
+                item["status"] = (
+                    "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+                )
+                item["detail"] = str(exc)
+    if attachment_rows:
+        try:
+            patch_rows = []
+            for attachment in attachment_rows:
+                remaining = [item for item in attachment["items"] if item["status"] != "uploaded"]
+                if remaining:
+                    patch_rows.append({**attachment, "items": remaining})
+            if patch_rows:
+                api.update_message_attachments(project.session_id, message_id, patch_rows)
+        except APIError:
+            pass
+    load_conversation(project, api)
+    saved = next((m for m in project.messages if m.id == message_id), None)
+    if attachment_rows and saved is None:
+        project.notices = [
+            ("warning", "Исход загрузки ещё не подтверждён. Проверьте историю перед продолжением.")
+        ]
+        return None
+    statuses = [item.status for att in (saved.attachments if saved else []) for item in att.items]
+    if any(status in {"unknown", "rejected"} for status in statuses):
+        project.last_submission_outcome = False
+        project.notices = [
+            (
+                "warning",
+                "Не все файлы подтверждены. Проверьте загрузку или добавьте недостающие файлы.",
+            )
+        ]
+        return None
+    if attachment_rows and not any(status == "uploaded" for status in statuses):
+        project.last_submission_outcome = False
+        project.notices = [("warning", "В ZIP нет загруженных документов поддерживаемого формата.")]
+        return None
+    project.last_submission_outcome = True
+    if content.strip():
+        try:
+            run = api.process(project.session_id, message_id=message_id)
+        except APIError as exc:
+            project.notices = [
+                ("error", f"Запуск не подтверждён. Сверьте историю перед повтором. {exc}")
+            ]
+            return None
+        project.run = run
+        project.run_id = run.run_id
+        load_conversation(project, api)
+        return run.run_id
+    return None
+
+
+def check_message_uploads(project: Project, api: APIClient, message_id: str) -> bool:
+    """Refresh server-confirmed upload IDs and start the saved text when complete."""
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        project.notices = [("warning", f"Историю пока не удалось сверить. {exc}")]
+        return False
+    if snapshot is None:
+        return False
+    apply_snapshot(project, snapshot)
+    message = next((item for item in project.messages if item.id == message_id), None)
+    if message is None:
+        return False
+    if not message.attachments:
+        return False
+    items = [item for attachment in message.attachments for item in attachment.items]
+    if not any(item.status == "uploaded" for item in items):
+        project.last_submission_outcome = False
+        return False
+    if any(item.status in {"unknown", "rejected"} for item in items):
+        project.last_submission_outcome = False
+        return False
+    if message.content.strip() and message.run_id is None:
+        try:
+            run = api.process(project.session_id, message_id=message_id)
+        except APIError as exc:
+            project.notices = [("error", f"Запуск не подтверждён. Сверьте историю. {exc}")]
+            return False
+        project.run = run
+        project.run_id = run.run_id
+        load_conversation(project, api)
+    project.last_submission_outcome = True
+    return True
+
+
+def retry_pending_message(project: Project, api: APIClient, message_id: str) -> bool:
+    """Retry an unconfirmed message creation with its original ID and retained payload."""
+    pending = project.pending_messages.get(message_id)
+    if pending is None:
+        return False
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError:
+        project.notices = [
+            ("warning", "Историю пока не удалось сверить. Повторите проверку позже.")
+        ]
+        return False
+    if snapshot is None:
+        return False
+    if any(message.id == message_id for message in snapshot.messages):
+        project.pending_messages.pop(message_id, None)
+        apply_snapshot(project, snapshot)
+        saved = next(message for message in project.messages if message.id == message_id)
+        for attachment in saved.attachments:
+            failed = []
+            for item in attachment.items:
+                prepared = pending["files"].get(item.upload_id)
+                if item.status == "uploaded" or prepared is None:
+                    continue
+                name, content, media_type = prepared
+                try:
+                    document = api.upload_message_document(
+                        project.session_id, message_id, item.upload_id, name, content, media_type
+                    )
+                    project.record_activity(document.created_at)
+                except APIError as exc:
+                    item.status = (
+                        "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+                    )
+                    item.detail = str(exc)
+                    failed.append(item.model_dump(mode="json"))
+            if failed:
+                try:
+                    api.update_message_attachments(
+                        project.session_id,
+                        message_id,
+                        [
+                            {
+                                "attachment_id": attachment.attachment_id,
+                                "filename": attachment.filename,
+                                "kind": attachment.kind,
+                                "items": failed,
+                            }
+                        ],
+                    )
+                except APIError:
+                    pass
+        return check_message_uploads(project, api, message_id)
+    try:
+        created_message = api.create_message(
+            project.session_id, message_id, pending["content"], pending["attachments"]
+        )
+        project.record_activity(created_message.created_at)
+    except APIError as exc:
+        project.notices = [("warning", f"Сообщение всё ещё не подтверждено. {exc}")]
+        return False
+    for attachment in pending["attachments"]:
+        for item in attachment["items"]:
+            upload = pending["files"].get(item["upload_id"])
+            if upload is None:
+                continue
+            name, content, media_type = upload
+            try:
+                document = api.upload_message_document(
+                    project.session_id, message_id, item["upload_id"], name, content, media_type
+                )
+                project.record_activity(document.created_at)
+            except APIError as exc:
+                item["status"] = (
+                    "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+                )
+                item["detail"] = str(exc)
+    try:
+        api.update_message_attachments(
+            project.session_id,
+            message_id,
+            [
+                {**row, "items": [i for i in row["items"] if i["status"] != "uploaded"]}
+                for row in pending["attachments"]
+                if any(i["status"] != "uploaded" for i in row["items"])
+            ],
+        )
+    except APIError:
+        pass
+    project.pending_messages.pop(message_id, None)
+    return check_message_uploads(project, api, message_id)
+
+
+def retry_message_upload(
+    project: Project,
+    api: APIClient,
+    message_id: str,
+    upload_id: str,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> bool:
+    """Reconcile first, then retry one missing file with its retained upload ID."""
+    project.notices.clear()
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        project.notices = [("warning", f"Историю пока не удалось сверить перед повтором. {exc}")]
+        return False
+    if snapshot is None:
+        return False
+    apply_snapshot(project, snapshot)
+    message = next((item for item in project.messages if item.id == message_id), None)
+    item = next(
+        (
+            entry
+            for attachment in (message.attachments if message else [])
+            for entry in attachment.items
+            if entry.upload_id == upload_id
+        ),
+        None,
+    )
+    if item is None or item.status == "uploaded":
+        return check_message_uploads(project, api, message_id)
+    parent = next(
+        attachment
+        for attachment in message.attachments
+        if any(entry.upload_id == upload_id for entry in attachment.items)
+    )
+    try:
+        document = api.upload_message_document(
+            project.session_id, message_id, upload_id, filename, content, content_type
+        )
+        project.record_activity(document.created_at)
+    except APIError as exc:
+        project.notices = [("warning", f"Загрузка не подтверждена. {exc}")]
+        item.status = "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+        item.detail = str(exc)
+        try:
+            api.update_message_attachments(
+                project.session_id,
+                message_id,
+                [
+                    {
+                        "attachment_id": parent.attachment_id,
+                        "filename": parent.filename,
+                        "kind": parent.kind,
+                        "items": [item.model_dump(mode="json")],
+                    }
+                ],
+            )
+        except APIError:
+            pass
+    return check_message_uploads(project, api, message_id)
+
+
+def replace_rejected_zip(
+    project: Project,
+    api: APIClient,
+    message_id: str,
+    attachment_id: str,
+    archive_name: str,
+    content: bytes,
+) -> bool:
+    """Replace a persisted corrupt-archive marker after validating a corrected ZIP."""
+    project.notices.clear()
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        project.notices = [("warning", f"Историю пока не удалось сверить. {exc}")]
+        return False
+    if snapshot is None:
+        return False
+    apply_snapshot(project, snapshot)
+    message = next((entry for entry in project.messages if entry.id == message_id), None)
+    attachment = next(
+        (
+            entry
+            for entry in (message.attachments if message else [])
+            if entry.attachment_id == attachment_id
+        ),
+        None,
+    )
+    if attachment is None:
+        return False
+    marker = next(
+        (
+            entry
+            for entry in attachment.items
+            if entry.filename == attachment.filename and entry.status == "rejected"
+        ),
+        None,
+    )
+    if marker is None:
+        return False
+    try:
+        archive = unpack_zip(content)
+    except ArchiveError as exc:
+        marker.detail = f"{marker.detail or 'Повреждённый архив.'} Повтор: {exc}"
+        try:
+            api.update_message_attachments(
+                project.session_id,
+                message_id,
+                [
+                    {
+                        "attachment_id": attachment_id,
+                        "filename": attachment.filename,
+                        "kind": "zip",
+                        "items": [marker.model_dump(mode="json")],
+                    }
+                ],
+            )
+        except APIError:
+            pass
+        return False
+    items = [
+        {
+            "upload_id": marker.upload_id,
+            "filename": marker.filename,
+            "status": "skipped",
+            "detail": (f"{marker.detail or 'Повреждённый архив.'} Архив заменён пользователем."),
+        }
+    ]
+    prepared = {}
+    entries = archive.entries or [(name, data, media) for name, data, media in archive.files]
+    for name, data, media_type in entries:
+        upload_id = str(uuid4())
+        if data is None:
+            items.append(
+                {
+                    "upload_id": upload_id,
+                    "filename": name,
+                    "status": "skipped",
+                    "detail": "Неподдерживаемый формат",
+                }
+            )
+        else:
+            items.append({"upload_id": upload_id, "filename": name, "status": "unknown"})
+            prepared[upload_id] = (name, data, media_type or "application/octet-stream")
+    row = {
+        "attachment_id": attachment_id,
+        "filename": attachment.filename,
+        "kind": "zip",
+        "items": items,
+    }
+    try:
+        api.update_message_attachments(project.session_id, message_id, [row])
+    except APIError as exc:
+        project.notices = [("error", f"Замена архива не сохранена. {exc}")]
+        return False
+    for item in items[1:]:
+        upload = prepared.get(item["upload_id"])
+        if upload is None:
+            continue
+        name, data, media_type = upload
+        try:
+            document = api.upload_message_document(
+                project.session_id, message_id, item["upload_id"], name, data, media_type
+            )
+            project.record_activity(document.created_at)
+            item["status"] = "uploaded"
+        except APIError as exc:
+            item["status"] = "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+            item["detail"] = str(exc)
+    failed = [item for item in items[1:] if item["status"] in {"unknown", "rejected"}]
+    if failed:
+        try:
+            api.update_message_attachments(
+                project.session_id,
+                message_id,
+                [{**row, "items": failed}],
+            )
+        except APIError:
+            pass
+    return check_message_uploads(project, api, message_id)
+
+
+def add_files_to_message(
+    project: Project,
+    api: APIClient,
+    message_id: str,
+    files: Sequence[tuple[str, bytes, str]],
+) -> bool:
+    """Append newly selected supported files to an existing saved user message."""
+    project.notices.clear()
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        project.notices = [("warning", f"Историю пока не удалось сверить. {exc}")]
+        return False
+    if snapshot is None:
+        return False
+    apply_snapshot(project, snapshot)
+    message = next((entry for entry in project.messages if entry.id == message_id), None)
+    if message is None:
+        return False
+    rows = []
+    prepared = {}
+    for filename, content, media_type in files:
+        if filename.lower().endswith(".zip"):
+            try:
+                archive = unpack_zip(content)
+            except ArchiveError as exc:
+                rows.append(
+                    {
+                        "attachment_id": str(uuid4()),
+                        "filename": filename,
+                        "kind": "zip",
+                        "items": [
+                            {
+                                "upload_id": str(uuid4()),
+                                "filename": filename,
+                                "status": "rejected",
+                                "detail": str(exc),
+                            }
+                        ],
+                    }
+                )
+                continue
+            items = []
+            entries = archive.entries or [
+                (name, data, media) for name, data, media in archive.files
+            ]
+            for name, data, kind in entries:
+                upload_id = str(uuid4())
+                if data is None:
+                    items.append(
+                        {
+                            "upload_id": upload_id,
+                            "filename": name,
+                            "status": "skipped",
+                            "detail": "Неподдерживаемый формат",
+                        }
+                    )
+                else:
+                    items.append({"upload_id": upload_id, "filename": name, "status": "unknown"})
+                    prepared[upload_id] = (name, data, kind or "application/octet-stream")
+            rows.append(
+                {"attachment_id": str(uuid4()), "filename": filename, "kind": "zip", "items": items}
+            )
+        else:
+            upload_id = str(uuid4())
+            prepared[upload_id] = (filename, content, media_type)
+            rows.append(
+                {
+                    "attachment_id": str(uuid4()),
+                    "filename": filename,
+                    "kind": "file",
+                    "items": [{"upload_id": upload_id, "filename": filename, "status": "unknown"}],
+                }
+            )
+    try:
+        api.update_message_attachments(project.session_id, message_id, rows)
+    except APIError as exc:
+        project.notices = [("error", f"Добавление файлов не сохранено. {exc}")]
+        return False
+    for row in rows:
+        for item in row["items"]:
+            upload = prepared.get(item["upload_id"])
+            if upload is None:
+                continue
+            name, data, kind = upload
+            try:
+                document = api.upload_message_document(
+                    project.session_id, message_id, item["upload_id"], name, data, kind
+                )
+                project.record_activity(document.created_at)
+            except APIError as exc:
+                item["status"] = (
+                    "unknown" if exc.status is None or exc.status >= 500 else "rejected"
+                )
+                item["detail"] = str(exc)
+    failed = [
+        {**row, "items": [item for item in row["items"] if item["status"] != "uploaded"]}
+        for row in rows
+        if any(item["status"] != "uploaded" for item in row["items"])
+    ]
+    if failed:
+        try:
+            api.update_message_attachments(project.session_id, message_id, failed)
+        except APIError:
+            pass
+    return check_message_uploads(project, api, message_id)
 
 
 def answer_question(project: Project, api: APIClient, answer: str) -> None:

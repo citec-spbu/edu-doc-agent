@@ -35,13 +35,15 @@ class Base(DeclarativeBase):
 class Session(Base):
     __tablename__ = "sessions"
     __table_args__ = (
-        CheckConstraint("status IN ('active', 'archived')", name="ck_sessions_status"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="ck_sessions_status"),
+        CheckConstraint("NOT pinned OR status = 'active'", name="ck_sessions_pinned_active"),
     )
     # Получаем вычисленный updated_at при flush, без неявного async I/O после commit.
     __mapper_args__ = {"eager_defaults": True}
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     status: Mapped[str] = mapped_column(String, default="active")
+    pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -133,6 +135,10 @@ class Message(Base):
     __table_args__ = (
         CheckConstraint("role IN ('user', 'assistant')", name="ck_messages_role"),
         CheckConstraint("sequence >= 0", name="ck_messages_sequence_nonnegative"),
+        CheckConstraint(
+            "run_id IS NOT NULL OR (role = 'user' AND sequence = 0)",
+            name="ck_messages_detached_user",
+        ),
         UniqueConstraint("run_id", "role", "sequence", name="uq_messages_run_role_sequence"),
         Index("ix_messages_session_created", "session_id", "created_at", "id"),
     )
@@ -142,16 +148,23 @@ class Message(Base):
     session_id: Mapped[str] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
     )
-    run_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("runs.id", ondelete="CASCADE"), nullable=True
     )
     role: Mapped[str] = mapped_column(String, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    attachments: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    submission_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    upload_receipts: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     session: Mapped["Session"] = relationship(back_populates="messages")
-    run: Mapped["Run"] = relationship(back_populates="messages")
+    run: Mapped["Run | None"] = relationship(back_populates="messages")
 
 
 class DocumentDeletion(Base):
