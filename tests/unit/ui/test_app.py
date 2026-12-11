@@ -149,11 +149,14 @@ def test_sidebar_groups_projects_and_unpins_to_original_position(http, monkeypat
     def order():
         return [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
 
+    def group_labels():
+        return [item.value for item in app.sidebar.children.values() if item.type == "caption"]
+
     expected_order = [f"select_{session_id}" for session_id in days]
     assert not app.exception
-    assert app.sidebar[0].label == "＋ Новый проект"
+    assert app.sidebar[0][0].label == "＋ Новый проект"
     assert not any(item.value == "Проекты" for item in app.sidebar.title)
-    assert [item.value for item in app.sidebar.caption] == [
+    assert group_labels() == [
         "Сегодня",
         "Вчера",
         "За последнюю неделю",
@@ -165,14 +168,14 @@ def test_sidebar_groups_projects_and_unpins_to_original_position(http, monkeypat
 
     app.sidebar.button(key="pin_old").click().run()
     assert app.session_state["selected_session"] == "current"
-    assert app.sidebar.caption[0].value == "Закреплённые"
+    assert group_labels()[0] == "Закреплённые"
     assert order() == ["select_old", *[key for key in expected_order if key != "select_old"]]
     assert app.sidebar.button(key="pin_old").label == "Открепить проект"
 
     app.sidebar.button(key="pin_old").click().run()
     assert app.session_state["selected_session"] == "current"
     assert app.sidebar.button(key="pin_old").label == "Закрепить проект"
-    assert "Закреплённые" not in [item.value for item in app.sidebar.caption]
+    assert "Закреплённые" not in group_labels()
     assert order() == expected_order
 
 
@@ -325,15 +328,23 @@ def test_new_project_moves_to_top_by_server_created_at(http):
         "updated_at": old,
         "last_message_at": old,
     }
-    handler.snapshot = lambda request: {
-        "messages": [{**MESSAGE, "session_id": "older", "created_at": old}]
-    }
+    handler.snapshot = lambda request: (
+        {"messages": [{**MESSAGE, "session_id": "older", "created_at": old}]}
+        if request.url.path.endswith("/older")
+        else {}
+    )
     app = AppTest.from_file(APP_FILE).run()
+    app.session_state["create_project_open"] = True
     text_input(app, "Название ОП").set_value("Новый проект")
     button(app, "Создать").click().run()
     assert not app.exception
+    selected = app.session_state["selected_session"]
+    assert selected != "older"
+    assert app.query_params["session_id"] == selected
+    assert not app.sidebar.expander[0].proto.expanded
+    assert not app.chat_message
     order = [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
-    assert order[0] == f"select_{app.session_state['selected_session']}"
+    assert order[0] == f"select_{selected}"
 
 
 def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, monkeypatch):
@@ -474,6 +485,7 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     handler, requests = http
     uploaded = []
     submissions = []
+    message = "Проверь документы"
 
     def chat_input(*args, **kwargs):
         return submissions.pop(0) if submissions else None
@@ -495,9 +507,14 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     handler.side_effect = respond
     app = app_with_project()
     assert not uploaded
+    handler.snapshot = {
+        "messages": [{**MESSAGE, "content": message}],
+        "documents": [DOC],
+        "last_run": {**RUN, "status": "completed"},
+    }
     submissions.append(
         SimpleNamespace(
-            text="Проверь документы",
+            text=message,
             files=[
                 SimpleNamespace(
                     name="a.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-a").getvalue
@@ -513,6 +530,8 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     )
     app.run()
     assert not app.exception
+    assert len(app.chat_message) == 1
+    assert app.chat_message[0].markdown[0].value == message
     assert len(uploaded) == 3
     assert b"%PDF-a" in uploaded[0] and b"%PDF-b" in uploaded[1]
     assert any("Загружено: 2; не подтверждено: 1" in item.value for item in app.caption)
@@ -525,7 +544,7 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     assert len(uploaded) == 3
     processes = [request for request in requests if request.url.path.endswith("/process")]
     assert len(processes) == 1  # текст — запрос после загрузки файлов
-    assert json.loads(processes[0].content)["message"] == "Проверь документы"
+    assert json.loads(processes[0].content)["message"] == message
 
 
 def test_workspaces_survive_new_streamlit_session_and_root_url(http):
@@ -649,10 +668,12 @@ def test_text_is_sent_and_dialog_comes_from_server(http):
 def test_new_project_requires_name_and_keeps_existing_workspaces(http):
     app = app_with_project()
     first = app.session_state["selected_session"]
+    app.session_state["create_project_open"] = True
     text_input(app, "Название ОП").set_value("   ")
     button(app, "Создать").click().run()
     assert len(app.session_state["projects"]) == 1
     assert app.session_state["selected_session"] == first
+    assert app.sidebar.expander[0].proto.expanded
     assert any("Введите название" in warning.value for warning in app.warning)
 
 
@@ -1340,11 +1361,11 @@ def test_chat_timestamps_use_browser_timezone_and_separate_local_days(http, monk
     assert [
         item.value
         for item in app.markdown
-        if "text-align:center" in item.value or "Запись " in item.value
+        if "chat-day-marker" in item.value or "Запись " in item.value
     ] == [
-        '<div style="text-align:center">27.11.2026</div>',
+        '<div class="chat-day-marker">27.11.2026</div>',
         "Запись 0",
-        '<div style="text-align:center">28.11.2026</div>',
+        '<div class="chat-day-marker">28.11.2026</div>',
         "Запись 1",
         "Запись 2",
     ]

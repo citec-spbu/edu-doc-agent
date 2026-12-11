@@ -10,6 +10,7 @@ import streamlit as st
 if __package__:
     from .api_client import APIClient, APIError
     from .archives import pack_documents, selected_download, short_filename
+    from .chat_attachments import render_attachment_chips
     from .models import Document, Project, RunStatus, UploadReport, UserSubmission
     from .workspace import (
         UNKNOWN_UPLOAD,
@@ -27,6 +28,7 @@ if __package__:
 else:
     from api_client import APIClient, APIError
     from archives import pack_documents, selected_download, short_filename
+    from chat_attachments import render_attachment_chips
     from models import Document, Project, RunStatus, UploadReport, UserSubmission
     from workspace import (
         UNKNOWN_UPLOAD,
@@ -90,37 +92,73 @@ PIN_STORAGE = st.components.v2.component(
     """,
 )
 
-DRAWER_OUTSIDE_CLICK = st.components.v2.component(
-    "attachments_drawer_outside_click",
+DRAWER_ESCAPE = st.components.v2.component(
+    "attachments_drawer_escape",
     js="""
-    export default function(component) {
-      const { setTriggerValue, parentElement } = component;
-      const host = parentElement.host || parentElement;
-      const onClick = (event) => {
-        const target = event.target instanceof Element ? event.target : null;
-        if (!target) return;
-        if (target.closest([
-          '.st-key-attachments_panel', '.st-key-attachments_menu',
-          '[data-testid="stDialog"]', '[role="dialog"]',
-          '[data-testid="stToast"]', '[data-testid="stNotification"]', '[role="alert"]',
-          '[data-testid="stChatMessage"]', '[data-testid="stChatInput"]',
-          'p', 'h1', 'h2', 'h3', 'h4', 'li', 'blockquote', '[data-testid="stMarkdownContainer"]',
-          'button', 'a', 'input', 'textarea', 'select', 'label', 'summary',
-          '[role="button"]', '[role="menuitem"]', '[role="tab"]',
-          '[contenteditable="true"]', '[data-baseweb]'
-        ].join(','))) return;
-        // Only dismiss on empty app backgrounds; preserve clicks on visible text and widgets.
-        if (!target.closest('.stApp, body')) return;
+    export default function({ setTriggerValue }) {
+      function onKeyDown(event) {
+        if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return;
+        // Let the frontmost dialog or menu handle Escape first.
+        if (document.querySelector('[role="dialog"], [role="menu"], [role="listbox"]')) return;
+        event.preventDefault();
         setTriggerValue('dismiss', true);
-      };
-      if (host.__eduDrawerOutsideClick) {
-        document.removeEventListener('click', host.__eduDrawerOutsideClick, true);
       }
-      host.__eduDrawerOutsideClick = onClick;
-      document.addEventListener('click', onClick, true);
+      document.addEventListener('keydown', onKeyDown, true);
+      return () => document.removeEventListener('keydown', onKeyDown, true);
+    }
+    """,
+)
+
+CHAT_SCROLL_DATE = st.components.v2.component(
+    "chat_scroll_date",
+    js="""
+    export default function({ parentElement }) {
+      const host = parentElement.host || parentElement;
+      const viewport = host.closest('[class*="st-key-chat_viewport_"]');
+      if (!viewport) return;
+
+      const badge = document.createElement('div');
+      badge.className = 'chat-scroll-date';
+      badge.hidden = true;
+      badge.setAttribute('aria-hidden', 'true');
+      viewport.parentElement.append(badge);
+
+      let frame = 0;
+      let hideTimer;
+      let lastScrollTop = viewport.scrollTop;
+
+      function showDate() {
+        frame = 0;
+        const bounds = viewport.getBoundingClientRect();
+        const header = document.querySelector('[data-testid="stHeader"]');
+        const top = Math.max(bounds.top, header?.getBoundingClientRect().bottom ?? 0);
+        let currentDay;
+        for (const marker of viewport.querySelectorAll('.chat-day-marker')) {
+          if (currentDay && marker.getBoundingClientRect().top > top + 8) break;
+          currentDay = marker;
+        }
+        if (!currentDay || top + 8 >= bounds.bottom) return;
+
+        badge.textContent = currentDay.textContent;
+        badge.style.top = `${top + 8}px`;
+        badge.style.left = `${bounds.left + bounds.width / 2}px`;
+        badge.hidden = false;
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => { badge.hidden = true; }, 900);
+      }
+
+      function onScroll() {
+        if (viewport.scrollTop === lastScrollTop) return;
+        lastScrollTop = viewport.scrollTop;
+        if (!frame) frame = requestAnimationFrame(showDate);
+      }
+
+      viewport.addEventListener('scroll', onScroll, { passive: true });
       return () => {
-        document.removeEventListener('click', onClick, true);
-        if (host.__eduDrawerOutsideClick === onClick) delete host.__eduDrawerOutsideClick;
+        viewport.removeEventListener('scroll', onScroll);
+        cancelAnimationFrame(frame);
+        clearTimeout(hideTimer);
+        badge.remove();
       };
     }
     """,
@@ -147,7 +185,7 @@ def _show_date(local_moment: datetime, previous_date: date | None) -> date:
     current_date = local_moment.date()
     if current_date != previous_date:
         st.markdown(
-            f'<div style="text-align:center">{current_date:%d.%m.%Y}</div>',
+            f'<div class="chat-day-marker">{current_date:%d.%m.%Y}</div>',
             unsafe_allow_html=True,
         )
     return current_date
@@ -607,12 +645,19 @@ def edit_project(session_id: str) -> None:
             st.warning("Введите название проекта.")
 
 
+if st.session_state.pop("close_create_project", False):
+    st.session_state.create_project_open = False
+
 with st.sidebar:
-    with st.expander("＋ Новый проект"):
+    with (
+        st.container(key="new_project"),
+        st.expander("＋ Новый проект", key="create_project_open", on_change="rerun"),
+    ):
         with st.form("create-project", clear_on_submit=True):
             name = st.text_input(
                 "Название ОП", placeholder="Например, Математика 2026", max_chars=255
             )
+            st.caption("Нажмите Enter, чтобы отправить форму.")
             description = st.text_area("Описание", height=80)
             submitted = st.form_submit_button("Создать", type="primary", use_container_width=True)
         if submitted:
@@ -628,6 +673,7 @@ with st.sidebar:
                     new_project = Project.from_session(created)
                     projects[new_project.session_id] = new_project
                     select(new_project)
+                    st.session_state.close_create_project = True
                     st.rerun()
             else:
                 st.warning("Введите название проекта.")
@@ -727,10 +773,7 @@ if not st.session_state.attachments_open:
 if st.session_state.attachments_open:
     with st.container(key="attachments_panel"):
         render_documents()
-    DRAWER_OUTSIDE_CLICK(
-        key="attachments_drawer_outside_click",
-        on_dismiss_change=close_attachments,
-    )
+        DRAWER_ESCAPE(key="attachments_drawer_escape", on_dismiss_change=close_attachments)
 
 
 def render_upload_report(report: UploadReport) -> None:
@@ -749,6 +792,24 @@ def render_upload_report(report: UploadReport) -> None:
         st.warning(UNKNOWN_UPLOAD)
     for level, message in report.notices:
         getattr(st, level)(message)
+
+
+def render_user_message(
+    text: str, local_moment: datetime, upload: UserSubmission | None = None
+) -> None:
+    with st.chat_message("user"):
+        if upload and upload.filenames:
+            render_attachment_chips(
+                upload.filenames, key=f"chat_attachments_{upload.id}", on_open=open_attachments
+            )
+        if text:
+            st.markdown(text)
+        st.caption(local_moment.strftime("%H:%M"))
+    if upload and upload.upload_report is not None:
+        render_upload_report(upload.upload_report)
+    elif upload:
+        for level, message in upload.notices:
+            getattr(st, level)(message)
 
 
 # Вид запроса система определяет по тексту.
@@ -784,9 +845,10 @@ def render_files(documents: list[Document]) -> None:
             )
 
 
-def send(message: str) -> None:
-    start_run(project, api, message)
+def send(message: str) -> str | None:
+    run_id = start_run(project, api, message)
     sync_url(project)
+    return run_id
 
 
 def render_empty_state() -> None:
@@ -878,11 +940,18 @@ with (
     st.container(key="conversation"),
 ):
     timezone = _browser_timezone()
+    initial_message_runs = {
+        m.run_id for m in project.messages if m.role == "user" and m.sequence == 0
+    }
+    attachments_by_run = {
+        entry.run_id: entry for entry in project.submissions if entry.run_id in initial_message_runs
+    }
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
     timeline += [
         (_aware(entry.created_at), 1, entry)
         for entry in project.submissions
-        if entry.filenames or entry.upload_report is not None or entry.notices
+        if entry.run_id not in attachments_by_run
+        and (entry.filenames or entry.upload_report is not None or entry.notices)
     ]
     timeline.sort(key=lambda item: (item[0], item[1]))
     last_assistant_message_ids = {m.run_id: m.id for m in project.messages if m.role == "assistant"}
@@ -898,22 +967,11 @@ with (
         local_moment = timestamp.astimezone(timezone)
         previous_date = _show_date(local_moment, previous_date)
         if isinstance(entry, UserSubmission):
-            with st.chat_message("user"):
-                if len(entry.filenames) == 1:
-                    st.text(f"📎 {entry.filenames[0]}")
-                elif entry.filenames:
-                    st.caption(f"Прикреплено файлов: {len(entry.filenames)}")
-                st.caption(local_moment.strftime("%H:%M"))
-            if entry.upload_report is not None:
-                render_upload_report(entry.upload_report)
-            elif entry.notices:
-                for level, message in entry.notices:
-                    getattr(st, level)(message)
+            render_user_message(entry.text, local_moment, entry)
             continue
         if entry.role == "user":
-            with st.chat_message("user"):
-                st.markdown(entry.content)
-                st.caption(local_moment.strftime("%H:%M"))
+            upload = attachments_by_run.get(entry.run_id) if entry.sequence == 0 else None
+            render_user_message(entry.content, local_moment, upload)
             if (
                 entry.run_id not in last_assistant_message_ids
                 and unanswered.get(entry.run_id) == entry.id
@@ -939,6 +997,8 @@ with (
         for level, message in project.notices:
             getattr(st, level)(message)
     st.markdown('<span class="chat-history-end" hidden></span>', unsafe_allow_html=True)
+    if previous_date is not None or project.run is not None:
+        CHAT_SCROLL_DATE(key=f"chat_scroll_date_{project.session_id}")
 
 waiting = project.run is not None and project.run.status == RunStatus.WAITING_FOR_INPUT
 busy = project.run is not None and project.run.status in BUSY
@@ -971,6 +1031,7 @@ if submission is not None:
         ]
         project.upload_epoch += 1
         st.rerun()
+    upload = None
     if files:
         upload_files(
             project,
@@ -980,14 +1041,13 @@ if submission is not None:
                 for file in files
             ),
         )
-        project.submissions.append(
-            UserSubmission(
-                text="",
-                filenames=tuple(file.name for file in files),
-                notices=tuple(project.notices),
-                upload_report=project.last_upload,
-            )
+        upload = UserSubmission(
+            text=text,
+            filenames=tuple(file.name for file in files),
+            notices=tuple(project.notices),
+            upload_report=project.last_upload,
         )
+        project.submissions.append(upload)
         project.notices.clear()
     else:
         project.notices.clear()
@@ -995,5 +1055,7 @@ if submission is not None:
     if text and waiting:
         answer_question(project, api, text)
     elif text:
-        send(text)
+        run_id = send(text)
+        if upload:
+            upload.run_id = run_id
     st.rerun()

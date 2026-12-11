@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -131,6 +132,8 @@ class UserSubmission:
     notices: tuple[tuple[str, str], ...] = ()
     upload_report: UploadReport | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    id: str = field(default_factory=lambda: uuid4().hex)
+    run_id: str | None = None
 
 
 @dataclass

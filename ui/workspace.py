@@ -186,10 +186,12 @@ def delete_documents(
     return report
 
 
-def start_run(project: Project, api: APIClient, message: str, action: str | None = None) -> None:
-    """Новый запрос пользователя; `action` — вид запроса, None — определяет система."""
+def start_run(
+    project: Project, api: APIClient, message: str, action: str | None = None
+) -> str | None:
+    """Отправляет запрос и возвращает ID запуска, подтверждённого ответом на POST."""
     if project.active:
-        return
+        return None
     try:
         run = api.process(project.session_id, message, action)
     except APIError as exc:
@@ -198,11 +200,12 @@ def start_run(project: Project, api: APIClient, message: str, action: str | None
         load_conversation(project, api)
         if project.run is not None and (project.active or project.run_id != previous_run_id):
             project.notices = [("warning", f"{exc} Показан запуск, сохранённый в сессии.")]
-    else:
-        project.run = run
-        project.run_id = run.run_id
-        project.notices.clear()
-        load_conversation(project, api)
+        return None
+    project.run = run
+    project.run_id = run.run_id
+    project.notices.clear()
+    load_conversation(project, api)
+    return run.run_id
 
 
 def answer_question(project: Project, api: APIClient, answer: str) -> None:

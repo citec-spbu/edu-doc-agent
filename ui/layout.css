@@ -3,6 +3,31 @@
     padding-top: 3rem;
     padding-bottom: 7rem;
 }
+.st-key-create-project [data-testid="InputInstructions"] {
+    visibility: hidden;
+}
+[data-testid="stSidebarContent"] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+[data-testid="stSidebarHeader"] {
+    flex: none;
+}
+[data-testid="stSidebarUserContent"] {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+[data-testid="stSidebarUserContent"] [data-testid="stLayoutWrapper"]:has(> .st-key-new_project) {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--st-sidebar-background-color, var(--st-secondary-background-color, light-dark(#f0f2f6, #262730)));
+}
+[data-testid="stHeaderActionElements"] a[aria-label="Link to heading"],
+.st-key-attachments_drawer_escape,
+[class*="st-key-chat_scroll_date_"],
 .st-key-conversation > [data-testid="stElementContainer"]:has(.chat-history-end) {
     display: none;
 }
@@ -34,6 +59,22 @@
     max-width: 860px;
     margin-inline: auto;
     padding-top: 2rem;
+}
+.chat-day-marker {
+    text-align: center;
+}
+.chat-scroll-date {
+    position: fixed;
+    z-index: 999989;
+    transform: translateX(-50%);
+    pointer-events: none;
+    padding: 0.2rem 0.75rem;
+    border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+    border-radius: 999px;
+    background: var(--st-background-color, light-dark(#ffffff, #262730));
+    color: inherit;
+    font-size: 0.8rem;
+    box-shadow: 0 2px 8px #0002;
 }
 @media screen {
     /* Give the conversation its own scrollport, above Streamlit's pinned composer. */
@@ -82,6 +123,9 @@
     }
 }
 @media print {
+    .chat-scroll-date {
+        display: none;
+    }
     [data-testid="stLayoutWrapper"]:has(> [class*="st-key-chat_viewport_"]),
     [class*="st-key-chat_viewport_"] {
         height: auto;
