@@ -1,14 +1,23 @@
+import asyncio
 import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import unquote
 
 import httpx
 import pytest
 import streamlit as st
+from starlette.applications import Starlette
+from streamlit.proto.BackMsg_pb2 import BackendOperationRequest
+from streamlit.runtime.backend_operation_handler import DeferredFileHandler
+from streamlit.runtime.media_file_manager import MediaFileManager
+from streamlit.runtime.memory_media_file_storage import MemoryMediaFileStorage
 from streamlit.testing.v1 import AppTest
+from streamlit.testing.v1 import app_test as streamlit_app_test
+from streamlit.web.server.starlette.starlette_routes import create_media_routes
 
 from ui.models import Message, Run
 
@@ -28,20 +37,20 @@ def send_text(app, value):
     composer_text(app).set_value(value).run()
 
 
-def _refresh_component(app, monkeypatch, key_prefix):
-    """Deliver one browser refresh trigger for a specific component in AppTest."""
+def refresh_workspace(app, monkeypatch):
+    """Deliver one browser refresh tick in AppTest."""
     register_component = st.components.v2.component
     triggered = False
 
     def component(name, **kwargs):
         mount = register_component(name, **kwargs)
-        if name != "chat_refresh":
+        if name != "workspace_refresh":
             return mount
 
         def refresh(**options):
             nonlocal triggered
             state = mount(**options)
-            if not triggered and options["key"].startswith(key_prefix):
+            if not triggered:
                 triggered = True
                 return {"refresh": True}
             return state
@@ -52,14 +61,6 @@ def _refresh_component(app, monkeypatch, key_prefix):
         patch.setattr(st.components.v2, "component", component)
         app.run()
     assert triggered
-
-
-def refresh_chat(app, monkeypatch):
-    _refresh_component(app, monkeypatch, "chat_refresh_")
-
-
-def refresh_sidebar(app, monkeypatch):
-    _refresh_component(app, monkeypatch, "sidebar_refresh")
 
 
 @pytest.fixture
@@ -186,7 +187,7 @@ def test_start_poll_and_rerun_never_posts_again(http, monkeypatch):
     assert app.button(key=f"send_{app.session_state['selected_session']}").disabled  # ждём ответа
     assert app.query_params["run_id"] == "run-1"
     handler.snapshot = {"last_run": {**RUN, "status": "completed"}}
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     app.run()
     assert not app.exception
     assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
@@ -197,9 +198,10 @@ def test_start_poll_and_rerun_never_posts_again(http, monkeypatch):
         "message_id": json.loads(posts[0].content)["message_id"]
     }
     handler.session_requests.clear()
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert [(r.method, r.url.path) for r in handler.session_requests] == [
-        ("GET", f"{SESSIONS}/{app.session_state['selected_session']}")
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/{app.session_state['selected_session']}"),
     ]
 
 
@@ -219,7 +221,7 @@ def test_idle_chat_refresh_observes_remote_message_documents_and_run(http, monke
         "messages": [MESSAGE],
         "documents": [DOC],
     }
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
 
     assert not app.exception
     assert app.chat_message[0].markdown[0].value == MESSAGE["content"]
@@ -229,14 +231,22 @@ def test_idle_chat_refresh_observes_remote_message_documents_and_run(http, monke
     assert app.button(key="send_session").disabled
     assert not requests
     assert [(r.method, r.url.path) for r in handler.session_requests] == [
-        ("GET", f"{SESSIONS}/session")
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/session"),
     ]
 
-    handler.snapshot["active_run"] = SNAPSHOT["active_run"]
-    refresh_chat(app, monkeypatch)
+    handler.sessions["other"].update(title="Переименованный проект")
+    question = {**MESSAGE, "id": "question", "role": "assistant", "content": QUESTION["question"]}
+    handler.snapshot.update(active_run=SNAPSHOT["active_run"], messages=[MESSAGE, question])
+    refresh_workspace(app, monkeypatch)
     assert not app.exception
-    assert app.chat_message[-1].markdown[0].value == QUESTION["question"]
-    assert app.button(key="option_q-1_0").label == QUESTION["options"][0]
+    assert app.sidebar.button(key="select_other").label == "Переименованный проект"
+    assert [item.markdown[0].value for item in app.chat_message] == [
+        MESSAGE["content"],
+        question["content"],
+    ]
+    assert app.chat_message[-1].button(key="option_q-1_0").label == QUESTION["options"][0]
+    assert not composer_text(app).proto.disabled
     assert not requests
     assert all(r.method == "GET" for r in handler.session_requests)
 
@@ -254,7 +264,7 @@ def test_sidebar_refresh_adds_remote_chat_to_initially_empty_session(http, monke
         "created_at": "2026-12-12T10:00:00Z",
         "updated_at": "2026-12-12T10:00:00Z",
     }
-    refresh_sidebar(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
 
     assert not app.exception
     assert app.session_state["selected_session"] is None
@@ -279,7 +289,7 @@ def test_sidebar_refresh_reconciles_metadata_without_replacing_selected_draft(ht
         updated_at="2026-12-12T11:00:00Z",
     )
 
-    refresh_sidebar(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
 
     assert not app.exception
     assert app.session_state["projects"][session_id] is project
@@ -291,8 +301,10 @@ def test_sidebar_refresh_reconciles_metadata_without_replacing_selected_draft(ht
     assert app.query_params["session_id"] == selected_url
     assert app.sidebar.button(key=f"pin_{session_id}").label == "Открепить чат"
     assert all(request.method == "GET" for request in requests)
-    assert handler.session_requests[-1].method == "GET"
-    assert handler.session_requests[-1].url.path == SESSIONS
+    assert [(r.method, r.url.path) for r in handler.session_requests[-2:]] == [
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/{session_id}"),
+    ]
 
 
 def test_sidebar_refresh_failure_preserves_last_known_sidebar(http, monkeypatch):
@@ -302,7 +314,7 @@ def test_sidebar_refresh_failure_preserves_last_known_sidebar(http, monkeypatch)
     project = app.session_state["projects"][session_id]
     handler.session_error["GET", SESSIONS] = httpx.Response(503)
 
-    refresh_sidebar(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
 
     assert not app.exception
     assert app.session_state["projects"][session_id] is project
@@ -316,8 +328,12 @@ def test_refresh_removes_answered_question_actions_and_keeps_history(http, monke
     question = {**MESSAGE, "id": "question", "role": "assistant", "content": QUESTION["question"]}
     reply = {**MESSAGE, "id": "reply", "sequence": 1, "content": QUESTION["options"][0]}
     handler.snapshot = {**SNAPSHOT, "messages": [MESSAGE, question]}
-    app = AppTest.from_file(APP_FILE).run()
-    assert app.button(key="option_q-1_0")
+    app = AppTest.from_file(APP_FILE, default_timeout=10).run()
+    assert [item.markdown[0].value for item in app.chat_message] == [
+        MESSAGE["content"],
+        question["content"],
+    ]
+    assert app.chat_message[1].button(key="option_q-1_0")
     assert composer_text(app).proto.placeholder.startswith("Ответьте на вопрос")
 
     handler.snapshot = {
@@ -325,7 +341,7 @@ def test_refresh_removes_answered_question_actions_and_keeps_history(http, monke
         "active_run": {**RUN, "status": "running"},
         "messages": [MESSAGE, question, reply],
     }
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert not app.exception
     assert not any((item.key or "").startswith("option_q-1_") for item in app.button)
     assert [item.markdown[0].value for item in app.chat_message[:3]] == [
@@ -336,7 +352,7 @@ def test_refresh_removes_answered_question_actions_and_keeps_history(http, monke
     assert composer_text(app).proto.disabled
 
     handler.snapshot.update(active_run=None, last_run={**RUN, "status": "cancelled"})
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert not app.exception
     assert any(item.value == "Запрос остановлен." for item in app.caption)
     assert not app.button(key="send_session").disabled
@@ -363,7 +379,7 @@ def test_refresh_preserves_local_draft_and_widget_identity(http, monkeypatch):
             "last_run": None if run else {**RUN, "status": "completed"},
             "messages": [MESSAGE],
         }
-        refresh_chat(app, monkeypatch)
+        refresh_workspace(app, monkeypatch)
         assert not app.exception
         assert composer_text(app).proto.id == composer_id
         assert not composer_text(app).proto.set_value
@@ -446,6 +462,29 @@ def test_sidebar_reads_server_pins_in_a_new_session_and_updates_them(http):
     pin = reopened.sidebar.button(key="pin_saved")
     assert pin.label == "Закрепить чат"
     assert not pin.proto.help and pin.proto.wrap
+
+
+def test_pin_failure_shows_safe_error_and_preserves_pin_state(http):
+    handler, _ = http
+    handler.sessions["saved"] = {
+        "session_id": "saved",
+        "title": "Сохранённый проект",
+        "pinned": False,
+    }
+    handler.session_error["PATCH", f"{SESSIONS}/saved"] = httpx.Response(
+        503, json={"detail": "synthetic upstream failure"}
+    )
+    app = AppTest.from_file(APP_FILE).run()
+
+    app.sidebar.button(key="pin_saved").click().run()
+
+    assert not app.exception
+    assert app.session_state["projects"]["saved"].pinned is False
+    assert app.sidebar.button(key="pin_saved").label == "Закрепить чат"
+    assert [error.value for error in app.sidebar.error] == [
+        "Не удалось изменить закрепление чата. Попробуйте ещё раз."
+    ]
+    assert "synthetic upstream failure" not in " ".join(error.value for error in app.sidebar.error)
 
 
 def test_url_restore_and_workspace_switch(http):
@@ -741,7 +780,7 @@ def test_fresh_tab_can_start_saved_message_after_active_run_finishes(http, monke
     assert not any(item.key == "retry_start_files-only" for item in fresh.button)
 
     other_run["status"] = "completed"
-    refresh_chat(fresh, monkeypatch)
+    refresh_workspace(fresh, monkeypatch)
     assert not fresh.button(key=retry_key).disabled
     fresh.button(key=retry_key).click().run()
     assert not fresh.exception
@@ -807,7 +846,7 @@ def test_poll_error_keeps_running_state_and_recovers(http, monkeypatch):
     app.query_params.update(session_id="session", run_id="run-1")
     app.run()
     handler.session_error["GET", f"{SESSIONS}/session"] = httpx.Response(503, text="private URL")
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert not app.exception
     assert app.button(key="send_session").disabled
     project = app.session_state["projects"]["session"]
@@ -819,7 +858,7 @@ def test_poll_error_keeps_running_state_and_recovers(http, monkeypatch):
 
     handler.session_error.clear()
     handler.snapshot.update(active_run=None, last_run={**RUN, "status": "completed"})
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert not app.exception and not app.error
     assert project.run.status == "completed"
     assert any(item.value == "Запрос завершён." for item in app.caption)
@@ -981,6 +1020,24 @@ def test_archive_lists_chats_by_recency_and_restores_to_the_active_list(http, mo
     assert reopened.sidebar.button(key="select_recent")
     archive = next(item for item in reopened.sidebar.expander if item.label == "Архив")
     assert [item.key for item in archive.button] == ["select_old"]
+
+
+def test_archived_empty_chat_disables_quick_actions_without_posting(http):
+    handler, requests = http
+    handler.sessions["archived-empty"] = {
+        "session_id": "archived-empty",
+        "status": "archived",
+        "title": "Пустой архивный чат",
+    }
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "archived-empty"
+    app.run()
+
+    assert not app.exception
+    quick_action = button(app, "Что умеет система")
+    assert quick_action.proto.disabled
+    assert not any(request.url.path.endswith("/process") for request in requests)
+    assert all(request.method == "GET" for request in requests)
 
 
 def test_restore_route_404_keeps_existing_chat_in_the_archive(http, monkeypatch):
@@ -1255,7 +1312,14 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
         session_id = request.url.path.rsplit("/", 1)[-1]
         if session_id != first["id"]:
             return None
-        return {**SNAPSHOT, "session_id": session_id, "messages": [MESSAGE]}
+        question = {
+            **MESSAGE,
+            "id": "m-2",
+            "role": "assistant",
+            "content": QUESTION["question"],
+            "created_at": "2026-11-28T10:02:00Z",
+        }
+        return {**SNAPSHOT, "session_id": session_id, "messages": [MESSAGE, question]}
 
     handler.snapshot = snapshot
     app = AppTest.from_file(APP_FILE).run()
@@ -1267,8 +1331,9 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
     app.run()
     assert [message.name for message in app.chat_message] == ["user", "assistant"]
     assert app.chat_message[1].markdown[0].value == QUESTION["question"]
+    assert app.chat_message[1].button(key="cancel_run-1")
     assert composer_text(app).proto.placeholder.startswith("Ответьте на вопрос")
-    button(app, "Применить").click().run()
+    app.chat_message[1].button(key="option_q-1_0").click().run()
     assert not app.exception
     reply = next(request for request in requests if request.url.path.endswith("/reply"))
     assert json.loads(reply.content) == {"question_id": "q-1", "answer": "Применить"}
@@ -1278,10 +1343,22 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
     assert any("Чем помочь" in item.value for item in app.markdown)
 
 
-def test_protocol_is_shown_once_under_the_final_reply_after_clarification(http):
+def test_history_files_download_on_demand_under_the_final_reply(http, monkeypatch):
     handler, requests = http
+    monkeypatch.setenv("API_URL", "http://api:8000")
+    media_storage = MemoryMediaFileStorage("/media")
+    media_manager = MediaFileManager(media_storage)
+    monkeypatch.setattr(streamlit_app_test, "MediaFileManager", lambda storage: media_manager)
+
     handler.sessions["session"] = {"session_id": "session"}
-    protocol = {**DOC, "filename": "Протокол.docx", "kind": "check_protocol", "run_id": "run-1"}
+    protocol = {
+        **DOC,
+        "filename": "Протокол.docx",
+        "kind": "check_protocol",
+        "run_id": "run-1",
+        "content_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    corrected = {**protocol, "id": "doc-2", "filename": "РПД.docx", "kind": "corrected_document"}
     question = {**MESSAGE, "id": "m-2", "role": "assistant", "content": QUESTION["question"]}
     answer = {**MESSAGE, "id": "m-3", "sequence": 1, "content": "Применить"}
     reply = {**question, "id": "m-4", "sequence": 1, "content": "Проверка завершена."}
@@ -1290,21 +1367,52 @@ def test_protocol_is_shown_once_under_the_final_reply_after_clarification(http):
         "active_run": None,
         "last_run": {**RUN, "status": "completed"},
         "messages": [MESSAGE, question, answer, reply],
-        "documents": [protocol],
+        "documents": [protocol, corrected],
     }
-    handler.return_value = httpx.Response(200, content=b"synthetic protocol")
+    contents = {"doc-1": b"synthetic protocol", "doc-2": b"synthetic correction"}
+    handler.side_effect = lambda request: httpx.Response(
+        200, content=contents[request.url.path.rsplit("/", 1)[-1]]
+    )
 
-    app = AppTest.from_file(APP_FILE).run()
+    app = AppTest.from_file(APP_FILE, default_timeout=10).run()
 
     assert not app.exception
-    assert not app.chat_message[1].get("download_button")
+    assert not app.session_state["attachments_open"]
+    assert not requests
     assert app.chat_message[3].markdown[0].value == reply["content"]
     downloads = app.chat_message[3].get("download_button")
-    assert len(downloads) == 1 and not downloads[0].proto.disabled
-    assert [request.url.path for request in requests] == [
-        "/api/v1/sessions/session/documents/doc-1"
+    assert len(downloads) == len(app.get("download_button")) == 2
+    assert [download.key for download in downloads] == [
+        "output_session_doc-1",
+        "output_session_doc-2",
     ]
     assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
+
+    # AppTest cannot click a download button. Send the same backend operation as the browser.
+    download_handler = DeferredFileHandler(lambda: media_manager)
+    media_app = Starlette(routes=create_media_routes(media_storage, base_url=None))
+
+    async def verify_downloads():
+        transport = httpx.ASGITransport(app=media_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://ui:8501") as browser:
+            for download, document in zip(downloads, [protocol, corrected], strict=True):
+                assert not download.proto.disabled and download.proto.deferred_file_id
+                click = BackendOperationRequest(request_id=download.key)
+                click.deferred_file.file_id = download.proto.deferred_file_id
+                result = await download_handler.handle(click, session_id="test-session")
+                assert not result.error_msg
+                response = await browser.get(result.deferred_file.url)
+                assert response.status_code == 200
+                assert response.content == contents[document["id"]]
+                assert response.headers["content-type"] == document["content_type"]
+                assert unquote(response.headers["content-disposition"]) == (
+                    f"attachment; filename*=utf-8''{document['filename']}"
+                )
+
+    asyncio.run(verify_downloads())
+    assert [(request.method, str(request.url)) for request in requests] == [
+        ("GET", f"http://api:8000{SESSIONS}/session/documents/{doc_id}") for doc_id in contents
+    ]
 
 
 def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
@@ -1540,7 +1648,7 @@ def test_cancel_pending_is_shown_until_terminal_poll(http, monkeypatch):
     assert not any(item.key == "cancel_run-1" for item in app.button)
 
     handler.snapshot = {"last_run": {**RUN, "status": "cancelled"}}
-    refresh_chat(app, monkeypatch)
+    refresh_workspace(app, monkeypatch)
     assert not app.exception
     assert any(item.value == "Запрос остановлен." for item in app.caption)
     assert not any(item.value == "Отменяем…" for item in app.caption)

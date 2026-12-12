@@ -1,6 +1,7 @@
 """Streamlit workspace: проекты, документы и диалог с системой проверки."""
 
 from datetime import UTC, date, datetime, tzinfo
+from functools import partial
 from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,7 +13,7 @@ if __package__:
     from .archives import pack_documents, selected_download, short_filename
     from .chat_attachments import render_attachment_chips
     from .chat_menu import chat_menu
-    from .models import Document, Message, Project, RunStatus, reconcile_projects
+    from .models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from .upload_notices import emit_upload_notice, render_upload_notices
     from .workspace import (
         add_files_to_message,
@@ -35,7 +36,7 @@ else:
     from archives import pack_documents, selected_download, short_filename
     from chat_attachments import render_attachment_chips
     from chat_menu import chat_menu
-    from models import Document, Message, Project, RunStatus, reconcile_projects
+    from models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from upload_notices import emit_upload_notice, render_upload_notices
     from workspace import (
         add_files_to_message,
@@ -68,9 +69,9 @@ STATUS_LABELS = {
     RunStatus.CANCELLED: "Отменён",
 }
 
-CHAT_REFRESH_MS = 2000
-CHAT_REFRESH = st.components.v2.component(
-    "chat_refresh",
+WORKSPACE_REFRESH_MS = 2000
+WORKSPACE_REFRESH = st.components.v2.component(
+    "workspace_refresh",
     js="""
     export default function({ data, setTriggerValue }) {
       let lastRefresh = -Infinity;
@@ -384,7 +385,7 @@ def _toggle_project_pin(session_id: str) -> None:
             _clear_selected_project(session_id)
             projects.pop(session_id, None)
             st.rerun()
-        st.session_state.pin_error = str(exc)
+        st.session_state.pin_error = "Не удалось изменить закрепление чата. Попробуйте ещё раз."
     else:
         item.apply_metadata(updated)
 
@@ -569,23 +570,14 @@ if "projects" not in st.session_state:
 projects = st.session_state.projects
 
 
-@st.fragment
-def synchronize_sidebar() -> None:
-    event = CHAT_REFRESH(
-        key="sidebar_refresh",
-        data={"intervalMs": CHAT_REFRESH_MS},
-        height=1,
-        on_refresh_change=lambda: None,
-    )
-    if not event.get("refresh"):
-        return
+def refresh_sidebar() -> bool:
     try:
         sessions = api.sessions()
     except APIError as exc:
         st.sidebar.error(
             f"Список чатов не обновлён; последнее известное состояние сохранено. {exc}"
         )
-        return
+        return False
 
     removed, changed = reconcile_projects(projects, sessions)
     selected_session = st.session_state.get("selected_session")
@@ -593,6 +585,30 @@ def synchronize_sidebar() -> None:
         _clear_selected_project(selected_session)
         st.session_state.selected_session = None
         st.query_params.clear()
+    return changed
+
+
+@st.fragment
+def synchronize_workspace() -> None:
+    # Streamlit can batch widget updates from different fragments into one rerun.
+    event = WORKSPACE_REFRESH(
+        key="workspace_refresh",
+        data={"intervalMs": WORKSPACE_REFRESH_MS},
+        height=1,
+        on_refresh_change=lambda: None,
+    )
+    if not event.get("refresh"):
+        return
+    changed = refresh_sidebar()
+    selected = projects.get(st.session_state.selected_session)
+    if selected is not None:
+        try:
+            snapshot = api.snapshot(selected.session_id)
+        except APIError as exc:
+            st.error(f"Диалог не обновлён; последнее известное состояние сохранено. {exc}")
+        else:
+            if snapshot is not None:
+                changed = apply_snapshot(selected, snapshot) or changed
     if changed:
         st.rerun()
 
@@ -1042,8 +1058,6 @@ with st.sidebar:
             else:
                 st.warning("Введите название проекта.")
 
-    synchronize_sidebar()
-
     timezone = _browser_timezone()
     today = datetime.now(timezone).date()
     ordered = sorted(
@@ -1081,6 +1095,8 @@ with st.sidebar:
 
     if st.session_state.get("project_action_error"):
         st.error(st.session_state.pop("project_action_error"))
+    if st.session_state.get("pin_error"):
+        st.error(st.session_state.pop("pin_error"))
 
 editing_project = st.session_state.get("editing_project")
 if editing_project in projects:
@@ -1097,6 +1113,7 @@ if project is None:
             "Укажите название в левой панели. Документы и диалог будут связаны с этим проектом."
         )
     st.chat_input("Сообщение", disabled=True)
+    synchronize_workspace()
     st.stop()
 
 if project.archived:
@@ -1105,6 +1122,7 @@ if project.archived:
 if project_error:
     st.error(project_error)
     st.button("Загрузить проект снова")
+    synchronize_workspace()
     st.stop()
 
 delete_target = st.session_state.get("deleting_document")
@@ -1336,21 +1354,15 @@ def render_files(documents: list[Document]) -> None:
     """Протокол проверки и исправленные документы запуска: кнопки скачивания."""
     with st.container(horizontal=True, key=f"files_{documents[0].run_id}", wrap=True):
         for document in documents:
-            if document.id not in project.downloads:
-                try:
-                    project.downloads[document.id] = api.download(project.session_id, document.id)
-                except APIError:
-                    pass
             label = "Протокол" if document.kind == "check_protocol" else "Исправленный документ"
             st.download_button(
                 f"{label}: {short_filename(document.filename)}",
-                project.downloads.get(document.id, b""),
+                data=partial(api.download, project.session_id, document.id),
                 file_name=document.filename,
                 mime=document.content_type,
                 icon=":material/description:",
                 key=f"output_{project.session_id}_{document.id}",
                 on_click="ignore",
-                disabled=document.id not in project.downloads,
                 help=document.filename,
             )
 
@@ -1373,14 +1385,14 @@ def render_empty_state() -> None:
                 if st.button(
                     label,
                     key=f"quick_{label}",
-                    disabled=needs_documents and not project.documents,
+                    disabled=project.archived or (needs_documents and not project.documents),
                     help="Сначала прикрепите документы" if needs_documents else None,
                 ):
                     send(message)
                     st.rerun()
 
 
-def render_question(question) -> None:
+def render_question(question: Question) -> None:
     st.markdown(question.question)
     if question.options:
         with st.container(horizontal=True, key=f"options_{question.question_id}", wrap=True):
@@ -1392,22 +1404,11 @@ def render_question(question) -> None:
         st.caption("Или напишите свой ответ в поле ввода.")
 
 
-@st.fragment
-def synchronize_chat() -> None:
-    event = CHAT_REFRESH(
-        key=f"chat_refresh_{project.session_id}",
-        data={"intervalMs": CHAT_REFRESH_MS},
-        height=1,
-        on_refresh_change=lambda: None,
-    )
-    if not event.get("refresh"):
-        return
-    try:
-        snapshot = api.snapshot(project.session_id)
-    except APIError as exc:
-        st.error(f"Диалог не обновлён; последнее известное состояние сохранено. {exc}")
-        return
-    if snapshot is not None and apply_snapshot(project, snapshot):
+def render_cancel_button(run_id: str) -> None:
+    if st.button(
+        "Остановить", icon=":material/stop_circle:", type="tertiary", key=f"cancel_{run_id}"
+    ):
+        cancel_run(project, api)
         st.rerun()
 
 
@@ -1433,14 +1434,8 @@ def render_active_run(last_visible_date: date | None) -> None:
                     unsafe_allow_html=True,
                 )
                 st.caption("Отменяем…" if cancelling else f"{STATUS_LABELS[run.status]}…")
-            if not cancelling and st.button(
-                "Остановить",
-                icon=":material/stop_circle:",
-                type="tertiary",
-                key=f"cancel_{run.run_id}",
-            ):
-                cancel_run(project, api)
-                st.rerun()
+            if not cancelling:
+                render_cancel_button(run.run_id)
     elif run.status == RunStatus.FAILED:
         st.error(run.error_message or "Запрос завершился с ошибкой. Попробуйте ещё раз.")
     elif run.status == RunStatus.CANCELLED:
@@ -1459,7 +1454,10 @@ with conversation:
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
     timeline.sort(key=lambda item: (item[0], item[1]))
     last_assistant_message_ids = {m.run_id: m.id for m in project.messages if m.role == "assistant"}
-    current = project.run.run_id if project.run else None
+    run = project.run
+    current = run.run_id if run else None
+    pending_question = run.question if run and run.status == RunStatus.WAITING_FOR_INPUT else None
+    question_rendered = False
     # последняя реплика пользователя в прошлом запуске без ответа: запрос не выполнен
     unanswered = {
         m.run_id: m.id for m in project.messages if m.role == "user" and m.run_id != current
@@ -1480,8 +1478,20 @@ with conversation:
                 st.caption("Ответа нет: запрос не выполнен или остановлен.")
             continue
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
-            st.markdown(entry.content)
+            is_pending_question = (
+                pending_question is not None
+                and entry.run_id == current
+                and entry.id == last_assistant_message_ids[current]
+                and entry.content == pending_question.question
+            )
+            if is_pending_question:
+                render_question(pending_question)
+                question_rendered = True
+            else:
+                st.markdown(entry.content)
             st.caption(local_moment.strftime("%H:%M"))
+            if is_pending_question:
+                render_cancel_button(current)
             if last_assistant_message_ids[entry.run_id] == entry.id:
                 files = [doc for doc in project.outputs if doc.run_id == entry.run_id]
                 if files:
@@ -1493,7 +1503,8 @@ with conversation:
     for run_id in orphans:
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             render_files([doc for doc in project.outputs if doc.run_id == run_id])
-    render_active_run(previous_date)
+    if not question_rendered:
+        render_active_run(previous_date)
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)
@@ -1622,4 +1633,4 @@ with st.bottom:
 
 # Handle any explicit submit before a refresh delivered in the same rerun.
 with conversation:
-    synchronize_chat()
+    synchronize_workspace()
