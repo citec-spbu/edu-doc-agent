@@ -1300,6 +1300,130 @@ def test_document_sizes_use_kib_and_mib(http):
     assert any(item.value.startswith("2.0 МиБ · ") for item in app.caption)
 
 
+def test_document_panel_shows_generated_files_with_badge_and_input_without_it(http):
+    handler, requests = http
+    documents = [
+        {**DOC, "id": "input", "filename": "Входной.docx", "kind": "input"},
+        {
+            **DOC,
+            "id": "corrected",
+            "filename": "Исправленный.docx",
+            "kind": "corrected_document",
+            "run_id": "run-1",
+        },
+        {
+            **DOC,
+            "id": "protocol",
+            "filename": "Протокол.docx",
+            "kind": "check_protocol",
+            "run_id": "run-1",
+        },
+    ]
+    handler.side_effect = lambda request: (
+        httpx.Response(200, json={"items": documents})
+        if request.url.path.endswith("/documents")
+        else httpx.Response(200, content=b"synthetic file")
+    )
+    app = app_with_project()
+    document_button(app).click().run()
+
+    assert not app.exception
+    panel_downloads = [
+        item for item in app.get("download_button") if item.key and item.key.startswith("download_")
+    ]
+    assert len(panel_downloads) == 3
+    markup = "\n".join(item.value for item in app.markdown)
+    assert "Входно</bdi>" in markup and "й.docx</bdi>" in markup
+    assert markup.count("Сгенерирован") == 2
+    assert (
+        markup.count(
+            '<div class="generated-badge">Сгенерирован</div><div class="attachment-filename">'
+        )
+        == 2
+    )
+    session_id = app.session_state["selected_session"]
+    generated_delete_keys = {
+        f"delete_{session_id}_corrected",
+        f"delete_{session_id}_protocol",
+    }
+    assert not any(item.key in generated_delete_keys for item in app.button)
+    button(app, "Выбрать").click().run()
+    button(app, "Выбрать все").click().run()
+    project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert project.selected_documents == {"input", "corrected", "protocol"}
+    assert len(app.checkbox) == 3
+    assert not any(
+        item.key
+        and item.key
+        in {
+            f"download_{session_id}_input",
+            f"download_{session_id}_corrected",
+            f"download_{session_id}_protocol",
+        }
+        for item in app.get("download_button")
+    )
+    assert not any(
+        item.key
+        in {
+            f"delete_{session_id}_input",
+            f"delete_{session_id}_corrected",
+            f"delete_{session_id}_protocol",
+        }
+        for item in app.button
+    )
+    delete_selected = button(app, "Удалить выбранные")
+    assert delete_selected.disabled
+    assert delete_selected.proto.help == "Сгенерированные файлы нельзя удалить"
+    downloaded_ids = {
+        request.url.path.rsplit("/", 1)[-1] for request in requests if request.method == "GET"
+    }
+    assert downloaded_ids >= {"input", "corrected", "protocol"}
+
+
+def test_generated_file_delete_removes_panel_and_history_download(http):
+    handler, requests = http
+    generated = {
+        **DOC,
+        "id": "protocol",
+        "filename": "Протокол.docx",
+        "kind": "check_protocol",
+        "run_id": "run-1",
+    }
+    documents = [generated]
+    handler.snapshot = lambda request: {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": "completed"},
+        "documents": documents,
+    }
+
+    def respond(request):
+        if request.method == "DELETE":
+            documents.clear()
+            return httpx.Response(204)
+        if request.url.path.endswith("/documents"):
+            return httpx.Response(200, json={"items": documents})
+        return httpx.Response(200, content=b"synthetic protocol")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    assert any(item.key == f"output_{session_id}_protocol" for item in app.get("download_button"))
+    document_button(app).click().run()
+    assert any(item.key == f"download_{session_id}_protocol" for item in app.get("download_button"))
+    assert not any(item.key == f"delete_{session_id}_protocol" for item in app.button)
+    documents.clear()
+    button(app, "Обновить список").click().run()
+
+    assert not app.exception
+    project = app.session_state["projects"][session_id]
+    assert project.documents == [] and project.outputs == [] and not project.downloads
+    assert not any(
+        item.key == f"output_{session_id}_protocol" for item in app.get("download_button")
+    )
+    assert not any(request.method == "DELETE" for request in requests)
+
+
 def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
     from ui.models import Run
 

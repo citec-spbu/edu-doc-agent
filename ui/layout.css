@@ -172,6 +172,16 @@
     line-height: 1.35;
     white-space: pre;
 }
+.generated-badge {
+    display: block;
+    width: fit-content;
+    margin-bottom: 0.2rem;
+    padding: 0.08rem 0.4rem;
+    border: 1px solid #888;
+    border-radius: 0.5rem;
+    font-size: 0.72rem;
+    line-height: 1.25;
+}
 .attachment-filename > span {
     min-width: 0;
     overflow: hidden;

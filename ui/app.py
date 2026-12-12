@@ -660,18 +660,31 @@ def render_documents() -> None:
                 on_click=cancel_document_selection,
             )
             selected_download_placeholder = download_selected.empty()
+            generated_selected = any(
+                doc.id in project.selected_documents and doc.kind != "input"
+                for doc in project.documents
+            )
             if trash.button(
                 "Удалить выбранные",
                 icon=":material/delete:",
                 type="tertiary",
-                help="Удалить выбранные",
-                disabled=project.active or project.archived or not project.selected_documents,
+                help=(
+                    "Сгенерированные файлы нельзя удалить"
+                    if generated_selected
+                    else "Удалить выбранные"
+                ),
+                disabled=(
+                    project.active
+                    or project.archived
+                    or not project.selected_documents
+                    or generated_selected
+                ),
                 key="delete_selected",
             ):
                 chosen = [
                     (doc.id, doc.filename)
                     for doc in project.documents
-                    if doc.id in project.selected_documents
+                    if doc.id in project.selected_documents and doc.kind == "input"
                 ]
                 st.session_state.deleting_documents = (project.session_id, chosen)
                 st.rerun()
@@ -703,10 +716,9 @@ def render_documents() -> None:
                 download_error = str(exc)
         prefix = "selected_" if project.selection_mode else ""
         with st.container(key=f"attachment_row_{prefix}{document.id}"):
+            selectable = document.kind == "input"
             if project.selection_mode:
-                check, name, download, delete = st.columns(
-                    [1, 6, 1, 1], vertical_alignment="center", gap="small"
-                )
+                check, name = st.columns([1, 7], vertical_alignment="center", gap="small")
                 key = f"selected_{project.session_id}_{project.selection_revision}_{document.id}"
                 check.checkbox(
                     f"Выбрать {document.filename}",
@@ -716,18 +728,24 @@ def render_documents() -> None:
                     on_change=update_document_selection,
                     args=(project.session_id, document.id, key),
                 )
-            else:
+            elif selectable:
                 name, download, delete = st.columns(
                     [6, 1, 1], vertical_alignment="center", gap="small"
                 )
+            else:
+                name, download = st.columns([6, 1], vertical_alignment="center", gap="small")
             with name:
                 filename = document.filename
                 middle = len(filename) // 2
+                generated_badge = (
+                    '<div class="generated-badge">Сгенерирован</div>' if not selectable else ""
+                )
                 st.markdown(
-                    '<div class="attachment-filename">'
-                    f"<span><bdi>{escape(filename[:middle])}</bdi></span>"
-                    f'<span dir="rtl"><bdi>{escape(filename[middle:])}</bdi></span>'
-                    "</div>",
+                    generated_badge
+                    + '<div class="attachment-filename">'
+                    + f"<span><bdi>{escape(filename[:middle])}</bdi></span>"
+                    + f'<span dir="rtl"><bdi>{escape(filename[middle:])}</bdi></span>'
+                    + "</div>",
                     unsafe_allow_html=True,
                     help=filename,
                 )
@@ -737,26 +755,31 @@ def render_documents() -> None:
                     size = f"{document.size_bytes / (1024 * 1024):.1f} МиБ"
                 uploaded_at = _local_time(document.created_at).strftime("%d.%m.%Y %H:%M")
                 st.caption(f"{size} · {uploaded_at}")
-            with download:
-                st.download_button(
-                    "Скачать",
-                    project.downloads.get(document.id, b""),
-                    file_name=document.filename,
-                    mime=document.content_type,
-                    key=f"download_{project.session_id}_{document.id}",
-                    icon=":material/download:",
+            if not project.selection_mode:
+                with download:
+                    st.download_button(
+                        "Скачать",
+                        project.downloads.get(document.id, b""),
+                        file_name=document.filename,
+                        mime=document.content_type,
+                        key=f"download_{project.session_id}_{document.id}",
+                        icon=":material/download:",
+                        type="tertiary",
+                        help=f"Скачать {document.filename}",
+                        on_click="ignore",
+                        disabled=download_error is not None,
+                    )
+            if (
+                not project.selection_mode
+                and selectable
+                and delete.button(
+                    "Удалить",
+                    icon=":material/delete:",
                     type="tertiary",
-                    help=f"Скачать {document.filename}",
-                    on_click="ignore",
-                    disabled=download_error is not None,
+                    help=f"Удалить {document.filename}",
+                    key=f"delete_{project.session_id}_{document.id}",
+                    disabled=project.active or project.archived,
                 )
-            if delete.button(
-                "Удалить",
-                icon=":material/delete:",
-                type="tertiary",
-                help=f"Удалить {document.filename}",
-                key=f"delete_{project.session_id}_{document.id}",
-                disabled=project.active or project.archived,
             ):
                 st.session_state.deleting_document = (
                     project.session_id,

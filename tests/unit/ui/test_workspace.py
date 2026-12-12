@@ -297,8 +297,30 @@ def test_conversation_loads_dialogue_outputs_and_active_run():
     load_conversation(project, api)
     assert [m.content for m in project.messages] == ["сверь документы", "Найдено 2 нарушения."]
     assert [doc.id for doc in project.outputs] == ["doc-2"]
-    assert [doc.id for doc in project.documents] == ["doc-1"]
+    assert [doc.id for doc in project.documents] == ["doc-1", "doc-2"]
     assert project.run_id == "run-1" and project.run.question.question_id == "q-1"
+
+
+def test_document_list_keeps_all_kinds_deduplicated_and_prunes_deleted_history_files():
+    from ui.workspace import refresh_documents
+
+    api = Mock(spec=APIClient)
+    input_doc = Document(**DOC)
+    corrected = Document(**{**DOC, "id": "doc-2", "kind": "corrected_document", "run_id": "run-1"})
+    protocol = Document(**{**DOC, "id": "doc-3", "kind": "check_protocol", "run_id": "run-1"})
+    project = Project("session", "Local", downloads={"doc-3": b"cached"})
+    api.documents.return_value = [input_doc, corrected, protocol, protocol]
+
+    refresh_documents(project, api)
+
+    assert [doc.id for doc in project.documents] == ["doc-1", "doc-2", "doc-3"]
+    assert [doc.id for doc in project.outputs] == ["doc-2", "doc-3"]
+    assert project.downloads == {"doc-3": b"cached"}
+
+    api.documents.return_value = [input_doc, corrected]
+    refresh_documents(project, api)
+    assert [doc.id for doc in project.outputs] == ["doc-2"]
+    assert project.downloads == {}
 
 
 def test_conversation_read_failure_keeps_last_known_state():
