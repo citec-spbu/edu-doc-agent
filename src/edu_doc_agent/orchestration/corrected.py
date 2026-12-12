@@ -1,12 +1,12 @@
 """Применение подтверждённого изменения: правки в данные документов, перепроверка правилами
 `method: code` и исправленный DOCX (правки в исходном файле) — в хранилище сессии."""
 
-import asyncio
 from dataclasses import replace
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.generation.document import (
@@ -21,6 +21,7 @@ from edu_doc_agent.generation.document import (
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.edits import apply_edits, get_value, section_value
+from edu_doc_agent.orchestration.output import save_output
 from edu_doc_agent.orchestration.program import invalidate, load_program
 from edu_doc_agent.orchestration.state import OutputFile, empty_scope
 from edu_doc_agent.orchestration.stores import (
@@ -58,9 +59,10 @@ async def save_corrected(
             notes.append(f"{document.filename}: {reason}, правки ({len(edits)}) внесите вручную")
             continue
         patches = _document_patches(document, edits)
-        result = await asyncio.to_thread(patch_docx, content, patches)
+        result = await run_in_thread(patch_docx, content, patches)
         name = f"{Path(document.filename).stem} (исправлено).docx"
-        key = await deps.storage.save(
+        key = await save_output(
+            deps.storage,
             session_id=session_id,
             doc_id=f"corrected-{change.id}-{n}",  # свой ключ у каждого документа изменения
             filename=name,
@@ -358,7 +360,7 @@ async def apply_draft(
     invalidate(deps, session_id)
     program, _ = await load_program(deps, session_id)
     rules = select_rules(deps.rules_dir, direction_code, empty_scope())
-    results = await asyncio.to_thread(
+    results = await run_in_thread(
         check_with_code,
         rules,
         program,

@@ -1,14 +1,18 @@
 """Адаптер между SessionRunner (ARQ) и графом LangGraph (orchestration.session)."""
 
+import asyncio
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from uuid import UUID
 
 from langgraph.graph.state import CompiledStateGraph
 
+from edu_doc_agent.async_work import drain_thread_operations
 from edu_doc_agent.dao import DocumentDAO, FileStorage, MessageDAO, SessionRunDAO
 from edu_doc_agent.dao.documents import OutputDocumentKind
+from edu_doc_agent.orchestration.output import write_guard
 from edu_doc_agent.orchestration.session import Turn, run_turn
 from edu_doc_agent.orchestration.state import Action, InputFile, OutputFile
 from edu_doc_agent.worker.outcomes import (
@@ -69,6 +73,7 @@ class GraphSessionAdapter:
         run_id: UUID,
         is_resume: bool = False,
         resume_seq: int = 0,
+        generation: int = 0,
     ) -> RunOutcome:
         run = await self._dao.get_run(session_id=session_id, run_id=run_id)
         if run is None:
@@ -108,18 +113,31 @@ class GraphSessionAdapter:
             resume_seq,
             len(input_files) if input_files is not None else 0,
         )
-        turn: Turn = await run_turn(
-            self._graph,
-            session_id,
-            str(run_id),
-            message,
-            files=input_files,
-            files_are_snapshot=input_files is not None,
-            action=action,
-            resume_seq=resume_seq,
-        )
 
-        file_specs = await self._build_output_specs(session_id, turn.files)
+        async def check_cancel() -> None:
+            if await self._dao.cancellation_pending(run_id, resume_seq, generation):
+                raise asyncio.CancelledError
+
+        thread_id = await self._dao.prepare_graph_step(run_id, resume_seq, generation)
+        if thread_id is None:
+            raise asyncio.CancelledError
+        token = write_guard.set(lambda: self._dao.guard_graph_write(run_id, resume_seq, generation))
+        try:
+            async with drain_thread_operations():
+                turn: Turn = await run_turn(
+                    self._graph,
+                    thread_id,
+                    str(run_id),
+                    message,
+                    files=input_files,
+                    files_are_snapshot=input_files is not None,
+                    action=action,
+                    resume_seq=resume_seq,
+                    check_cancel=check_cancel,
+                )
+                file_specs = await self._build_output_specs(session_id, turn.files)
+        finally:
+            write_guard.reset(token)
         logger.info(
             "Шаг графа завершён: session_id=%s, run_id=%s, has_question=%s, output_files=%d",
             session_id,
@@ -136,9 +154,9 @@ class GraphSessionAdapter:
                 options=tuple(q.get("options") or ()),
                 change_id=q.get("change_id"),
             )
-            return waiting_for_input(pending, file_specs)
+            return replace(waiting_for_input(pending, file_specs), graph_thread_id=thread_id)
 
-        return completed(turn.reply, file_specs)
+        return replace(completed(turn.reply, file_specs), graph_thread_id=thread_id)
 
     async def _build_output_specs(
         self,

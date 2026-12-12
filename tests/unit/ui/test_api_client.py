@@ -100,8 +100,13 @@ def test_wire_contracts(http):
     api.reply("session", "run-1", "q-1", "Применить")
     assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/reply"
     assert json.loads(requests[-1].content) == {"question_id": "q-1", "answer": "Применить"}
-    handler.return_value = httpx.Response(200, json={**RUN, "status": "cancelled"})
-    assert api.cancel("session", "run-1").status == "cancelled"
+    handler.return_value = httpx.Response(
+        200,
+        json={**RUN, "status": "running", "cancel_requested_at": "2026-12-12T10:00:00Z"},
+    )
+    cancelled = api.cancel("session", "run-1")
+    assert cancelled.status == "running"
+    assert cancelled.cancel_requested_at is not None
     assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/cancel"
     handler.return_value = httpx.Response(200, json=SNAPSHOT)
     snapshot = api.snapshot("session")

@@ -85,6 +85,19 @@ online-сбое проверяется отсутствие исходного/�
 отмену ожидающего run с освобождением слота. Статус, сообщения и скачивание
 артефакта проверяются через HTTP. Для этих тестов нужны обе тестовые DSN.
 
+### Отмена работающего запуска
+
+- [test_runner_cancellation.py](unit/worker/test_runner_cancellation.py) проверяет,
+  что отмена дожидается уже начатой синхронной операции в потоке.
+- [test_session_runs.py](integration/test_session_runs.py) проверяет повтор
+  отмены, гонку с публикацией результата и завершение отмены после потери worker.
+- [test_graph_postgres.py](integration/test_graph_postgres.py) проверяет
+  остановку работающего оркестратора, очистку и новый запуск из опубликованного
+  состояния. Для этой проверки нужен `TEST_DATABASE_URL`.
+- [test_queue.py](integration/test_queue.py) проверяет немедленную отмену
+  `queued` и остановку `running` через реальный ARQ. Нужны
+  `TEST_DATABASE_URL` и `TEST_REDIS_URL`.
+
 ### Матрица жизненного цикла Session/Run (#36)
 
 В [test_session_runs.py](integration/test_session_runs.py) API и Runner работают

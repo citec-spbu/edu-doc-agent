@@ -350,6 +350,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                 else None,
                 "reply": "Итоговый ответ" if status == "completed" else None,
                 "error_message": "Не показывать вне failed" if status == "failed" else None,
+                "cancel_requested_at": None,
             }
             assert run_response.json() == expected_run
             assert response.json() == {

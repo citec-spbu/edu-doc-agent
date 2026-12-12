@@ -92,6 +92,9 @@ class Run(Base):
     input_message: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     action: Mapped[str | None] = mapped_column(String, nullable=True)
     pending_question: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    graph_thread_id: Mapped[str | None] = mapped_column(Text)
+    active_graph_thread_id: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(

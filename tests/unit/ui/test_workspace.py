@@ -8,14 +8,16 @@ from ui.models import Document, Project, Run, Snapshot
 from ui.workspace import (
     answer_question,
     cancel_run,
+    check_message_uploads,
     delete_document,
     load_conversation,
     refresh_run,
+    retry_pending_message,
     start_run,
     upload_files,
 )
 
-from .test_api_client import DOC, QUESTION, RUN, SNAPSHOT
+from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
 
 
 def test_partial_upload_and_server_list():
@@ -334,3 +336,78 @@ def test_failed_answer_and_cancel_keep_the_run():
     assert project.run is waiting and "Ответ не отправлен" in project.notices[0][1]
     cancel_run(project, api)
     assert project.run is waiting and "не отменён" in project.notices[0][1]
+
+
+def test_running_cancel_acknowledgement_keeps_slot_until_later_poll():
+    api = Mock(spec=APIClient)
+    requested = "2026-12-12T10:00:00Z"
+    api.cancel.return_value = Run(**{**RUN, "status": "running", "cancel_requested_at": requested})
+    project = Project("session", "Local")
+    project.run = Run(**{**RUN, "status": "running"})
+    project.run_id = "run-1"
+
+    cancel_run(project, api)
+
+    assert project.active
+    assert project.run.cancel_requested_at.isoformat().startswith("2026-12-12T10:00:00")
+    api.snapshot.assert_not_called()
+
+
+def test_retry_pending_text_only_message_processes_stable_id_and_clears_draft():
+    api = Mock(spec=APIClient)
+    user_message = {
+        **MESSAGE,
+        "id": "stable-message",
+        "content": "сверь документы",
+        "run_id": None,
+    }
+    snapshot = Snapshot(
+        **{
+            **SNAPSHOT,
+            "messages": [user_message],
+            "active_run": None,
+            "last_run": None,
+            "documents": [],
+        }
+    )
+    api.snapshot.return_value = snapshot
+    api.process.return_value = Run(**RUN)
+    project = Project("session", "Local", draft_text="сверь документы")
+    project.draft_message_id = "stable-message"
+    project.pending_messages["stable-message"] = {
+        "content": "сверь документы",
+        "attachments": [],
+        "files": {},
+    }
+
+    assert retry_pending_message(project, api, "stable-message")
+
+    api.process.assert_called_once_with("session", message_id="stable-message")
+    assert project.draft_text == "" and project.draft_message_id is None
+    assert "stable-message" not in project.pending_messages
+
+
+def test_lost_process_response_is_reconciled_by_saved_message_id():
+    api = Mock(spec=APIClient)
+    project = Project("session", "Local")
+    message = {**MESSAGE, "id": "stable-message", "run_id": None}
+    snapshot = {**SNAPSHOT, "messages": [message], "active_run": None, "last_run": None}
+    api.snapshot.side_effect = [
+        Snapshot(**snapshot),
+        APIError("synthetic connection loss"),
+        Snapshot(
+            **{
+                **snapshot,
+                "messages": [{**message, "run_id": RUN["run_id"]}],
+                "active_run": RUN,
+            }
+        ),
+    ]
+    api.process.side_effect = APIError("synthetic lost process response")
+
+    assert not check_message_uploads(project, api, "stable-message")
+    assert project.pending_runs == {"stable-message"}
+    assert check_message_uploads(project, api, "stable-message")
+    assert not project.pending_runs
+    assert project.run_id == RUN["run_id"]
+    api.process.assert_called_once_with("session", message_id="stable-message")

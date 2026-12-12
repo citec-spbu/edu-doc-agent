@@ -79,6 +79,8 @@ class InMemorySessionRunDAO:
         run = self.runs.get(run_id)
         if run is None or run.status not in allowed:
             return False
+        if run.cancel_requested_at is not None and new_status != "cancelled":
+            return False
         if (
             run.reconcile_attempts != expected_reconcile_attempts
             or run.resume_seq != expected_resume_seq
@@ -236,6 +238,56 @@ class InMemorySessionRunDAO:
         run = self.runs.get(run_id)
         return run if run is not None and run.session_id == session_id else None
 
+    async def cancel_run(self, session_id: str, run_id: UUID) -> Run | None:
+        run = await self.get_run(session_id, run_id)
+        if run is not None and run.status in ACTIVE_STATUSES and run.cancel_requested_at is None:
+            run.cancel_requested_at = run.updated_at = datetime.now(UTC)
+            if run.status != "running":
+                run.status = "cancelled"
+                run.pending_question = None
+        return run
+
+    async def cancellation_pending(self, run_id: UUID, resume_seq: int, generation: int) -> bool:
+        run = self.runs.get(run_id)
+        return bool(
+            run is not None
+            and run.status == "running"
+            and run.cancel_requested_at is not None
+            and run.resume_seq == resume_seq
+            and run.reconcile_attempts == generation
+        )
+
+    async def finish_requested_cancellation(
+        self, run_id: UUID, resume_seq: int, generation: int, *, storage=None
+    ) -> bool:
+        if not await self.cancellation_pending(run_id, resume_seq, generation):
+            return False
+        run = self.runs[run_id]
+        run.pending_question = None
+        return self._transition(
+            run_id,
+            ("running",),
+            "cancelled",
+            expected_resume_seq=resume_seq,
+            expected_reconcile_attempts=generation,
+        )
+
+    async def cancel_stale_running_runs(
+        self, *, stale_running_seconds: float, limit: int, storage=None
+    ) -> list[UUID]:
+        cutoff = datetime.now(UTC) - timedelta(seconds=stale_running_seconds)
+        selected = []
+        for run in self.runs.values():
+            if (
+                run.last_heartbeat_at or run.updated_at
+            ) < cutoff and await self.finish_requested_cancellation(
+                run.id, run.resume_seq, run.reconcile_attempts
+            ):
+                selected.append(run.id)
+                if len(selected) == limit:
+                    break
+        return selected
+
     @staticmethod
     def _reconciled(run: Run) -> ReconciledRun:
         return ReconciledRun(
@@ -255,6 +307,7 @@ class InMemorySessionRunDAO:
             run
             for run in self.runs.values()
             if run.status == "running"
+            and run.cancel_requested_at is None
             and (run.last_heartbeat_at or run.updated_at) < cutoff
             and run.reconcile_attempts >= max_reconcile_attempts
         ][:limit]
@@ -276,6 +329,7 @@ class InMemorySessionRunDAO:
             run
             for run in self.runs.values()
             if run.status == "running"
+            and run.cancel_requested_at is None
             and (run.last_heartbeat_at or run.updated_at) < cutoff
             and run.reconcile_attempts < max_reconcile_attempts
         ][:limit]

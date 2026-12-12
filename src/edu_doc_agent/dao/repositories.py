@@ -1,6 +1,7 @@
 """Репозиторий для управления каноническим состоянием Session и Run в PostgreSQL."""
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -19,12 +20,23 @@ from edu_doc_agent.dao.chat_state import (
     lock_session,
 )
 from edu_doc_agent.dao.database import async_session_maker
+from edu_doc_agent.dao.graph_workspaces import copy_workspace, delete_workspace, graph_thread_id
 from edu_doc_agent.dao.models import Document, Message, Run, Session
+from edu_doc_agent.dao.storage import LocalFileStorage
 
 ACTIVE_RUN_CONSTRAINT = "uq_runs_active_session"
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting_for_input")
 _ERROR_RECONCILE_EXHAUSTED = "Исчерпан лимит попыток восстановления задачи."
 _UNSET = object()
+
+
+def _running_step(run_id: UUID, resume_seq: int, generation: int):
+    return (
+        Run.id == run_id,
+        Run.status == "running",
+        Run.resume_seq == resume_seq,
+        Run.reconcile_attempts == generation,
+    )
 
 
 @dataclass(frozen=True)
@@ -387,6 +399,7 @@ class SessionRunDAO:
         expected_reconcile_attempts: int = 0,
         expected_resume_seq: int = 0,
         files: Sequence[Any] = (),
+        graph_thread_id: str | None = None,
     ) -> bool:
         """В одной короткой транзакции переводит 'running' -> 'waiting_for_input',
         сохраняет текст вопроса в messages (role='assistant', sequence=resume_seq)
@@ -397,6 +410,7 @@ class SessionRunDAO:
         conditions = (
             Run.id == run_id,
             Run.status == "running",
+            Run.cancel_requested_at.is_(None),
             Run.reconcile_attempts == expected_reconcile_attempts,
             Run.resume_seq == expected_resume_seq,
         )
@@ -413,6 +427,8 @@ class SessionRunDAO:
                 .values(
                     status="waiting_for_input",
                     pending_question={**pending_question, "question_id": str(uuid4())},
+                    graph_thread_id=graph_thread_id,
+                    active_graph_thread_id=None,
                     updated_at=func.clock_timestamp(),
                 )
                 .returning(Run.session_id, Run.resume_seq)
@@ -450,6 +466,7 @@ class SessionRunDAO:
         expected_resume_seq: int = 0,
         reply: str | None = None,
         files: Sequence[Any] = (),
+        graph_thread_id: str | None = None,
     ) -> bool:
         """В одной короткой транзакции переводит 'running' -> 'completed',
         сохраняет reply в messages и регистрирует выходные файлы в documents.
@@ -457,6 +474,7 @@ class SessionRunDAO:
         conditions = (
             Run.id == run_id,
             Run.status == "running",
+            Run.cancel_requested_at.is_(None),
             Run.reconcile_attempts == expected_reconcile_attempts,
             Run.resume_seq == expected_resume_seq,
         )
@@ -471,6 +489,8 @@ class SessionRunDAO:
                 .values(
                     status="completed",
                     pending_question=None,
+                    graph_thread_id=graph_thread_id,
+                    active_graph_thread_id=None,
                     updated_at=func.clock_timestamp(),
                 )
                 .returning(Run.session_id, Run.resume_seq)
@@ -615,11 +635,7 @@ class SessionRunDAO:
             return True
 
     async def cancel_run(self, session_id: str, run_id: UUID) -> Run | None:
-        """Атомарно переводит 'waiting_for_input' или 'queued' в 'cancelled'.
-
-        Возвращает None, если (session_id, run_id) не найден.
-        Бросает InvalidRunStateError для 'running' и уже терминальных статусов.
-        """
+        """Фиксирует запрос отмены или сразу освобождает слот неисполняемого запуска."""
         async with self._session_factory() as db:
             try:
                 await lock_session(db, session_id)
@@ -630,23 +646,154 @@ class SessionRunDAO:
             )
             if run is None:
                 return None
-            if run.status not in ("queued", "waiting_for_input"):
-                raise InvalidRunStateError(run.status)
+            if run.cancel_requested_at is not None or run.status not in ACTIVE_RUN_STATUSES:
+                return run
+
+            values: dict[str, Any] = {
+                "cancel_requested_at": func.clock_timestamp(),
+                "updated_at": func.clock_timestamp(),
+            }
+            if run.status != "running":
+                values.update(status="cancelled", pending_question=None, reconcile_pending=False)
 
             updated = (
                 await db.execute(
-                    update(Run)
-                    .where(Run.id == run_id)
-                    .values(
-                        status="cancelled",
-                        pending_question=None,
-                        updated_at=func.clock_timestamp(),
-                    )
-                    .returning(Run)
+                    update(Run).where(Run.id == run_id).values(**values).returning(Run)
                 )
             ).scalar_one()
             await db.commit()
             return updated
+
+    async def cancellation_pending(self, run_id: UUID, resume_seq: int, generation: int) -> bool:
+        async with self._session_factory() as db:
+            return bool(
+                await db.scalar(
+                    select(Run.cancel_requested_at.is_not(None)).where(
+                        *_running_step(run_id, resume_seq, generation)
+                    )
+                )
+            )
+
+    async def prepare_graph_step(
+        self, run_id: UUID, resume_seq: int, generation: int
+    ) -> str | None:
+        """Создаёт рабочую копию состояния, пока шаг принадлежит этому исполнителю."""
+        async with self._session_factory() as db:
+            run = await db.scalar(
+                select(Run)
+                .where(
+                    *_running_step(run_id, resume_seq, generation),
+                    Run.cancel_requested_at.is_(None),
+                )
+                .with_for_update()
+            )
+            if run is None:
+                return None
+            target = graph_thread_id(run_id, resume_seq, generation)
+            if run.active_graph_thread_id == target:
+                return target
+            source = (
+                run.graph_thread_id
+                if resume_seq
+                else await db.scalar(
+                    select(Run.graph_thread_id)
+                    .where(
+                        Run.session_id == run.session_id,
+                        Run.status == "completed",
+                        Run.graph_thread_id.is_not(None),
+                    )
+                    .order_by(Run.updated_at.desc(), Run.id.desc())
+                    .limit(1)
+                )
+            )
+            await copy_workspace(db, source or run.session_id, target)
+            await db.execute(
+                update(Run)
+                .where(Run.id == run_id)
+                .values(
+                    active_graph_thread_id=target,
+                    updated_at=Run.updated_at,
+                )
+            )
+            await db.commit()
+            return target
+
+    @asynccontextmanager
+    async def guard_graph_write(
+        self, run_id: UUID, resume_seq: int, generation: int
+    ) -> AsyncIterator[bool]:
+        """Удерживает блокировку до окончания записи, чтобы очистка её не обогнала."""
+        async with self._session_factory() as db:
+            authorized = await db.scalar(
+                select(Run.id)
+                .where(
+                    *_running_step(run_id, resume_seq, generation),
+                    Run.cancel_requested_at.is_(None),
+                    Run.active_graph_thread_id == graph_thread_id(run_id, resume_seq, generation),
+                )
+                .with_for_update(read=True)
+            )
+            yield authorized is not None
+
+    @staticmethod
+    async def _finalize_cancellations(
+        db: AsyncSession, runs: Sequence[Run], storage: LocalFileStorage | None
+    ) -> None:
+        for run in runs:
+            if run.active_graph_thread_id is not None:
+                if storage is not None:
+                    await storage.delete_workspace_files(run.active_graph_thread_id)
+                await delete_workspace(db, run.active_graph_thread_id)
+            run.status = "cancelled"
+            run.pending_question = None
+            run.reconcile_pending = False
+            run.active_graph_thread_id = None
+            run.updated_at = func.clock_timestamp()
+        await db.commit()
+
+    async def finish_requested_cancellation(
+        self,
+        run_id: UUID,
+        resume_seq: int,
+        generation: int,
+        *,
+        storage: LocalFileStorage | None = None,
+    ) -> bool:
+        async with self._session_factory() as db:
+            run = await db.scalar(
+                select(Run)
+                .where(
+                    *_running_step(run_id, resume_seq, generation),
+                    Run.cancel_requested_at.is_not(None),
+                )
+                .with_for_update()
+            )
+            if run is None:
+                return False
+            await self._finalize_cancellations(db, [run], storage)
+            return True
+
+    async def cancel_stale_running_runs(
+        self, *, stale_running_seconds: float, limit: int, storage: LocalFileStorage | None = None
+    ) -> list[UUID]:
+        cutoff = func.clock_timestamp() - timedelta(seconds=stale_running_seconds)
+        async with self._session_factory() as db:
+            runs = (
+                await db.scalars(
+                    select(Run)
+                    .where(
+                        Run.status == "running",
+                        Run.cancel_requested_at.is_not(None),
+                        func.coalesce(Run.last_heartbeat_at, Run.updated_at) < cutoff,
+                    )
+                    .order_by(Run.last_heartbeat_at, Run.id)
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            ).all()
+            ids = [run.id for run in runs]
+            await self._finalize_cancellations(db, runs, storage)
+            return ids
 
     async def mark_run_failed(
         self,
@@ -660,6 +807,7 @@ class SessionRunDAO:
         conditions = (
             Run.id == run_id,
             Run.status == "running",
+            Run.cancel_requested_at.is_(None),
             Run.reconcile_attempts == expected_reconcile_attempts,
             Run.resume_seq == expected_resume_seq,
         )
@@ -685,6 +833,7 @@ class SessionRunDAO:
         conditions = (
             Run.id == run_id,
             Run.status == "running",
+            Run.cancel_requested_at.is_(None),
             Run.reconcile_attempts == expected_reconcile_attempts,
             Run.resume_seq == expected_resume_seq,
         )
@@ -716,6 +865,7 @@ class SessionRunDAO:
             select(Run.id)
             .where(
                 Run.status == "running",
+                Run.cancel_requested_at.is_(None),
                 func.coalesce(Run.last_heartbeat_at, Run.updated_at) < cutoff,
                 Run.reconcile_attempts >= max_reconcile_attempts,
             )
@@ -748,6 +898,7 @@ class SessionRunDAO:
             select(Run.id)
             .where(
                 Run.status == "running",
+                Run.cancel_requested_at.is_(None),
                 func.coalesce(Run.last_heartbeat_at, Run.updated_at) < cutoff,
                 Run.reconcile_attempts < max_reconcile_attempts,
             )

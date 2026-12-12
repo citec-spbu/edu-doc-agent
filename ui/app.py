@@ -145,6 +145,125 @@ CHAT_SCROLL_DATE = st.components.v2.component(
     """,
 )
 
+# The native chat input submits its text only on Send. Keep the draft picker
+# and save the text separately before the native widget is disposed.
+DRAFT_COMPOSER = st.components.v2.component(
+    "draft_composer",
+    js="""
+    export default function({ parentElement, data, setStateValue }) {
+      const host = parentElement.host || parentElement;
+      const composer = host.closest(".st-key-message_composer");
+      if (!composer) return;
+      const mount = Symbol.for("edu-doc-agent.draft-composer");
+      composer[mount]?.();
+
+      let savedText = data.text;
+      let fileSend, nativeSend;
+      const input = () => composer.querySelector("[data-testid=stChatInputTextArea]");
+      const picker = () => composer.querySelector(
+        '[class*="st-key-draft_picker_"]:has(.active-draft-picker)' +
+        ' [data-testid="stFileUploaderDropzoneInput"]'
+      );
+
+      function saveText() {
+        const text = input()?.value;
+        if (text !== undefined && text !== savedText) {
+          savedText = text;
+          setStateValue("text", text);
+        }
+      }
+
+      function openPicker(event) {
+        if (!event.target.closest("[data-testid=stChatInputFileUploadButton]")) return;
+        const fileInput = picker();
+        if (!fileInput || fileInput.disabled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        saveText();
+        fileInput.click();
+      }
+
+      function dropFiles(event) {
+        const files = event.dataTransfer?.files;
+        const fileInput = picker();
+        if (!files?.length || !fileInput || fileInput.disabled) return;
+        event.preventDefault();
+        event.stopPropagation();
+        saveText();
+        fileInput.files = files;
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      function restoreSend() {
+        fileSend?.remove();
+        if (nativeSend) nativeSend.hidden = false;
+        fileSend = nativeSend = undefined;
+      }
+
+      function updateSend() {
+        const button = composer.querySelector("[data-testid=stChatInputSubmitButton]");
+        if (!data.filesOnlyAllowed || !button?.disabled) {
+          restoreSend();
+        } else if (button !== nativeSend) {
+          restoreSend();
+          nativeSend = button;
+          fileSend = button.cloneNode(true);
+          fileSend.disabled = false;
+          fileSend.removeAttribute("data-testid");
+          fileSend.setAttribute("aria-label", "Отправить файлы");
+          fileSend.addEventListener("click", () => {
+            saveText();
+            composer.querySelector(".st-key-draft_send button")?.click();
+          });
+          button.hidden = true;
+          button.after(fileSend);
+        }
+      }
+
+      function onBlur(event) {
+        if (event.target === input()) saveText();
+      }
+
+      function beforeChatSwitch(event) {
+        if (event.target.closest('[data-testid="stSidebar"] [class*="st-key-select_"] button')) {
+          saveText();
+        }
+      }
+
+      function sendFilesWithEnter(event) {
+        if (event.target !== input() || event.key !== "Enter" || event.shiftKey ||
+            event.isComposing || !fileSend) return;
+        event.preventDefault();
+        event.stopPropagation();
+        fileSend.click();
+      }
+
+      composer.addEventListener("blur", onBlur, true);
+      composer.addEventListener("click", openPicker, true);
+      composer.addEventListener("drop", dropFiles, true);
+      composer.addEventListener("keydown", sendFilesWithEnter, true);
+      document.addEventListener("click", beforeChatSwitch, true);
+      const observer = new MutationObserver(updateSend);
+      observer.observe(composer, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"]
+      });
+      updateSend();
+      function dispose() {
+        observer.disconnect();
+        restoreSend();
+        composer.removeEventListener("blur", onBlur, true);
+        composer.removeEventListener("click", openPicker, true);
+        composer.removeEventListener("drop", dropFiles, true);
+        composer.removeEventListener("keydown", sendFilesWithEnter, true);
+        document.removeEventListener("click", beforeChatSwitch, true);
+        if (composer[mount] === dispose) delete composer[mount];
+      }
+      composer[mount] = dispose;
+      return dispose;
+    }
+    """,
+)
+
 
 def _aware(moment: datetime) -> datetime:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
@@ -175,6 +294,38 @@ def _show_date(local_moment: datetime, previous_date: date | None) -> date:
 def select(project: Project) -> None:
     st.session_state.selected_session = project.session_id
     sync_url(project)
+
+
+def _save_composer_text(item: Project, text: str) -> None:
+    if text != item.draft_text and item.draft_message_id in item.pending_messages:
+        item.draft_message_id = None
+        item.draft_message_saved = False
+        item.draft_upload_ids.clear()
+    item.draft_text = text
+
+
+def _remember_composer_text(session_id: str, bridge_key: str) -> None:
+    item = projects.get(session_id)
+    if item is None or bridge_key != f"draft_bridge_{session_id}_{item.upload_epoch}":
+        return
+    text = st.session_state.get(bridge_key, {}).get("text")
+    if isinstance(text, str):
+        _save_composer_text(item, text)
+
+
+def _save_composer_files(session_id: str, key: str) -> None:
+    item = projects.get(session_id)
+    if item is None or key != f"composer_files_{session_id}_{item.draft_picker_epoch}":
+        return
+    files = [
+        (file.name, file.getvalue(), file.type or "application/octet-stream")
+        for file in (st.session_state.get(key) or [])
+    ]
+    if files != item.draft_files and item.draft_message_id in item.pending_messages:
+        item.draft_message_id = None
+        item.draft_message_saved = False
+        item.draft_upload_ids.clear()
+    item.draft_files = files
 
 
 def sync_url(project: Project) -> None:
@@ -523,7 +674,9 @@ def render_documents() -> None:
                 st.rerun()
         if project.active:
             st.caption("Дождитесь завершения запуска")
-    if project.last_deletion is not None:
+    if project.last_deletion and any(
+        not result.confirmed for result in project.last_deletion.items
+    ):
         st.caption(project.last_deletion.summary)
         with st.expander("Результаты удаления"):
             for result in project.last_deletion.items:
@@ -532,11 +685,10 @@ def render_documents() -> None:
                 )
                 if result.detail:
                     st.caption(result.detail)
-        if any(not result.confirmed for result in project.last_deletion.items):
-            st.caption(
-                "Неподтверждённые удаления можно повторить вручную ниже. "
-                "Отсутствие документа в списке не подтверждает завершение очистки."
-            )
+        st.caption(
+            "Неподтверждённые удаления можно повторить вручную ниже. "
+            "Отсутствие документа в списке не подтверждает завершение очистки."
+        )
     for document in project.documents:
         # Prepare bytes on opening the panel, so the icon downloads in a single click.
         # Keep successful reads across reruns; file contents are immutable for a document ID.
@@ -655,8 +807,14 @@ def render_documents() -> None:
     for doc_id, filename in list(project.pending_deletes.items()) if not project.archived else []:
         st.warning(f"Неподтверждённое удаление: {filename}")
         if st.button("Повторить удаление", key=f"retry_{project.session_id}_{doc_id}"):
-            delete_document(project, api, doc_id, filename)
+            if delete_document(project, api, doc_id, filename):
+                emit_delete_notice(1)
             st.rerun()
+
+
+def emit_delete_notice(count: int) -> None:
+    if count:
+        emit_upload_notice(False, "Файл удалён." if count == 1 else "Файлы удалены.")
 
 
 def close_project_editor() -> None:
@@ -688,7 +846,9 @@ def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
         if st.button("Отмена"):
             close_bulk_confirmation()
             st.rerun()
-        confirmed = st.button("Удалить", key="confirm_bulk_delete", disabled=target.active)
+        confirmed = st.button(
+            "Удалить", key="confirm_bulk_delete", disabled=target.active, shortcut="Enter"
+        )
     if confirmed:
         bar = st.progress(0, text=f"Обработано: 0/{len(chosen)}")
 
@@ -697,7 +857,9 @@ def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
                 done / total, text=f"Обработано: {done}/{total}, {short_filename(filename)}"
             )
 
-        delete_documents(target, api, chosen, progress=update_progress)
+        report = delete_documents(target, api, chosen, progress=update_progress)
+        if report:
+            emit_delete_notice(sum(item.confirmed for item in report.items))
         close_bulk_confirmation()
         st.rerun()
 
@@ -718,9 +880,12 @@ def confirm_delete(session_id: str, doc_id: str, filename: str) -> None:
         if st.button("Отмена"):
             close_delete_confirmation()
             st.rerun()
-        confirmed = st.button("Удалить", key="confirm_single_delete", disabled=target.active)
+        confirmed = st.button(
+            "Удалить", key="confirm_single_delete", disabled=target.active, shortcut="Enter"
+        )
     if confirmed:
-        delete_document(target, api, doc_id, filename)
+        if delete_document(target, api, doc_id, filename):
+            emit_delete_notice(1)
         close_delete_confirmation()
         st.rerun()
 
@@ -935,6 +1100,40 @@ def render_user_message(message: Message, local_moment: datetime) -> None:
                         if detail:
                             st.caption(detail)
                     if bad and not project.archived:
+                        retryable = [
+                            item for item in bad if item.upload_id in project.pending_uploads
+                        ]
+                        if retryable and st.button(
+                            "Повторить отправку сохранённых файлов",
+                            key=f"retry_saved_uploads_{message.id}",
+                        ):
+                            for item in retryable:
+                                name, content, media_type = project.pending_uploads[item.upload_id]
+                                retry_message_upload(
+                                    project,
+                                    api,
+                                    message.id,
+                                    item.upload_id,
+                                    name,
+                                    content,
+                                    media_type,
+                                )
+                                refreshed_message = next(
+                                    (
+                                        current
+                                        for current in project.messages
+                                        if current.id == message.id
+                                    ),
+                                    None,
+                                )
+                                if refreshed_message and any(
+                                    current.upload_id == item.upload_id
+                                    and current.status == "uploaded"
+                                    for attachment in refreshed_message.attachments
+                                    for current in attachment.items
+                                ):
+                                    project.pending_uploads.pop(item.upload_id, None)
+                            st.rerun()
                         if st.button("Проверить загруженные", key=f"reconcile_{message.id}"):
                             check_message_uploads(project, api, message.id)
                             st.rerun()
@@ -1110,6 +1309,7 @@ def render_active_run(last_visible_date: date | None) -> None:
         local_question_time = _local_time(question_time) if question_time is not None else None
         if local_question_time is not None:
             _show_date(local_question_time, last_visible_date)
+        cancelling = run.status == RunStatus.RUNNING and run.cancel_requested_at is not None
         with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
             if question is not None:
                 render_question(question)
@@ -1120,12 +1320,12 @@ def render_active_run(last_visible_date: date | None) -> None:
                     '<div class="thinking"><span></span><span></span><span></span></div>',
                     unsafe_allow_html=True,
                 )
-                st.caption(f"{STATUS_LABELS[run.status]}…")
+                st.caption("Отменяем…" if cancelling else f"{STATUS_LABELS[run.status]}…")
                 if poll_error is not None:
                     st.error(
                         f"Статус не обновлён; последнее известное состояние сохранено. {poll_error}"
                     )
-            if st.button(
+            if not cancelling and st.button(
                 "Остановить",
                 icon=":material/stop_circle:",
                 type="tertiary",
@@ -1188,13 +1388,20 @@ with (
     if project.notices:
         for level, message in project.notices:
             getattr(st, level)(message)
-    for message_id in list(project.pending_messages):
-        if st.button("Повторить отправку", key=f"retry_message_{message_id}"):
+    for message_id, pending in list(project.pending_messages.items()):
+        if st.button(
+            "Повторить отправку", key=f"retry_message_{message_id}", disabled=project.active
+        ):
             complete = retry_pending_message(project, api, message_id)
-            emit_upload_notice(
-                not complete,
-                "Файлы загружены." if complete else "Не все файлы подтверждены.",
-            )
+            if pending["attachments"]:
+                emit_upload_notice(
+                    not complete,
+                    "Файлы загружены." if complete else "Не все файлы подтверждены.",
+                )
+            st.rerun()
+    for message_id in sorted(project.pending_runs):
+        if st.button("Проверить запуск", key=f"retry_start_{message_id}", disabled=project.active):
+            check_message_uploads(project, api, message_id)
             st.rerun()
     st.markdown('<span class="chat-history-end" hidden></span>', unsafe_allow_html=True)
     if previous_date is not None or project.run is not None:
@@ -1208,52 +1415,97 @@ elif busy:
     placeholder = "Дождитесь ответа…"
 else:
     placeholder = "Попросите проверить документы, задайте вопрос или попросите изменить…"
-# At the root of the app, chat_input is natively pinned to the viewport bottom.
-submission = st.chat_input(
-    placeholder,
-    key=f"attachments_{project.session_id}_{project.upload_epoch}",
-    accept_file=False if waiting else "multiple",
-    file_type=["pdf", "docx", "xlsx", "zip"],
-    disabled=busy or project.archived,
-)
-if submission is not None:
-    raw_text = submission if isinstance(submission, str) else submission.text
-    text = raw_text.strip()
-    files = [] if isinstance(submission, str) else submission.files
-    if not text and not files:
-        project.notices = [
-            (
-                "warning",
-                "Пустое сообщение не отправлено. "
-                "Если было выбрано вложение, оно не загрузилось. "
-                "Выберите файл заново (лимит приёма: "
-                f"{st.get_option('server.maxUploadSize')} МиБ).",
+with st.bottom:
+    with st.container(key="message_composer", gap=None):
+        # Keep visited pickers mounted so Streamlit retains pending and completed uploads.
+        picker_sessions = st.session_state.setdefault("draft_picker_sessions", {})
+        picker_sessions[project.session_id] = None
+        for session_id in list(picker_sessions):
+            item = projects.get(session_id)
+            if item is None:
+                del picker_sessions[session_id]
+                continue
+            picker_key = f"composer_files_{session_id}_{item.draft_picker_epoch}"
+            with st.container(key=f"draft_picker_{session_id}", gap=None):
+                st.file_uploader(
+                    "Прикрепить документы",
+                    type=["pdf", "docx", "xlsx", "zip"],
+                    accept_multiple_files=True,
+                    key=picker_key,
+                    disabled=item.active or item.archived,
+                    label_visibility="collapsed",
+                    on_change=_save_composer_files,
+                    args=(session_id, picker_key),
+                )
+                if session_id == project.session_id:
+                    st.html('<span class="active-draft-picker" hidden></span>')
+
+        chat_key = f"attachments_{project.session_id}_{project.upload_epoch}"
+        if st.session_state.get("visible_composer") != chat_key:
+            st.session_state.visible_composer = chat_key
+            if project.draft_text:
+                st.session_state[chat_key] = project.draft_text
+        submission = st.chat_input(
+            placeholder,
+            key=chat_key,
+            accept_file=False if waiting else "multiple",
+            file_type=["pdf", "docx", "xlsx", "zip"],
+            disabled=busy or project.archived,
+        )
+        with st.container(key="draft_send", gap=None):
+            files_submitted = st.button(
+                "Отправить", key=f"send_{project.session_id}", disabled=busy or project.archived
             )
-        ]
-        project.upload_epoch += 1
-        st.rerun()
-    if not files:
-        project.notices.clear()
-        project.upload_epoch += 1
-    if text and waiting:
-        answer_question(project, api, text)
-    elif text or files:
-        if files:
-            submit_message(
-                project,
-                api,
-                raw_text,
-                [
-                    (file.name, file.getvalue(), file.type or "application/octet-stream")
-                    for file in files
-                ],
-            )
-            partial = project.last_submission_outcome is not True
-            emit_upload_notice(
-                partial,
-                ("Не все файлы подтверждены." if partial else "Файлы загружены."),
-            )
-            sync_url(project)
+        bridge_key = f"draft_bridge_{project.session_id}_{project.upload_epoch}"
+        DRAFT_COMPOSER(
+            key=bridge_key,
+            data={
+                "text": project.draft_text,
+                "filesOnlyAllowed": bool(project.draft_files)
+                and not (waiting or busy or project.archived),
+            },
+            on_text_change=lambda: _remember_composer_text(project.session_id, bridge_key),
+        )
+
+    if submission is not None or files_submitted:
+        st.session_state.pop("visible_composer", None)
+        raw_text = project.draft_text
+        if submission is not None:
+            raw_text = submission if isinstance(submission, str) else submission.text
+        _save_composer_text(project, raw_text)
+        text = raw_text.strip()
+        files = list(project.draft_files)
+        if submission is not None and not isinstance(submission, str):
+            for file in submission.files:
+                attached = (file.name, file.getvalue(), file.type or "application/octet-stream")
+                if attached not in files:
+                    files.append(attached)
+            project.draft_files = files
+        if not text and not files:
+            project.notices = [
+                (
+                    "warning",
+                    "Пустое сообщение не отправлено. "
+                    "Если было выбрано вложение, оно не загрузилось. "
+                    "Выберите файл заново (лимит приёма: "
+                    f"{st.get_option('server.maxUploadSize')} МиБ).",
+                )
+            ]
+            st.rerun()
+        if waiting:
+            if text:
+                answer_question(project, api, text)
+            else:
+                project.notices = [("warning", "Введите ответ на вопрос.")]
         else:
-            run_id = send(text)
-    st.rerun()
+            submit_message(project, api, raw_text, files)
+            if files:
+                partial = project.last_submission_outcome is not True
+                emit_upload_notice(
+                    partial,
+                    ("Не все файлы подтверждены." if partial else "Файлы загружены."),
+                )
+            sync_url(project)
+            if project.draft_message_saved:
+                project.clear_draft()
+        st.rerun()

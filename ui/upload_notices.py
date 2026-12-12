@@ -1,4 +1,4 @@
-"""A viewport-wide queue of upload notifications."""
+"""A viewport-wide queue of document notifications."""
 
 from uuid import uuid4
 
@@ -41,7 +41,7 @@ NOTICE_JS = """
         const stack = document.createElement('div');
         stack.className = 'upload-notice-stack';
         stack.popover = 'manual';
-        stack.setAttribute('aria-label', 'Уведомления о загрузке');
+        stack.setAttribute('aria-label', 'Уведомления о документах');
         parentElement.append(stack);
         const timers = [];
 

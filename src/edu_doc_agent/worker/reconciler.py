@@ -9,6 +9,7 @@ from arq.constants import result_key_prefix
 from redis.exceptions import RedisError
 
 from edu_doc_agent.dao import ReconciledRun, SessionRunDAO
+from edu_doc_agent.dao.storage import LocalFileStorage
 from edu_doc_agent.job_ids import process_session_job_id
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ class ReconcileReport:
     failed_count: int
     requeued_count: int
     enqueued_count: int
+    cancelled_count: int = 0
 
 
 class RunReconciler:
@@ -40,6 +42,7 @@ class RunReconciler:
         max_reconcile_attempts: int = 3,
         queue_name: str | None = None,
         batch_limit: int = DEFAULT_BATCH_LIMIT,
+        workspace_storage: LocalFileStorage | None = None,
     ) -> None:
         self._dao = dao
         self._redis = redis
@@ -48,15 +51,21 @@ class RunReconciler:
         self._max_reconcile_attempts = max_reconcile_attempts
         self._queue_name = redis.default_queue_name if queue_name is None else queue_name
         self._batch_limit = batch_limit
+        self._workspace_storage = workspace_storage
 
     async def reconcile(self) -> ReconcileReport:
         """Выполняет один проход реконсиляции."""
+        cancelled_ids = await self._dao.cancel_stale_running_runs(
+            stale_running_seconds=self._stale_running_seconds,
+            limit=self._batch_limit,
+            storage=self._workspace_storage,
+        )
         try:
             async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
                 await self._redis.ping()
         except (RedisError, TimeoutError):
             logger.warning("Пропуск реконсиляции: Redis недоступен")
-            return ReconcileReport(failed_count=0, requeued_count=0, enqueued_count=0)
+            return ReconcileReport(0, 0, 0, len(cancelled_ids))
 
         failed_ids = await self._dao.fail_exhausted_stale_running_runs(
             stale_running_seconds=self._stale_running_seconds,
@@ -86,7 +95,9 @@ class RunReconciler:
             try:
                 enqueued_count += await self._enqueue_run(run)
             except (RedisError, TimeoutError):
-                return ReconcileReport(len(failed_ids), requeued_count, enqueued_count)
+                return ReconcileReport(
+                    len(failed_ids), requeued_count, enqueued_count, len(cancelled_ids)
+                )
 
         # Проверяем зависшие 'queued': если джоба ещё в очереди Redis — не трогаем.
         queued_candidates = await self._dao.list_stale_queued_runs(
@@ -163,6 +174,7 @@ class RunReconciler:
             failed_count=len(failed_ids),
             requeued_count=requeued_count,
             enqueued_count=enqueued_count,
+            cancelled_count=len(cancelled_ids),
         )
 
     async def _enqueue_run(self, run: ReconciledRun) -> bool:

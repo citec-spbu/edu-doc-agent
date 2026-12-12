@@ -53,6 +53,7 @@ class Run(BaseModel):
     reply: str | None = None
     files: list[Document] = []
     error_message: str | None = None
+    cancel_requested_at: datetime | None = None
 
 
 class Message(BaseModel):
@@ -167,8 +168,25 @@ class Project:
     archived: bool = False
     pinned: bool = False
     pending_messages: dict[str, dict] = field(default_factory=dict)
+    pending_runs: set[str] = field(default_factory=set)
     last_submitted_message_id: str | None = None
     last_submission_outcome: bool | None = None
+    draft_text: str = ""
+    draft_files: list[tuple[str, bytes, str]] = field(default_factory=list)
+    draft_picker_epoch: int = 0
+    draft_message_id: str | None = None
+    draft_message_saved: bool = False
+    draft_upload_ids: dict[str, str] = field(default_factory=dict)
+    pending_uploads: dict[str, tuple[str, bytes, str]] = field(default_factory=dict)
+
+    def clear_draft(self) -> None:
+        self.draft_text = ""
+        self.draft_files = []
+        self.draft_message_id = None
+        self.draft_message_saved = False
+        self.draft_upload_ids.clear()
+        self.upload_epoch += 1
+        self.draft_picker_epoch += 1
 
     @classmethod
     def from_session(cls, session: SessionMetadata) -> "Project":

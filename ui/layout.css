@@ -547,3 +547,10 @@ body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-des
     max-width: 860px;
     margin-inline: auto;
 }
+.st-key-message_composer .st-key-draft_send,
+.st-key-message_composer [class*="st-key-draft_bridge_"],
+.st-key-message_composer [class*="st-key-draft_picker_"]:not(:has(.active-draft-picker)),
+.st-key-message_composer [class*="st-key-draft_picker_"]:not(:has([data-testid="stFileChips"])),
+.st-key-message_composer [data-testid="stChatInputSubmitButton"][hidden] {
+    display: none;
+}

@@ -27,6 +27,7 @@ async def process_session_task(
         dao=ctx["dao"],
         heartbeat_interval=ctx.get("heartbeat_interval", 30.0),
         lease_timeout=ctx.get("stale_running_seconds", 120.0),
+        workspace_storage=ctx.get("graph_workspace_storage"),
     )
     logic = GraphSessionAdapter(
         graph=ctx["graph"],
@@ -57,10 +58,12 @@ async def reconcile_stale_runs_task(ctx: dict[str, Any]) -> dict[str, int]:
         stale_queued_seconds=ctx.get("stale_queued_seconds", 120.0),
         max_reconcile_attempts=ctx.get("max_reconcile_attempts", 3),
         queue_name=ctx.get("queue_name"),
+        workspace_storage=ctx.get("graph_workspace_storage"),
     )
     report = await reconciler.reconcile()
     return {
         "failed_count": report.failed_count,
         "requeued_count": report.requeued_count,
         "enqueued_count": report.enqueued_count,
+        "cancelled_count": report.cancelled_count,
     }

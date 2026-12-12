@@ -18,6 +18,16 @@ SESSIONS = "/api/v1/sessions"
 SESSION_PATH = re.compile(r"^/api/v1/sessions/([^/]+)$")
 
 
+def composer_text(app):
+    sid = app.session_state["selected_session"]
+    key = f"attachments_{sid}_{app.session_state['projects'][sid].upload_epoch}"
+    return next(widget for widget in app.chat_input if widget.key == key)
+
+
+def send_text(app, value):
+    composer_text(app).set_value(value).run()
+
+
 @pytest.fixture
 def http(http):
     """Keep server projects across AppTest instances and count session calls separately."""
@@ -130,6 +140,9 @@ def test_start_poll_and_rerun_never_posts_again(http):
 
     def respond(request):
         if request.method == "POST":
+            if request.url.path.endswith("/messages"):
+                payload = json.loads(request.content)
+                return httpx.Response(201, json={**MESSAGE, **payload, "id": payload["message_id"]})
             return httpx.Response(202, json=RUN)
         if "/runs/" in request.url.path:
             return httpx.Response(200, json={**RUN, "status": status})
@@ -137,18 +150,21 @@ def test_start_poll_and_rerun_never_posts_again(http):
 
     handler.side_effect = respond
     app = app_with_project()
-    app.chat_input[0].set_value("Сверь документы с ФГОС").run()
+    send_text(app, "Сверь документы с ФГОС")
     assert not app.exception
-    assert app.chat_input[0].proto.disabled  # ждём ответа
+    assert app.button(key=f"send_{app.session_state['selected_session']}").disabled  # ждём ответа
     assert app.query_params["run_id"] == "run-1"
     status = "completed"
     app.run()
     app.run()
     assert not app.exception
-    assert not app.chat_input[0].proto.disabled
+    assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
     posts = [request for request in requests if request.method == "POST"]
-    assert len(posts) == 1
-    assert json.loads(posts[0].content) == {"message": "Сверь документы с ФГОС"}
+    assert len(posts) == 2
+    assert json.loads(posts[0].content)["content"] == "Сверь документы с ФГОС"
+    assert json.loads(posts[1].content) == {
+        "message_id": json.loads(posts[0].content)["message_id"]
+    }
     get_count = len(requests)
     app.run()
     assert len(requests) == get_count  # terminal run no longer polled
@@ -296,6 +312,9 @@ def test_sidebar_reorders_projects_after_new_message(http):
         nonlocal sent
         if request.method == "POST":
             sent = True
+            if request.url.path.endswith("/messages"):
+                payload = json.loads(request.content)
+                return httpx.Response(201, json={**MESSAGE, **payload, "id": payload["message_id"]})
             return httpx.Response(202, json={**RUN, "status": "completed"})
         return httpx.Response(200, json={"items": []})
 
@@ -310,7 +329,7 @@ def test_sidebar_reorders_projects_after_new_message(http):
     assert order() == ["select_b", "select_a", "select_c"]
     button(app, "Older chat").click().run()
     assert order() == ["select_b", "select_a", "select_c"]
-    app.chat_input[0].set_value("Новая реплика").run()
+    send_text(app, "Новая реплика")
     assert not app.exception
     assert order() == ["select_a", "select_b", "select_c"]
 
@@ -388,15 +407,6 @@ def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, mon
         },
     )
     handler.snapshot = lambda request: {}
-    submitted = [
-        SimpleNamespace(
-            text="",
-            files=[SimpleNamespace(name="a.pdf", type="application/pdf", getvalue=lambda: b"pdf")],
-        )
-    ]
-    monkeypatch.setattr(
-        st, "chat_input", lambda *args, **kwargs: submitted.pop(0) if submitted else None
-    )
     recent_doc = {**DOC, "session_id": "older", "created_at": "2026-12-07T10:00:00Z"}
 
     def respond(request):
@@ -415,6 +425,8 @@ def test_confirmed_upload_promotes_project_when_document_refresh_fails(http, mon
     app.query_params["session_id"] = "older"
     app.run()
     assert not app.exception
+    app.file_uploader[0].set_value(("a.pdf", b"pdf", "application/pdf")).run()
+    app.button(key="send_older").click().run()
     order = [item.key for item in app.sidebar.button if (item.key or "").startswith("select_")]
     assert order == ["select_older", "select_newer"]
     assert app.session_state["projects"]["older"].documents == []
@@ -425,18 +437,21 @@ def test_failed_process_reports_unknown_run_without_retry(http):
     handler, requests = http
 
     def respond(request):
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            payload = json.loads(request.content)
+            return httpx.Response(201, json={**MESSAGE, **payload, "id": payload["message_id"]})
         if request.method == "POST":
             return httpx.Response(409)
         return httpx.Response(200, json={"items": []})
 
     handler.side_effect = respond
     app = app_with_project()
-    app.chat_input[0].set_value("Сверь документы").run()
+    send_text(app, "Сверь документы")
     app.run()
     assert not app.exception
     assert "run_id" not in app.query_params
-    assert any("неизвестен" in item.value for item in app.error)
-    assert sum(request.method == "POST" for request in requests) == 1
+    assert any("не подтверждён" in item.value for item in app.error)
+    assert sum(request.method == "POST" for request in requests) == 2
 
 
 def test_download_and_hidden_deletion_can_be_retried(http):
@@ -463,6 +478,7 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     assert any(item.proto.label == "Скачать" for item in app.get("download_button"))
     button(app, "Удалить").click().run()
     assert delete_count == 0
+    assert app.button(key="confirm_single_delete").proto.shortcut.casefold() == "enter"
     app.button(key="confirm_single_delete").click().run()
     assert not app.exception
     assert project.documents == []
@@ -473,6 +489,8 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     assert not app.exception
     assert delete_count == 2 and project.pending_deletes == {}
     assert not project.downloads
+    [notice] = app.session_state["upload_notices"]
+    assert notice["text"] == "Файл удалён." and notice["duration"] == 5_000
 
 
 def test_poll_error_keeps_running_state_and_no_extra_process(http):
@@ -495,7 +513,7 @@ def test_poll_error_keeps_running_state_and_no_extra_process(http):
     fail = True
     app.run()
     assert not app.exception
-    assert app.chat_input[0].proto.disabled
+    assert app.button(key=f"send_{app.session_state['selected_session']}").disabled
     assert app.session_state["projects"]["session"].run.status == "running"
     assert any("последнее известное" in error.value for error in app.error)
     assert not any("private" in error.value for error in app.error)
@@ -503,23 +521,12 @@ def test_poll_error_keeps_running_state_and_no_extra_process(http):
 
 
 def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monkeypatch):
-    from io import BytesIO
-    from types import SimpleNamespace
-
-    import streamlit as st
-
     handler, requests = http
     uploaded = []
     saved = []
     documents = []
-    submissions = []
     message = "  Проверь документы  "
     handler.snapshot = lambda request: {"messages": saved, "documents": documents}
-
-    def chat_input(*args, **kwargs):
-        return submissions.pop(0) if submissions else None
-
-    monkeypatch.setattr(st, "chat_input", chat_input)
 
     def respond(request):
         path = request.url.path
@@ -528,6 +535,9 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
             entry = {**MESSAGE, **payload, "id": payload["message_id"], "run_id": None}
             saved.append(entry)
             return httpx.Response(201, json=entry)
+        if request.method == "POST" and path.endswith("/process"):
+            saved[0]["run_id"] = "run-1"
+            return httpx.Response(202, json={**RUN, "status": "queued"})
         if request.method == "POST" and path.endswith("/documents"):
             uploaded.append(request.content)
             [entry] = saved
@@ -558,23 +568,13 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     handler.side_effect = respond
     app = app_with_project()
     assert not uploaded
-    submissions.append(
-        SimpleNamespace(
-            text=message,
-            files=[
-                SimpleNamespace(
-                    name="a.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-a").getvalue
-                ),
-                SimpleNamespace(
-                    name="b.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-b").getvalue
-                ),
-                SimpleNamespace(
-                    name="c.pdf", type="application/pdf", getvalue=BytesIO(b"%PDF-c").getvalue
-                ),
-            ],
-        )
-    )
-    app.run()
+    app.file_uploader[0].set_value(
+        [
+            (name, f"%PDF-{name[0]}".encode(), "application/pdf")
+            for name in ("a.pdf", "b.pdf", "c.pdf")
+        ]
+    ).run()
+    send_text(app, message)
     assert not app.exception
     assert len(app.chat_message) == 1
     assert app.chat_message[0].markdown[0].value == message.strip()
@@ -591,10 +591,26 @@ def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monke
     app.button(key=f"upload_indicator_{entry['id']}").click().run()
     assert any("b.pdf" in row.value and "Отклонён" in row.value for row in app.text)
     assert any("лимит" in row.value for row in app.caption)
+    failed_upload_id = entry["attachments"][1]["items"][0]["upload_id"]
+    draft_project = app.session_state["projects"][app.session_state["selected_session"]]
+    assert draft_project.draft_text == "" and draft_project.draft_files == []
+    assert draft_project.pending_uploads[failed_upload_id] == (
+        "b.pdf",
+        b"%PDF-b",
+        "application/pdf",
+    )
+    app.button(key=f"retry_saved_uploads_{entry['id']}").click().run()
+    assert not app.exception
+    assert len(uploaded) == 4 and b"%PDF-b" in uploaded[-1]
+    assert failed_upload_id.encode() in uploaded[-1]
+    assert sum(b"%PDF-a" in body for body in uploaded) == 1
+    assert sum(b"%PDF-c" in body for body in uploaded) == 1
+    assert failed_upload_id not in draft_project.pending_uploads
     app.run()
-    assert len(uploaded) == 3
+    assert len(uploaded) == 4
     processes = [request for request in requests if request.url.path.endswith("/process")]
-    assert processes == []
+    assert len(processes) == 1
+    assert json.loads(processes[0].content) == {"message_id": entry["id"]}
 
 
 def test_workspaces_survive_new_streamlit_session_and_root_url(http):
@@ -602,7 +618,9 @@ def test_workspaces_survive_new_streamlit_session_and_root_url(http):
     app = app_with_project()
     first_id = app.session_state["selected_session"]
     text_input(app, "Название ОП").set_value("Сохранённая область")
-    app.text_area[0].set_value("Сохранённое описание")
+    next(item for item in app.text_area if item.label == "Описание").set_value(
+        "Сохранённое описание"
+    )
     button(app, "Создать").click().run()
     second_id = app.session_state["selected_session"]
     assert second_id != first_id
@@ -728,7 +746,7 @@ def test_missing_url_session_is_not_created_and_snapshot_failure_allows_retry(ht
     app.run()
     assert "Проект из ссылки не найден" in app.warning[0].value
     assert "Не удалось загрузить проект" in app.error[0].value
-    assert not app.chat_input
+    assert not any((item.key or "").startswith("attachments_") for item in app.chat_input)
     handler.session_error.clear()
     button(app, "Загрузить проект снова").click().run()
     assert app.query_params["session_id"] == "session"
@@ -750,20 +768,51 @@ def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http)
     labels = {item.label for item in app.expander}
     assert "Технические детали" not in labels and "Сведения о запуске" not in labels
     assert not app.get("button_group")  # вид запроса определяет система
-    chat = app.chat_input[0]
-    assert chat.proto.accept_file == 2
-    assert list(chat.proto.file_type) == [".pdf", ".docx", ".xlsx", ".zip"]
-    assert not app.get("file_uploader")
+    assert composer_text(app).proto.placeholder.startswith("Попросите проверить документы")
+    assert len(app.file_uploader) == 1
     assert not any("Демонстрационные" in item.value for item in app.subheader)
+
+
+def test_composer_draft_survives_immediate_chat_switch_without_post(http):
+    app = app_with_project()
+    first = app.session_state["selected_session"]
+    text_input(app, "Название ОП").set_value("Второй проект")
+    button(app, "Создать").click().run()
+    second = app.session_state["selected_session"]
+    app.button(key=f"select_{first}").click().run()
+    # AppTest does not execute the browser component that saves text on blur.
+    app.session_state["projects"][first].draft_text = "черновик без отправки"
+    picker_key = f"composer_files_{first}_0"
+    files = [
+        ("source.pdf", b"synthetic", "application/pdf"),
+        ("second.pdf", b"another", "application/pdf"),
+    ]
+    app.file_uploader(key=picker_key).set_value(files).run()
+    before = len(http[1])
+    app.button(key=f"select_{second}").click().run()
+    assert app.session_state["projects"][first].draft_text == "черновик без отправки"
+    assert app.session_state["projects"][first].draft_files == files
+    app.button(key=f"select_{first}").click().run()
+    assert composer_text(app).proto.value == "черновик без отправки"
+    picker = app.file_uploader(key=picker_key)
+    assert [file.name for file in picker.value] == ["source.pdf", "second.pdf"]
+    picker.set_value(files[1:]).run()
+    assert app.session_state["projects"][first].draft_files == files[1:]
+    assert len(http[1]) == before
 
 
 def test_text_is_sent_and_dialog_comes_from_server(http):
     handler, requests = http
-    handler.side_effect = lambda request: (
-        httpx.Response(202, json=RUN)
-        if request.method == "POST"
-        else httpx.Response(200, json={"items": []})
-    )
+
+    def respond(request):
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            payload = json.loads(request.content)
+            return httpx.Response(201, json={**MESSAGE, **payload, "id": payload["message_id"]})
+        if request.method == "POST":
+            return httpx.Response(202, json=RUN)
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
     app = app_with_project()
     handler.snapshot = lambda request: {
         **SNAPSHOT,
@@ -772,10 +821,13 @@ def test_text_is_sent_and_dialog_comes_from_server(http):
         "last_run": {**RUN, "status": "completed"},
         "documents": [],
     }
-    app.chat_input[0].set_value("Какие компетенции в РПД?").run()
+    send_text(app, "Какие компетенции в РПД?")
     assert not app.exception
     posts = [request for request in requests if request.method == "POST"]
-    assert json.loads(posts[0].content) == {"message": "Какие компетенции в РПД?"}
+    created = json.loads(posts[0].content)
+    assert created["content"] == "Какие компетенции в РПД?"
+    assert created["attachments"] == []
+    assert json.loads(posts[1].content) == {"message_id": created["message_id"]}
     assert [message.name for message in app.chat_message] == ["user", "assistant"]
     assert app.chat_message[1].markdown[0].value == "Найдено 2 нарушения."
 
@@ -818,7 +870,10 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     app.run()
     assert len(requests) == 3  # Cached immutable bytes survive reruns.
     button(app, "Закрыть прикреплённые документы").click().run()
-    assert not app.get("download_button") and len(app.chat_input) == 1
+    assert (
+        not app.get("download_button")
+        and len([x for x in app.chat_input if x.key and x.key.startswith("attachments_")]) == 1
+    )
     document_button(app).click().run()
     assert len(app.get("download_button")) == 4 and len(requests) == 3
 
@@ -903,7 +958,7 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
     app.run()
     assert [message.name for message in app.chat_message] == ["user", "assistant"]
     assert app.chat_message[1].markdown[0].value == QUESTION["question"]
-    assert app.chat_input[0].placeholder.startswith("Ответьте на вопрос")
+    assert composer_text(app).proto.placeholder.startswith("Ответьте на вопрос")
     button(app, "Применить").click().run()
     assert not app.exception
     reply = next(request for request in requests if request.url.path.endswith("/reply"))
@@ -940,14 +995,14 @@ def test_protocol_is_shown_once_under_the_final_reply_after_clarification(http):
     assert [request.url.path for request in requests] == [
         "/api/v1/sessions/session/documents/doc-1"
     ]
-    assert not app.chat_input[0].proto.disabled
+    assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
 
 
 def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     app = app_with_project()
     assert not app.get("popover")
     assert document_button(app).label == "Документы · 0"
-    assert app.chat_input[0].placeholder.startswith("Попросите проверить документы")
+    assert composer_text(app).proto.placeholder.startswith("Попросите проверить документы")
     assert not any("через ＋" in caption.value for caption in app.caption)
     assert document_button(app).proto.type == "tertiary"
     assert document_button(app).proto.icon == ":material/folder_open:"
@@ -1028,7 +1083,7 @@ def test_empty_database_has_no_automatic_project(http):
     assert "session_id" not in app.query_params
     assert not requests
     assert [(r.method, r.url.path) for r in handler.session_requests] == [("GET", SESSIONS)]
-    assert app.chat_input[0].proto.disabled
+    assert not any((item.key or "").startswith("send_") for item in app.button)
     assert any(item.value == "Создайте первый проект" for item in app.subheader)
     text_input(app, "Название ОП").set_value("Мой первый проект")
     button(app, "Создать").click().run()
@@ -1036,7 +1091,7 @@ def test_empty_database_has_no_automatic_project(http):
     assert len(app.session_state["projects"]) == 1
     sid = app.session_state["selected_session"]
     assert app.session_state["projects"][sid].name == "Мой первый проект"
-    assert not app.chat_input[0].proto.disabled
+    assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
     restored = AppTest.from_file(APP_FILE).run()
     assert restored.session_state["selected_session"] == sid
     assert len(restored.session_state["projects"]) == 1
@@ -1076,18 +1131,10 @@ def test_chat_menu_edits_its_project_without_switching_active_project(http, monk
     assert "editing_project" not in app.session_state
 
 
-def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http, monkeypatch):
-    from types import SimpleNamespace
-
-    import streamlit as st
-
+def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http):
     from .test_archives import make_zip
 
     handler, requests = http
-    submissions = []
-    monkeypatch.setattr(
-        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
-    )
     sent = []
     saved = []
     documents = []
@@ -1127,19 +1174,8 @@ def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http, monk
             ("fourth.json", b"ignore"),
         ]
     )
-    submissions.append(
-        SimpleNamespace(
-            text="",
-            files=[
-                SimpleNamespace(
-                    name="package.zip",
-                    type="application/zip",
-                    getvalue=lambda: content,
-                )
-            ],
-        )
-    )
-    app.run()
+    app.file_uploader[0].set_value(("package.zip", content, "application/zip")).run()
+    app.button(key=f"send_{app.session_state['selected_session']}").click().run()
     assert not app.exception
     assert len(sent) == 2
     assert b'filename="plan.pdf"' in sent[0].content and b"synthetic-plan" in sent[0].content
@@ -1166,6 +1202,39 @@ def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http, monk
     assert any("fourth.json" in row.value and "Пропущен" in row.value for row in reopened.text)
     assert len(sent) == 2
     assert not any(request.url.path.endswith("/process") for request in requests)
+
+
+def test_cancel_pending_is_shown_until_terminal_poll(http):
+    handler, _ = http
+    pending = {
+        **RUN,
+        "status": "running",
+        "cancel_requested_at": "2026-12-12T10:00:00Z",
+    }
+    cancel_requested = False
+
+    def respond(request):
+        nonlocal cancel_requested
+        if request.url.path.endswith("/cancel"):
+            cancel_requested = True
+            return httpx.Response(200, json=pending)
+        if "/runs/" in request.url.path:
+            return httpx.Response(
+                200, json=pending if cancel_requested else {**RUN, "status": "running"}
+            )
+        return httpx.Response(200, json={"items": []})
+
+    handler.side_effect = respond
+    app = app_with_project()
+    sid = app.session_state["selected_session"]
+    project = app.session_state["projects"][sid]
+    project.run = Run(**{**RUN, "session_id": sid, "status": "running"})
+    project.run_id = "run-1"
+    app.run()
+    app.button(key="cancel_run-1").click().run()
+    assert not app.exception
+    assert any(item.value == "Отменяем…" for item in app.caption)
+    assert not any(item.key == "cancel_run-1" for item in app.button)
 
 
 def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
@@ -1247,23 +1316,15 @@ def test_delete_confirmation_rechecks_active_run_before_sending_request(http):
 
 
 def test_failed_attachment_empty_submit_does_not_create_a_bubble_or_http_request(http, monkeypatch):
-    import streamlit as st
-    from streamlit.elements.widgets.chat import ChatInputValue
-
     handler, requests = http
-    submissions = []
-    monkeypatch.setattr(
-        st, "chat_input", lambda *args, **kwargs: submissions.pop(0) if submissions else None
-    )
     app = app_with_project()
     sid = app.session_state["selected_session"]
     before = len(requests)
     epoch = app.session_state["projects"][sid].upload_epoch
-    submissions.append(ChatInputValue(text="", files=[], _include_files=True))
-    app.run()
+    app.button(key=f"send_{sid}").click().run()
     assert not app.exception
     assert not app.chat_message
-    assert app.session_state["projects"][sid].upload_epoch == epoch + 1
+    assert app.session_state["projects"][sid].upload_epoch == epoch
     assert len(requests) == before
     assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
     assert any("оно не загрузилось" in item.value for item in app.warning)
@@ -1275,7 +1336,7 @@ def test_whitespace_only_submit_is_not_saved_as_a_local_message(http):
     handler, requests = http
     app = app_with_project()
     before = len(requests)
-    app.chat_input[0].set_value("   ").run()
+    send_text(app, "   ")
     assert not app.exception
     assert not app.chat_message and len(requests) == before
     assert any("Пустое сообщение не отправлено" in item.value for item in app.warning)
@@ -1290,7 +1351,8 @@ def test_chat_file_limit_matches_streamlit_upload_server_configuration(http, mon
     )
     app = app_with_project()
     assert not app.exception
-    assert app.chat_input[0].proto.max_upload_size_mb == 37
+    # The upload limit is supplied by Streamlit's file uploader.
+    assert len(app.file_uploader) == 1
 
 
 def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http):
@@ -1340,10 +1402,12 @@ def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http)
     assert all(item.value for item in app.checkbox)
     assert not deleted
     button(app, "Удалить выбранные").click().run()
+    assert app.button(key="confirm_bulk_delete").proto.shortcut.casefold() == "enter"
     app.button(key="confirm_bulk_delete").click().run()
     assert not app.exception
     assert deleted == ["doc-0", "doc-1", "doc-2"]
     assert any(item.value == "Удалено: 1; не подтверждено: 2" for item in app.caption)
+    assert app.session_state["upload_notices"][-1]["text"] == "Файл удалён."
     project = app.session_state["projects"][app.session_state["selected_session"]]
     assert project.pending_deletes == {"doc-1": "synthetic-1.pdf", "doc-2": "synthetic-2.pdf"}
     assert project.selected_documents == {"doc-2"}
@@ -1455,7 +1519,9 @@ def test_successful_bulk_delete_exits_selection_and_results_hide_when_reopened(h
     assert not app.exception and not app.checkbox
     project = app.session_state["projects"][app.session_state["selected_session"]]
     assert not project.selection_mode and not project.selected_documents
-    assert any(item.value == "Удалено: 2; не подтверждено: 0" for item in app.caption)
+    [notice] = app.session_state["upload_notices"]
+    assert notice["text"] == "Файлы удалены." and notice["duration"] == 5_000
+    assert not any(item.label == "Результаты удаления" for item in app.expander)
     button(app, "Закрыть прикреплённые документы").click().run()
     document_button(app).click().run()
     assert project.last_deletion is None

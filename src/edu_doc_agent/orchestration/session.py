@@ -10,8 +10,8 @@
 `run_turn` вместо заглушки бизнес-логики.
 """
 
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +27,7 @@ from sqlalchemy.engine import make_url
 from edu_doc_agent.config import Settings, get_settings
 from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
 from edu_doc_agent.orchestration.graph import build_graph
+from edu_doc_agent.orchestration.output import guard_graph_write
 from edu_doc_agent.orchestration.state import (
     Action,
     InputFile,
@@ -38,6 +39,17 @@ from edu_doc_agent.orchestration.state import (
 
 MAX_CONCURRENCY = 8  # параллельных веток проверки (вызовов LLM) в одном запуске
 POOL_SIZE = MAX_CONCURRENCY + 2
+
+
+class WorkerCheckpointSaver(AsyncPostgresSaver):
+    aput = guard_graph_write(AsyncPostgresSaver.aput)
+    aput_writes = guard_graph_write(AsyncPostgresSaver.aput_writes)
+    aprune = guard_graph_write(AsyncPostgresSaver.aprune)
+
+
+class WorkerStore(AsyncPostgresStore):
+    aput = guard_graph_write(AsyncPostgresStore.aput)
+    adelete = guard_graph_write(AsyncPostgresStore.adelete)
 
 
 class RunStateError(RuntimeError):
@@ -83,7 +95,7 @@ async def postgres_graph(
         return
     if setup:
         await setup_postgres(pool)
-    yield build_graph(AsyncPostgresSaver(pool), deps(AsyncPostgresStore(pool)))
+    yield build_graph(WorkerCheckpointSaver(pool), deps(WorkerStore(pool)))
 
 
 @dataclass
@@ -104,6 +116,7 @@ async def run_turn(
     files_are_snapshot: bool = False,
     action: Action | None = None,
     resume_seq: int = 0,
+    check_cancel: Callable[[], Awaitable[None]] | None = None,
 ) -> Turn:
     """Один шаг запуска `run_id`. `resume_seq` = 0 — новый запрос `message`; вопрос
     прежнего запуска без ответа (запуск отменён) при этом снимается. `resume_seq` = N > 0 —
@@ -133,8 +146,28 @@ async def run_turn(
         value = None  # шаг не завершён: продолжить с последнего сохранённого состояния
     else:
         return _turn(values, state.interrupts)  # итог уже есть
-    result = await graph.ainvoke(value, config)
-    return _turn(result, result.get("__interrupt__"))
+    if check_cancel is None:
+        result = await graph.ainvoke(value, config)
+        return _turn(result, result.get("__interrupt__"))
+
+    await check_cancel()
+    result = {}
+    interrupts = ()
+    async with aclosing(
+        graph.astream(
+            value, config, stream_mode="values", subgraphs=True, version="v2", durability="sync"
+        )
+    ) as stream:
+        async for chunk in stream:
+            await check_cancel()
+            if not chunk["ns"]:
+                result = chunk["data"]
+                interrupts = chunk.get("interrupts") or interrupts
+    # Фоновый checkpoint может понадобиться для повторной доставки до публикации.
+    # Оставляем только состояние, нужное для продолжения этого шага или его копирования.
+    if isinstance(graph.checkpointer, WorkerCheckpointSaver):
+        await graph.checkpointer.aprune([session_id])
+    return _turn(result, interrupts)
 
 
 def _turn(values: dict[str, Any], interrupts: Any) -> Turn:

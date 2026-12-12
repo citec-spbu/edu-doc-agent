@@ -32,6 +32,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.regulations import ClauseKey, RegulationDAO, TextMatch
 from edu_doc_agent.llm.embeddings import Embedder
 from edu_doc_agent.llm.openai_compat import LLMError
@@ -162,7 +163,7 @@ class RegulationSearch:
         if self._embedder is None:
             return None
         try:
-            (embedding,) = await asyncio.to_thread(self._embedder.embed, [query])
+            (embedding,) = await run_in_thread(self._embedder.embed, [query])
         except LLMError as error:
             logger.warning("эмбеддинги недоступны, только полнотекстовый поиск: %s", error)
             return None

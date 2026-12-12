@@ -7,7 +7,6 @@
 репортеру не передаётся: на вопросы отвечает Q&A-агент, репортер лишь пересказывает, что сделано.
 """
 
-import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import datetime
@@ -16,10 +15,12 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.draft import RESOLVES
 from edu_doc_agent.orchestration.edits import edit_text
+from edu_doc_agent.orchestration.output import save_output
 from edu_doc_agent.orchestration.program import load_program
 from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
 from edu_doc_agent.orchestration.stores import Change
@@ -272,7 +273,7 @@ async def save_protocol(
     )
     filename = f"Протокол проверки {created:%Y-%m-%d %H-%M}.docx"
     try:
-        content = await asyncio.to_thread(
+        content = await run_in_thread(
             protocol_docx,
             header,
             findings,
@@ -280,8 +281,12 @@ async def save_protocol(
             resolved=order(resolved),
             fixes=fixes,
         )
-        key = await deps.storage.save(
-            session_id=session_id, doc_id=f"protocol-{run_id}", filename=filename, content=content
+        key = await save_output(
+            deps.storage,
+            session_id=session_id,
+            doc_id=f"protocol-{run_id}",
+            filename=filename,
+            content=content,
         )
     except FileStorageError:
         logger.exception("протокол проверки не сохранён")

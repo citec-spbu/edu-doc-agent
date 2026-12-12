@@ -29,6 +29,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.extraction.llm_extract import normalize
 from edu_doc_agent.orchestration.checker import check_rule
 from edu_doc_agent.orchestration.deps import GraphDeps
@@ -211,7 +212,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 if _title_matches(c.data.title, scope["courses"])
             }
             rules = [r for r in rules if r.applies_to != "program"]
-        checked = await asyncio.to_thread(
+        checked = await run_in_thread(
             check_with_code,
             rules,
             program,

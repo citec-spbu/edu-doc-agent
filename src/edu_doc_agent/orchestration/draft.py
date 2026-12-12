@@ -6,7 +6,6 @@
 придумывает.
 """
 
-import asyncio
 import dataclasses
 import re
 from collections.abc import Sequence
@@ -16,6 +15,7 @@ from typing import get_args
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.extraction.codes import canonical_code
 from edu_doc_agent.extraction.curriculum import CurriculumPlan
 from edu_doc_agent.extraction.models import RPDExtraction
@@ -111,7 +111,7 @@ async def review_draft(
     affected = {e.document_id for e in edits}
     old, new = [
         _violations(
-            await asyncio.to_thread(
+            await run_in_thread(
                 check_with_code,
                 rules,
                 p,

@@ -2,12 +2,52 @@
 
 import asyncio
 import importlib
+from threading import Event
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
+from edu_doc_agent.async_work import drain_thread_operations, run_in_thread
 from tests.fakes import InMemorySessionRunDAO
+
+
+def test_requested_cancellation_waits_for_thread_and_discards_result(monkeypatch) -> None:
+    runner_module = importlib.import_module("edu_doc_agent.worker.runner")
+    monkeypatch.setattr(runner_module, "_CANCEL_POLL_INTERVAL", 0.01)
+
+    async def scenario() -> None:
+        dao = InMemorySessionRunDAO()
+        run = await dao.create_queued_run("thread")
+        entered, stopping = asyncio.Event(), asyncio.Event()
+        release = Event()
+        loop = asyncio.get_running_loop()
+
+        def sync_work() -> None:
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(timeout=2)
+
+        async def logic(session_id: str) -> None:
+            async with drain_thread_operations():
+                try:
+                    await run_in_thread(sync_work)
+                finally:
+                    stopping.set()
+
+        task = asyncio.create_task(
+            runner_module.SessionRunner(dao).execute("thread", run.id, logic)
+        )
+        try:
+            await entered.wait()
+            await dao.cancel_run("thread", run.id)
+            await stopping.wait()
+            assert run.status == "running"
+            assert not task.done()
+        finally:
+            release.set()
+        assert (await task)["status"] == "cancelled"
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=4))
 
 
 @pytest.mark.parametrize("commit_before_pause", [False, True])

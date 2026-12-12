@@ -40,6 +40,9 @@ CHIPS_CSS = """
 """
 CHIPS_JS = """
       export default function({ data, setTriggerValue, parentElement }) {
+        const mount = Symbol.for('edu-doc-agent.chat-attachment-chips');
+        const host = parentElement.host || parentElement;
+        host[mount]?.();
         const root = document.createElement('div');
         const chips = document.createElement('div');
         chips.className = 'chips';
@@ -142,11 +145,14 @@ CHIPS_JS = """
         });
         observer.observe(root);
         update();
-        return () => {
+        function dispose() {
           observer.disconnect();
           cancelAnimationFrame(frame);
           root.remove();
-        };
+          if (host[mount] === dispose) delete host[mount];
+        }
+        host[mount] = dispose;
+        return dispose;
       }
 """
 

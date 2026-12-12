@@ -132,6 +132,9 @@ class RunStatusResponse(BaseModel):
         ..., description="Идентификатор диалога/сессии пользователя (thread_id)"
     )
     status: str = Field(..., description="Канонический статус запуска в БД")
+    cancel_requested_at: datetime | None = Field(
+        default=None, description="Время принятия запроса на отмену"
+    )
     question: PendingQuestionResponse | None = Field(
         default=None,
         description="Уточняющий вопрос графа (заполнен при status='waiting_for_input')",

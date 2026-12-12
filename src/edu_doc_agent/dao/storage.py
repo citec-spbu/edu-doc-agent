@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from edu_doc_agent.async_work import run_in_thread
+
 _SAFE_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 _MAX_COMPONENT_BYTES = 255
@@ -226,7 +228,22 @@ class LocalFileStorage:
                         )
             return sorted(keys)
 
-        return await asyncio.to_thread(scan)
+        return await run_in_thread(scan)
+
+    async def delete_workspace_files(self, workspace: str) -> None:
+        """Удаляет файлы из выделенного каталога неподтверждённого шага графа."""
+        parts = _key_parts(self.key_for(workspace, "workspace", "marker"))
+
+        def clear() -> None:
+            try:
+                with self._open_parent(parts) as parent:
+                    for name in os.listdir(parent):
+                        with suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                return
+
+        await _finish_file_change(clear)
 
     def resolve_path(self, storage_key: str) -> Path:
         """Возвращает путь для осмотра. Файловые операции работают через дескрипторы."""
@@ -328,7 +345,7 @@ class LocalFileStorage:
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise StorageFileNotFoundError(missing) from exc
 
-        return await asyncio.to_thread(_read)
+        return await run_in_thread(_read)
 
     async def exists(self, storage_key: str) -> bool:
         parts = _key_parts(storage_key)
@@ -340,7 +357,7 @@ class LocalFileStorage:
             except (FileNotFoundError, NotADirectoryError):
                 return False
 
-        return await asyncio.to_thread(_exists)
+        return await run_in_thread(_exists)
 
     async def delete(self, storage_key: str) -> bool:
         parts = _key_parts(storage_key)

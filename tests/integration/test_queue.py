@@ -549,7 +549,7 @@ def test_reconciler_recovers_resume_step_through_real_arq(
     asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 
 
-def test_cancel_queued_run_skips_job_and_conflicts_with_running(
+def test_cancel_queued_run_skips_job_and_running_worker_stops(
     redis_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tasks = importlib.import_module("edu_doc_agent.worker.tasks")
@@ -576,7 +576,12 @@ def test_cancel_queued_run_skips_job_and_conflicts_with_running(
                 run_url = f"{session_url}/runs/{run_id}"
                 cancelled = await client.post(f"{run_url}/cancel")
                 assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancelled"
-                assert (await client.post(f"{run_url}/cancel")).status_code == 409
+                repeated = await client.post(f"{run_url}/cancel")
+                assert repeated.status_code == 200
+                assert (
+                    repeated.json()["cancel_requested_at"]
+                    == cancelled.json()["cancel_requested_at"]
+                )
                 assert (await _run_dialog_job(pool, name, run_id))["status"] == "skipped"
                 assert not started.is_set()
 
@@ -589,11 +594,14 @@ def test_cancel_queued_run_skips_job_and_conflicts_with_running(
                     job = jobs.create_task(_run_dialog_job(pool, name, next_id))
                     try:
                         await asyncio.wait_for(started.wait(), timeout=3)
-                        assert (await client.post(f"{next_url}/cancel")).status_code == 409
-                        assert (await client.get(next_url)).json()["status"] == "running"
+                        requested = await client.post(f"{next_url}/cancel")
+                        assert requested.status_code == 200
+                        assert requested.json()["status"] == "running"
+                        assert requested.json()["cancel_requested_at"]
+                        assert (await job)["status"] == "cancelled"
                     finally:
                         finish.set()
-                assert job.result()["status"] == "completed"
+                assert (await client.get(next_url)).json()["status"] == "cancelled"
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=15))
 

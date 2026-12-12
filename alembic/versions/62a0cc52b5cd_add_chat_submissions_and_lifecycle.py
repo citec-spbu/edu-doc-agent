@@ -18,6 +18,9 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    op.add_column("runs", sa.Column("cancel_requested_at", sa.DateTime(timezone=True)))
+    op.add_column("runs", sa.Column("graph_thread_id", sa.Text()))
+    op.add_column("runs", sa.Column("active_graph_thread_id", sa.Text()))
     op.drop_constraint("ck_sessions_status", "sessions", type_="check")
     op.create_check_constraint(
         "ck_sessions_status", "sessions", "status IN ('active', 'archived', 'deleted')"
@@ -48,6 +51,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_column("runs", "active_graph_thread_id")
+    op.drop_column("runs", "graph_thread_id")
+    op.drop_column("runs", "cancel_requested_at")
     op.drop_column("messages", "upload_receipts")
     op.drop_column("messages", "submission_fingerprint")
     op.drop_column("messages", "attachments")

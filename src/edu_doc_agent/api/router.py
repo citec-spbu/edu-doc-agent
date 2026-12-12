@@ -160,6 +160,7 @@ def _build_run_status_response(
         run_id=run.id,
         session_id=run.session_id,
         status=run.status,
+        cancel_requested_at=run.cancel_requested_at,
         question=question,
         reply=reply if run.status == "completed" else None,
         files=files,
@@ -535,18 +536,14 @@ async def cancel_run(
     session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
     run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
     document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
 ) -> RunStatusResponse:
-    """Атомарно отменяет запуск в статусе waiting_for_input или queued."""
+    """Запрашивает отмену running или сразу отменяет queued / waiting_for_input."""
     validate_session_id(session_id)
 
     try:
         run = await dao.cancel_run(session_id=session_id, run_id=run_id)
-    except InvalidRunStateError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Нельзя отменить запуск в текущем статусе.",
-        ) from exc
     except SessionReadOnlyError as exc:
         raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
 
@@ -557,7 +554,12 @@ async def cancel_run(
         )
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
-    return _build_run_status_response(run, reply=None, output_docs=output_docs)
+    reply = None
+    if run.status == "completed":
+        reply = await message_dao.get_message_content(
+            session_id=session_id, run_id=run_id, role="assistant", sequence=run.resume_seq
+        )
+    return _build_run_status_response(run, reply=reply, output_docs=output_docs)
 
 
 @router.patch(

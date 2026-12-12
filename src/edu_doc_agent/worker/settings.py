@@ -40,6 +40,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["document_dao"] = DocumentDAO()
     ctx["message_dao"] = MessageDAO()
     ctx["storage"] = storage
+    ctx["graph_workspace_storage"] = storage
     ctx["max_tries"] = MAX_TRIES
     ctx["heartbeat_interval"] = current_settings.run_heartbeat_interval_seconds
     ctx["stale_running_seconds"] = current_settings.run_stale_running_seconds
