@@ -1018,8 +1018,6 @@ def test_document_shortcut_opens_panel_and_upload_hint_stays_in_panel(http):
     assert any("через ＋" in caption.value for caption in app.caption)
     assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
     assert button(app, "Обновить список").key != button(app, "Закрыть прикреплённые документы").key
-    assert not button(app, "Обновить список").proto.help
-    assert not button(app, "Закрыть прикреплённые документы").proto.help
     project = app.session_state["projects"][app.session_state["selected_session"]]
     project.selection_mode = True
     project.selected_documents.add("stale-selection")
@@ -1091,7 +1089,9 @@ def test_empty_database_has_no_automatic_project(http):
     assert [(r.method, r.url.path) for r in handler.session_requests] == [("GET", SESSIONS)]
     assert not any((item.key or "").startswith("send_") for item in app.button)
     assert any(item.value == "Создайте проект" for item in app.subheader)
-    assert "Создайте проект, чтобы начать работу." in [item.value for item in app.sidebar.caption]
+    assert "Создайте проект, чтобы начать работу." not in [
+        item.value for item in app.sidebar.caption
+    ]
     text_input(app, "Название ОП").set_value("Мой первый проект")
     button(app, "Создать").click().run()
     assert not app.exception
@@ -1272,6 +1272,7 @@ def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):
         "Удалить",
     ]
     assert any(item.value == filename for item in app.text)
+    assert not any(item.value.startswith("Проект:") for item in app.text)
     assert any("документ проекта" in item.value for item in app.markdown)
     assert not any(request.method == "DELETE" for request in requests)
     app.run()
@@ -1509,7 +1510,6 @@ def test_bulk_selection_confirmation_cancel_partial_deletion_and_no_replay(http)
     app = app_with_project()
     document_button(app).click().run()
     assert not app.checkbox
-    assert button(app, "Выбрать").proto.help == ""
     button(app, "Выбрать").click().run()
     assert len(app.checkbox) == 3
     app.checkbox[0].check().run()

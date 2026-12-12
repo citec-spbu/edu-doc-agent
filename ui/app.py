@@ -894,7 +894,6 @@ def confirm_bulk_delete(session_id: str, chosen: list[tuple[str, str]]) -> None:
 def confirm_delete(session_id: str, doc_id: str, filename: str) -> None:
     target = projects[session_id]
     st.write("Будет удалён документ проекта:")
-    st.text(f"Проект: {target.name}")
     st.text(filename)
     st.caption(
         "Удаляется документ этого проекта вместе с файлом. "
@@ -1011,9 +1010,6 @@ with st.sidebar:
 
     if st.session_state.get("project_action_error"):
         st.error(st.session_state.pop("project_action_error"))
-
-    if project is None:
-        st.caption("Создайте проект, чтобы начать работу.")
 
 editing_project = st.session_state.get("editing_project")
 if editing_project in projects:

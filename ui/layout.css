@@ -392,8 +392,8 @@
     clip-path: inset(50%);
 }
 @media (hover: hover) {
-    [data-testid="stSidebar"] [class*="st-key-project_row_"]:not(:hover, :focus-within)
-    [data-testid="stColumn"]:not(:first-child) button[kind="tertiary"] {
+    [data-testid="stSidebar"] [class*="st-key-project_row_"]:not(:hover)
+    [class*="st-key-pin_"] button[kind="tertiary"]:not(:focus-visible) {
         opacity: 0;
         pointer-events: none;
     }
@@ -444,28 +444,33 @@
 .st-key-selection_toolbar {
     padding: 0.2rem 0;
 }
+.st-key-confirm_single_delete [aria-label="Shortcut Enter"] {
+    display: none;
+}
+.st-key-confirm_single_delete button:enabled:hover {
+    background-color: #b91c1c;
+    border-color: #b91c1c;
+    color: #fff;
+}
 /* Native caption negative margins assume Streamlit's larger default vertical gaps. */
 .st-key-attachments_panel [data-testid="stCaptionContainer"] {
     margin-bottom: 0 !important;
 }
-/* Tooltips are rendered outside the drawer, so size them against the viewport.
-   Filenames can run for hundreds of characters without a word break. */
-[role="tooltip"] [data-testid="stTooltipContent"] {
+/* Keep the same compact style for every Streamlit help tooltip, including long filenames. */
+[role="tooltip"] > [data-testid="stTooltipContent"] {
     max-width: min(28rem, calc(100vw - 1rem));
     overflow-wrap: anywhere;
-}
-/* Drawer tooltips share compact spacing even though Streamlit renders them in a portal. */
-body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
-    [data-testid="stTooltipContent"] {
     padding: 2px;
 }
-body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
-    [data-testid="stTooltipContent"] * {
+/* Streamlit can leave a closing tooltip mounted after clearing its trigger's aria-describedby. */
+[role="tooltip"][data-exiting]:has(> [data-testid="stTooltipContent"]) {
+    display: none;
+}
+[role="tooltip"] > [data-testid="stTooltipContent"] * {
     font-size: 10px;
 }
 /* Streamlit offsets paragraph margins on their Markdown container. */
-body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
-    [data-testid="stTooltipContent"] :is([data-testid="stMarkdownContainer"], p) {
+[role="tooltip"] > [data-testid="stTooltipContent"] :is([data-testid="stMarkdownContainer"], p) {
     margin-bottom: 0;
 }
 

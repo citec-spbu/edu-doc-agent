@@ -24,6 +24,7 @@ MENU_CSS = """
         box-shadow: 0 .25rem .9rem rgb(0 0 0 / 28%);
         list-style: none;
     }
+    .chat-menu:popover-open:not([data-positioned]) { visibility: hidden; }
     .chat-menu-action {
         display: flex; align-items: center; gap: .55rem; width: 100%;
         padding: .35rem .55rem; border: 0; border-radius: .3rem; background: transparent;
@@ -45,6 +46,7 @@ MENU_JS = """
     export default function({ data, parentElement, setTriggerValue }) {
         // A Streamlit rerun can invoke the renderer again in the same shadow root.
         mountedMenus.get(parentElement)?.();
+        const row = (parentElement.host || parentElement).closest('[class*="st-key-project_row_"]');
         const trigger = document.createElement('button');
         trigger.type = 'button';
         trigger.className = 'chat-menu-trigger';
@@ -101,6 +103,7 @@ MENU_JS = """
             const left = Math.max(8, Math.min(anchor.right - width, innerWidth - width - 8));
             menu.style.left = `${left}px`;
             menu.style.top = `${Math.max(8, top)}px`;
+            menu.setAttribute('data-positioned', '');
         }
 
         function open(last = false) {
@@ -113,6 +116,9 @@ MENU_JS = """
             if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
             event.preventDefault();
             open(event.key === 'ArrowUp');
+        });
+        menu.addEventListener('beforetoggle', event => {
+            if (event.newState === 'open') menu.removeAttribute('data-positioned');
         });
         menu.addEventListener('toggle', () => {
             trigger.setAttribute('aria-expanded', String(isOpen()));
@@ -145,9 +151,15 @@ MENU_JS = """
         });
         window.addEventListener('resize', position);
         window.addEventListener('scroll', position, true);
+        function keepPinFocusForKeyboard(event) {
+            const button = event.target.closest('button');
+            if (button?.closest('[class*="st-key-pin_"]')) event.preventDefault();
+        }
+        row?.addEventListener('mousedown', keepPinFocusForKeyboard);
         function dispose() {
             window.removeEventListener('resize', position);
             window.removeEventListener('scroll', position, true);
+            row?.removeEventListener('mousedown', keepPinFocusForKeyboard);
             trigger.remove();
             menu.remove();
             if (mountedMenus.get(parentElement) === dispose) mountedMenus.delete(parentElement);
