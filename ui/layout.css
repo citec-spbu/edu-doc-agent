@@ -26,6 +26,7 @@
     background: var(--st-sidebar-background-color, var(--st-secondary-background-color, light-dark(#f0f2f6, #262730)));
 }
 [data-testid="stHeaderActionElements"] a[aria-label="Link to heading"],
+[data-testid="stHeader"] [data-testid="stStatusWidget"]:has([data-testid="stStatusWidgetRunningIcon"]),
 .st-key-attachments_drawer_escape,
 [class*="st-key-chat_scroll_date_"],
 .st-key-conversation > [data-testid="stElementContainer"]:has(.chat-history-end) {
@@ -566,6 +567,7 @@
 .st-key-message_composer [class*="st-key-draft_bridge_"],
 .st-key-message_composer [class*="st-key-draft_picker_"]:not(:has(.active-draft-picker)),
 .st-key-message_composer [class*="st-key-draft_picker_"]:not(:has([data-testid="stFileChips"])),
+.st-key-message_composer [data-testid="stChatInputFileUploadButton"][hidden],
 .st-key-message_composer [data-testid="stChatInputSubmitButton"][hidden] {
     display: none;
 }

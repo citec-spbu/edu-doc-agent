@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from ui.api_client import APIClient, APIError
-from ui.models import Document, Project, Run, Snapshot
+from ui.models import Document, Project, Run, SessionMetadata, Snapshot, reconcile_projects
 from ui.workspace import (
     answer_question,
     cancel_run,
@@ -18,6 +18,40 @@ from ui.workspace import (
 )
 
 from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
+
+
+def test_sidebar_reconciliation_applies_lifecycle_metadata_and_removes_deleted_chats():
+    project = Project("session", "Local", draft_text="keep draft")
+    projects = {project.session_id: project}
+
+    _, changed = reconcile_projects(
+        projects,
+        [
+            SessionMetadata(
+                session_id="session",
+                title="Renamed",
+                status="archived",
+                pinned=True,
+                updated_at=datetime(2026, 12, 12, tzinfo=UTC),
+            ),
+            SessionMetadata(session_id="new", title="New chat"),
+        ],
+    )
+    assert changed and projects["session"] is project
+    assert project.name == "Renamed" and project.archived and project.pinned
+    assert project.draft_text == "keep draft" and "new" in projects
+
+    removed, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active", pinned=False)],
+    )
+    assert changed and removed == {"new"} and not project.archived and not project.pinned
+
+    removed, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active")],
+    )
+    assert not changed and not removed and set(projects) == {"session"}
 
 
 def test_partial_upload_and_server_list():
@@ -407,6 +441,22 @@ def test_retry_pending_text_only_message_processes_stable_id_and_clears_draft():
     api.process.assert_called_once_with("session", message_id="stable-message")
     assert project.draft_text == "" and project.draft_message_id is None
     assert "stable-message" not in project.pending_messages
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "waiting_for_input"])
+def test_check_message_uploads_respects_active_run_discovered_on_refresh(status):
+    api = Mock(spec=APIClient)
+    project = Project("session", "Local")
+    message = {**MESSAGE, "run_id": None}
+    api.snapshot.return_value = Snapshot(
+        **{**SNAPSHOT, "messages": [message], "active_run": {**RUN, "status": status}}
+    )
+
+    assert not check_message_uploads(project, api, message["id"])
+
+    assert project.active
+    api.process.assert_not_called()
+    api.create_message.assert_not_called()
 
 
 def test_lost_process_response_is_reconciled_by_saved_message_id():

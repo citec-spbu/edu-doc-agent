@@ -225,3 +225,39 @@ class Project:
     @property
     def active(self) -> bool:
         return self.run is not None and self.run.status in ACTIVE_STATUSES
+
+
+def reconcile_projects(
+    projects: dict[str, Project], sessions: list[SessionMetadata]
+) -> tuple[set[str], bool]:
+    """Merge a server sidebar listing while retaining each tab's local project state."""
+    available = {session.session_id: session for session in sessions if session.status != "deleted"}
+    removed = projects.keys() - available.keys()
+    changed = bool(removed)
+    for session_id, session in available.items():
+        project = projects.get(session_id)
+        if project is None:
+            projects[session_id] = Project.from_session(session)
+            changed = True
+            continue
+        previous = (
+            project.name,
+            project.description,
+            project.archived,
+            project.pinned,
+            project.created_at,
+            project.updated_at,
+        )
+        project.apply_metadata(session)
+        current = (
+            project.name,
+            project.description,
+            project.archived,
+            project.pinned,
+            project.created_at,
+            project.updated_at,
+        )
+        changed |= previous != current
+    for session_id in removed:
+        del projects[session_id]
+    return set(removed), changed

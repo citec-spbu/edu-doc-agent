@@ -28,6 +28,40 @@ def send_text(app, value):
     composer_text(app).set_value(value).run()
 
 
+def _refresh_component(app, monkeypatch, key_prefix):
+    """Deliver one browser refresh trigger for a specific component in AppTest."""
+    register_component = st.components.v2.component
+    triggered = False
+
+    def component(name, **kwargs):
+        mount = register_component(name, **kwargs)
+        if name != "chat_refresh":
+            return mount
+
+        def refresh(**options):
+            nonlocal triggered
+            state = mount(**options)
+            if not triggered and options["key"].startswith(key_prefix):
+                triggered = True
+                return {"refresh": True}
+            return state
+
+        return refresh
+
+    with monkeypatch.context() as patch:
+        patch.setattr(st.components.v2, "component", component)
+        app.run()
+    assert triggered
+
+
+def refresh_chat(app, monkeypatch):
+    _refresh_component(app, monkeypatch, "chat_refresh_")
+
+
+def refresh_sidebar(app, monkeypatch):
+    _refresh_component(app, monkeypatch, "sidebar_refresh")
+
+
 @pytest.fixture
 def http(http):
     """Keep server projects across AppTest instances and count session calls separately."""
@@ -134,9 +168,8 @@ def app_with_project():
     return app
 
 
-def test_start_poll_and_rerun_never_posts_again(http):
+def test_start_poll_and_rerun_never_posts_again(http, monkeypatch):
     handler, requests = http
-    status = "running"
 
     def respond(request):
         if request.method == "POST":
@@ -144,8 +177,6 @@ def test_start_poll_and_rerun_never_posts_again(http):
                 payload = json.loads(request.content)
                 return httpx.Response(201, json={**MESSAGE, **payload, "id": payload["message_id"]})
             return httpx.Response(202, json=RUN)
-        if "/runs/" in request.url.path:
-            return httpx.Response(200, json={**RUN, "status": status})
         return httpx.Response(200, json={"items": []})
 
     handler.side_effect = respond
@@ -154,8 +185,8 @@ def test_start_poll_and_rerun_never_posts_again(http):
     assert not app.exception
     assert app.button(key=f"send_{app.session_state['selected_session']}").disabled  # ждём ответа
     assert app.query_params["run_id"] == "run-1"
-    status = "completed"
-    app.run()
+    handler.snapshot = {"last_run": {**RUN, "status": "completed"}}
+    refresh_chat(app, monkeypatch)
     app.run()
     assert not app.exception
     assert not app.button(key=f"send_{app.session_state['selected_session']}").disabled
@@ -165,9 +196,184 @@ def test_start_poll_and_rerun_never_posts_again(http):
     assert json.loads(posts[1].content) == {
         "message_id": json.loads(posts[0].content)["message_id"]
     }
-    get_count = len(requests)
+    handler.session_requests.clear()
+    refresh_chat(app, monkeypatch)
+    assert [(r.method, r.url.path) for r in handler.session_requests] == [
+        ("GET", f"{SESSIONS}/{app.session_state['selected_session']}")
+    ]
+
+
+def test_idle_chat_refresh_observes_remote_message_documents_and_run(http, monkeypatch):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.sessions["other"] = {"session_id": "other"}
+    handler.snapshot = {}
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "session"
     app.run()
-    assert len(requests) == get_count  # terminal run no longer polled
+    assert "run_id" not in app.query_params and not app.chat_message
+
+    handler.session_requests.clear()
+    handler.snapshot = {
+        "active_run": {**RUN, "status": "running"},
+        "messages": [MESSAGE],
+        "documents": [DOC],
+    }
+    refresh_chat(app, monkeypatch)
+
+    assert not app.exception
+    assert app.chat_message[0].markdown[0].value == MESSAGE["content"]
+    assert document_button(app).label == "Документы · 1"
+    assert app.query_params["run_id"] == RUN["run_id"]
+    assert any(item.value == "Выполняется…" for item in app.caption)
+    assert app.button(key="send_session").disabled
+    assert not requests
+    assert [(r.method, r.url.path) for r in handler.session_requests] == [
+        ("GET", f"{SESSIONS}/session")
+    ]
+
+    handler.snapshot["active_run"] = SNAPSHOT["active_run"]
+    refresh_chat(app, monkeypatch)
+    assert not app.exception
+    assert app.chat_message[-1].markdown[0].value == QUESTION["question"]
+    assert app.button(key="option_q-1_0").label == QUESTION["options"][0]
+    assert not requests
+    assert all(r.method == "GET" for r in handler.session_requests)
+
+
+def test_sidebar_refresh_adds_remote_chat_to_initially_empty_session(http, monkeypatch):
+    handler, requests = http
+    app = AppTest.from_file(APP_FILE).run()
+    assert not app.exception and not app.session_state["projects"]
+
+    handler.sessions["created-in-tab-a"] = {
+        "session_id": "created-in-tab-a",
+        "title": "Создано в другой вкладке",
+        "status": "active",
+        "pinned": False,
+        "created_at": "2026-12-12T10:00:00Z",
+        "updated_at": "2026-12-12T10:00:00Z",
+    }
+    refresh_sidebar(app, monkeypatch)
+
+    assert not app.exception
+    assert app.session_state["selected_session"] is None
+    assert app.sidebar.button(key="select_created-in-tab-a").label == "Создано в другой вкладке"
+    assert not any("/created-in-tab-a" in request.url.path for request in handler.session_requests)
+    assert all(request.method == "GET" for request in handler.session_requests + requests)
+
+
+def test_sidebar_refresh_reconciles_metadata_without_replacing_selected_draft(http, monkeypatch):
+    handler, requests = http
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    project = app.session_state["projects"][session_id]
+    project.draft_text = "Черновик из этой вкладки"
+    files = [("local.pdf", b"synthetic local file", "application/pdf")]
+    project.draft_files = files
+    selected_url = app.query_params["session_id"]
+    handler.sessions[session_id].update(
+        title="Переименовано в другой вкладке",
+        description="Удалённое описание",
+        pinned=True,
+        updated_at="2026-12-12T11:00:00Z",
+    )
+
+    refresh_sidebar(app, monkeypatch)
+
+    assert not app.exception
+    assert app.session_state["projects"][session_id] is project
+    assert project.name == "Переименовано в другой вкладке"
+    assert project.description == "Удалённое описание"
+    assert project.pinned
+    assert project.draft_text == "Черновик из этой вкладки" and project.draft_files == files
+    assert app.session_state["selected_session"] == session_id
+    assert app.query_params["session_id"] == selected_url
+    assert app.sidebar.button(key=f"pin_{session_id}").label == "Открепить чат"
+    assert all(request.method == "GET" for request in requests)
+    assert handler.session_requests[-1].method == "GET"
+    assert handler.session_requests[-1].url.path == SESSIONS
+
+
+def test_sidebar_refresh_failure_preserves_last_known_sidebar(http, monkeypatch):
+    handler, _ = http
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    project = app.session_state["projects"][session_id]
+    handler.session_error["GET", SESSIONS] = httpx.Response(503)
+
+    refresh_sidebar(app, monkeypatch)
+
+    assert not app.exception
+    assert app.session_state["projects"][session_id] is project
+    assert app.sidebar.button(key=f"select_{session_id}")
+    assert any("последнее известное состояние" in item.value for item in app.sidebar.error)
+
+
+def test_refresh_removes_answered_question_actions_and_keeps_history(http, monkeypatch):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    question = {**MESSAGE, "id": "question", "role": "assistant", "content": QUESTION["question"]}
+    reply = {**MESSAGE, "id": "reply", "sequence": 1, "content": QUESTION["options"][0]}
+    handler.snapshot = {**SNAPSHOT, "messages": [MESSAGE, question]}
+    app = AppTest.from_file(APP_FILE).run()
+    assert app.button(key="option_q-1_0")
+    assert composer_text(app).proto.placeholder.startswith("Ответьте на вопрос")
+
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": {**RUN, "status": "running"},
+        "messages": [MESSAGE, question, reply],
+    }
+    refresh_chat(app, monkeypatch)
+    assert not app.exception
+    assert not any((item.key or "").startswith("option_q-1_") for item in app.button)
+    assert [item.markdown[0].value for item in app.chat_message[:3]] == [
+        MESSAGE["content"],
+        question["content"],
+        reply["content"],
+    ]
+    assert composer_text(app).proto.disabled
+
+    handler.snapshot.update(active_run=None, last_run={**RUN, "status": "cancelled"})
+    refresh_chat(app, monkeypatch)
+    assert not app.exception
+    assert any(item.value == "Запрос остановлен." for item in app.caption)
+    assert not app.button(key="send_session").disabled
+    assert all(r.method == "GET" for r in handler.session_requests + requests)
+
+
+def test_refresh_preserves_local_draft_and_widget_identity(http, monkeypatch):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {}
+    app = AppTest.from_file(APP_FILE).run()
+    project = app.session_state["projects"]["session"]
+    # AppTest has no browser textarea. Seed the text saved by the draft bridge.
+    project.draft_text = "Локальный черновик"
+    files = [("draft.pdf", b"synthetic draft", "application/pdf")]
+    picker_key = "composer_files_session_0"
+    app.file_uploader(key=picker_key).set_value(files).run()
+    composer_id = composer_text(app).proto.id
+    picker_id = app.file_uploader(key=picker_key).proto.id
+
+    for run in ({**RUN, "status": "running"}, SNAPSHOT["active_run"], None):
+        handler.snapshot = {
+            "active_run": run,
+            "last_run": None if run else {**RUN, "status": "completed"},
+            "messages": [MESSAGE],
+        }
+        refresh_chat(app, monkeypatch)
+        assert not app.exception
+        assert composer_text(app).proto.id == composer_id
+        assert not composer_text(app).proto.set_value
+        picker = app.file_uploader(key=picker_key)
+        assert picker.proto.id == picker_id
+        assert [file.name for file in picker.value] == ["draft.pdf"]
+        assert project.draft_text == "Локальный черновик"
+        assert project.draft_files == files
+
+    assert all(r.method == "GET" for r in handler.session_requests + requests)
 
 
 def test_sidebar_groups_projects_and_unpins_to_original_position(http, monkeypatch):
@@ -458,6 +664,101 @@ def test_failed_process_reports_unknown_run_without_retry(http):
     assert sum(request.method == "POST" for request in requests) == 2
 
 
+def test_fresh_tab_can_start_saved_message_after_active_run_finishes(http, monkeypatch):
+    handler, requests = http
+    other_run = {**RUN, "run_id": "other-run", "status": "running"}
+    saved_run = {**RUN, "status": "queued"}
+    run = None
+    messages = [
+        {
+            **MESSAGE,
+            "id": "files-only",
+            "content": "",
+            "run_id": None,
+            "attachments": [
+                {
+                    "attachment_id": "attachment-1",
+                    "filename": "example.pdf",
+                    "kind": "file",
+                    "items": [
+                        {
+                            "upload_id": "upload-1",
+                            "filename": "example.pdf",
+                            "status": "uploaded",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+
+    def snapshot(_request):
+        return {
+            "messages": messages,
+            "active_run": run if run and run["status"] != "completed" else None,
+            "last_run": run,
+        }
+
+    def respond(request):
+        nonlocal run
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            payload = json.loads(request.content)
+            message = {**MESSAGE, **payload, "id": payload["message_id"], "run_id": None}
+            messages.append(message)
+            # Another tab takes the slot after this tab loaded its snapshot.
+            run = other_run
+            return httpx.Response(201, json=message)
+        if request.method == "POST" and request.url.path.endswith("/process"):
+            if run is other_run and run["status"] == "running":
+                return httpx.Response(409)
+            [message] = [
+                item for item in messages if item["id"] == json.loads(request.content)["message_id"]
+            ]
+            message["run_id"] = saved_run["run_id"]
+            run = saved_run
+            return httpx.Response(202, json=run)
+        if "/runs/" in request.url.path:
+            return httpx.Response(200, json=run)
+        return httpx.Response(200, json={"items": []})
+
+    handler.snapshot = snapshot
+    handler.side_effect = respond
+    original = app_with_project()
+    session_id = original.session_state["selected_session"]
+    send_text(original, "Сверь документы")
+    assert not original.exception
+    assert any("Запуск не подтверждён" in item.value for item in original.error)
+    message_id = messages[-1]["id"]
+    retry_key = f"retry_start_{message_id}"
+
+    fresh = AppTest.from_file(APP_FILE, default_timeout=10)
+    fresh.query_params["session_id"] = session_id
+    fresh.run()
+    assert not fresh.exception
+    assert len(fresh.chat_message) == 3  # Two saved messages and the active run.
+    assert fresh.chat_message[1].button(key=retry_key).disabled
+    assert not fresh.session_state["projects"][session_id].pending_runs
+    assert not any(item.key == "retry_start_files-only" for item in fresh.button)
+
+    other_run["status"] = "completed"
+    refresh_chat(fresh, monkeypatch)
+    assert not fresh.button(key=retry_key).disabled
+    fresh.button(key=retry_key).click().run()
+    assert not fresh.exception
+    assert fresh.query_params["run_id"] == saved_run["run_id"]
+    assert not any((item.key or "").startswith("retry_start_") for item in fresh.button)
+    fresh.run()
+
+    posts = [request for request in requests if request.method == "POST"]
+    assert [request.url.path.rsplit("/", 1)[-1] for request in posts] == [
+        "messages",
+        "process",
+        "process",
+    ]
+    expected_process = {"message_id": message_id}
+    assert [json.loads(request.content) for request in posts[1:]] == [expected_process] * 2
+
+
 def test_download_and_hidden_deletion_can_be_retried(http):
     handler, requests = http
     deleted = False
@@ -497,31 +798,33 @@ def test_download_and_hidden_deletion_can_be_retried(http):
     assert notice["text"] == "Файл удалён." and notice["duration"] == 5_000
 
 
-def test_poll_error_keeps_running_state_and_no_extra_process(http):
+def test_poll_error_keeps_running_state_and_recovers(http, monkeypatch):
     handler, requests = http
     handler.sessions.update(session={"session_id": "session"})
     handler.snapshot = {**SNAPSHOT, "active_run": {**RUN, "status": "running"}}
-    fail = False
 
-    def respond(request):
-        if "/runs/" in request.url.path:
-            if fail:
-                raise httpx.ConnectError("private URL")
-            return httpx.Response(200, json={**RUN, "status": "running"})
-        return httpx.Response(200, json={"items": []})
-
-    handler.side_effect = respond
     app = AppTest.from_file(APP_FILE)
     app.query_params.update(session_id="session", run_id="run-1")
     app.run()
-    fail = True
-    app.run()
+    handler.session_error["GET", f"{SESSIONS}/session"] = httpx.Response(503, text="private URL")
+    refresh_chat(app, monkeypatch)
     assert not app.exception
-    assert app.button(key=f"send_{app.session_state['selected_session']}").disabled
-    assert app.session_state["projects"]["session"].run.status == "running"
+    assert app.button(key="send_session").disabled
+    project = app.session_state["projects"]["session"]
+    assert project.run.status == "running"
+    assert project.messages[0].id == MESSAGE["id"]
+    assert project.documents[0].id == DOC["id"]
     assert any("последнее известное" in error.value for error in app.error)
     assert not any("private" in error.value for error in app.error)
-    assert all(request.method == "GET" for request in requests)
+
+    handler.session_error.clear()
+    handler.snapshot.update(active_run=None, last_run={**RUN, "status": "completed"})
+    refresh_chat(app, monkeypatch)
+    assert not app.exception and not app.error
+    assert project.run.status == "completed"
+    assert any(item.value == "Запрос завершён." for item in app.caption)
+    assert not app.button(key="send_session").disabled
+    assert all(r.method == "GET" for r in handler.session_requests + requests)
 
 
 def test_chat_attachments_submit_bytes_once_and_keep_partial_success(http, monkeypatch):
@@ -777,7 +1080,7 @@ def test_draft_layout_has_sidebar_projects_chat_plus_and_collapsed_details(http)
     assert not any("Демонстрационные" in item.value for item in app.subheader)
 
 
-def test_composer_draft_survives_immediate_chat_switch_without_post(http):
+def test_composer_restores_saved_draft_after_chat_switch_without_post(http):
     app = app_with_project()
     first = app.session_state["selected_session"]
     text_input(app, "Название ОП").set_value("Второй проект")
@@ -1211,24 +1514,17 @@ def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http):
     assert not any(request.url.path.endswith("/process") for request in requests)
 
 
-def test_cancel_pending_is_shown_until_terminal_poll(http):
+def test_cancel_pending_is_shown_until_terminal_poll(http, monkeypatch):
     handler, _ = http
     pending = {
         **RUN,
         "status": "running",
         "cancel_requested_at": "2026-12-12T10:00:00Z",
     }
-    cancel_requested = False
 
     def respond(request):
-        nonlocal cancel_requested
         if request.url.path.endswith("/cancel"):
-            cancel_requested = True
             return httpx.Response(200, json=pending)
-        if "/runs/" in request.url.path:
-            return httpx.Response(
-                200, json=pending if cancel_requested else {**RUN, "status": "running"}
-            )
         return httpx.Response(200, json={"items": []})
 
     handler.side_effect = respond
@@ -1242,6 +1538,12 @@ def test_cancel_pending_is_shown_until_terminal_poll(http):
     assert not app.exception
     assert any(item.value == "Отменяем…" for item in app.caption)
     assert not any(item.key == "cancel_run-1" for item in app.button)
+
+    handler.snapshot = {"last_run": {**RUN, "status": "cancelled"}}
+    refresh_chat(app, monkeypatch)
+    assert not app.exception
+    assert any(item.value == "Запрос остановлен." for item in app.caption)
+    assert not any(item.value == "Отменяем…" for item in app.caption)
 
 
 def test_delete_confirmation_shows_full_name_and_cancel_sends_no_delete(http):

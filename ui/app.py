@@ -12,19 +12,18 @@ if __package__:
     from .archives import pack_documents, selected_download, short_filename
     from .chat_attachments import render_attachment_chips
     from .chat_menu import chat_menu
-    from .models import Document, Message, Project, RunStatus
+    from .models import Document, Message, Project, RunStatus, reconcile_projects
     from .upload_notices import emit_upload_notice, render_upload_notices
     from .workspace import (
         add_files_to_message,
         answer_question,
         apply_snapshot,
+        can_start_saved_message,
         cancel_run,
         check_message_uploads,
         delete_document,
         delete_documents,
-        load_conversation,
         refresh_documents,
-        refresh_run,
         replace_rejected_zip,
         retry_message_upload,
         retry_pending_message,
@@ -36,19 +35,18 @@ else:
     from archives import pack_documents, selected_download, short_filename
     from chat_attachments import render_attachment_chips
     from chat_menu import chat_menu
-    from models import Document, Message, Project, RunStatus
+    from models import Document, Message, Project, RunStatus, reconcile_projects
     from upload_notices import emit_upload_notice, render_upload_notices
     from workspace import (
         add_files_to_message,
         answer_question,
         apply_snapshot,
+        can_start_saved_message,
         cancel_run,
         check_message_uploads,
         delete_document,
         delete_documents,
-        load_conversation,
         refresh_documents,
-        refresh_run,
         replace_rejected_zip,
         retry_message_upload,
         retry_pending_message,
@@ -69,6 +67,31 @@ STATUS_LABELS = {
     RunStatus.FAILED: "Ошибка",
     RunStatus.CANCELLED: "Отменён",
 }
+
+CHAT_REFRESH_MS = 2000
+CHAT_REFRESH = st.components.v2.component(
+    "chat_refresh",
+    js="""
+    export default function({ data, setTriggerValue }) {
+      let lastRefresh = -Infinity;
+      function refresh() {
+        const now = performance.now();
+        // A return to the tab can deliver both focus and visibility events.
+        if (document.hidden || now - lastRefresh < 250) return;
+        lastRefresh = now;
+        setTriggerValue("refresh", true);
+      }
+      const timer = setInterval(refresh, data.intervalMs);
+      document.addEventListener("visibilitychange", refresh);
+      window.addEventListener("focus", refresh);
+      return () => {
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange", refresh);
+        window.removeEventListener("focus", refresh);
+      };
+    }
+    """,
+)
 
 DRAWER_ESCAPE = st.components.v2.component(
     "attachments_drawer_escape",
@@ -185,13 +208,25 @@ DRAFT_COMPOSER = st.components.v2.component(
 
       function dropFiles(event) {
         const files = event.dataTransfer?.files;
+        if (!files?.length) return;
+        if (!data.attachmentsAllowed) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         const fileInput = picker();
-        if (!files?.length || !fileInput || fileInput.disabled) return;
+        if (!fileInput || fileInput.disabled) return;
         event.preventDefault();
         event.stopPropagation();
         saveText();
         fileInput.files = files;
         fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      function pasteFiles(event) {
+        if (!data.attachmentsAllowed && event.clipboardData?.files.length) {
+          event.stopPropagation();
+        }
       }
 
       function restoreSend() {
@@ -201,6 +236,8 @@ DRAFT_COMPOSER = st.components.v2.component(
       }
 
       function updateSend() {
+        const upload = composer.querySelector("[data-testid=stChatInputFileUploadButton]");
+        if (upload) upload.hidden = !data.attachmentsAllowed;
         const button = composer.querySelector("[data-testid=stChatInputSubmitButton]");
         if (!data.filesOnlyAllowed || !button?.disabled) {
           restoreSend();
@@ -241,6 +278,7 @@ DRAFT_COMPOSER = st.components.v2.component(
       composer.addEventListener("blur", onBlur, true);
       composer.addEventListener("click", openPicker, true);
       composer.addEventListener("drop", dropFiles, true);
+      composer.addEventListener("paste", pasteFiles, true);
       composer.addEventListener("keydown", sendFilesWithEnter, true);
       document.addEventListener("click", beforeChatSwitch, true);
       const observer = new MutationObserver(updateSend);
@@ -254,6 +292,7 @@ DRAFT_COMPOSER = st.components.v2.component(
         composer.removeEventListener("blur", onBlur, true);
         composer.removeEventListener("click", openPicker, true);
         composer.removeEventListener("drop", dropFiles, true);
+        composer.removeEventListener("paste", pasteFiles, true);
         composer.removeEventListener("keydown", sendFilesWithEnter, true);
         document.removeEventListener("click", beforeChatSwitch, true);
         if (composer[mount] === dispose) delete composer[mount];
@@ -528,6 +567,36 @@ if "projects" not in st.session_state:
     st.session_state.selected_session = selected
 
 projects = st.session_state.projects
+
+
+@st.fragment
+def synchronize_sidebar() -> None:
+    event = CHAT_REFRESH(
+        key="sidebar_refresh",
+        data={"intervalMs": CHAT_REFRESH_MS},
+        height=1,
+        on_refresh_change=lambda: None,
+    )
+    if not event.get("refresh"):
+        return
+    try:
+        sessions = api.sessions()
+    except APIError as exc:
+        st.sidebar.error(
+            f"Список чатов не обновлён; последнее известное состояние сохранено. {exc}"
+        )
+        return
+
+    removed, changed = reconcile_projects(projects, sessions)
+    selected_session = st.session_state.get("selected_session")
+    if selected_session in removed:
+        _clear_selected_project(selected_session)
+        st.session_state.selected_session = None
+        st.query_params.clear()
+    if changed:
+        st.rerun()
+
+
 project = projects.get(st.session_state.selected_session)
 st.session_state.setdefault("attachments_open", False)
 
@@ -973,6 +1042,8 @@ with st.sidebar:
             else:
                 st.warning("Введите название проекта.")
 
+    synchronize_sidebar()
+
     timezone = _browser_timezone()
     today = datetime.now(timezone).date()
     ordered = sorted(
@@ -1078,6 +1149,15 @@ if st.session_state.attachments_open:
         DRAWER_ESCAPE(key="attachments_drawer_escape", on_dismiss_change=close_attachments)
 
 
+def render_saved_message_start(message_id: str, label: str) -> None:
+    if not project.archived and st.button(
+        label, key=f"retry_start_{message_id}", disabled=project.active
+    ):
+        project.notices.clear()
+        check_message_uploads(project, api, message_id)
+        st.rerun()
+
+
 def render_user_message(message: Message, local_moment: datetime) -> None:
     with st.chat_message("user"):
         if message.attachments:
@@ -1089,6 +1169,8 @@ def render_user_message(message: Message, local_moment: datetime) -> None:
         if message.content:
             st.markdown(message.content)
         st.caption(local_moment.strftime("%H:%M"))
+        if can_start_saved_message(message):
+            render_saved_message_start(message.id, "Запустить")
         if message.attachments:
             items = [i for a in message.attachments for i in a.items]
             bad = [i for i in items if i.status in {"unknown", "rejected"}]
@@ -1310,21 +1392,29 @@ def render_question(question) -> None:
         st.caption("Или напишите свой ответ в поле ввода.")
 
 
-@st.fragment(run_every="2s" if project.run and project.run.status in BUSY else None)
+@st.fragment
+def synchronize_chat() -> None:
+    event = CHAT_REFRESH(
+        key=f"chat_refresh_{project.session_id}",
+        data={"intervalMs": CHAT_REFRESH_MS},
+        height=1,
+        on_refresh_change=lambda: None,
+    )
+    if not event.get("refresh"):
+        return
+    try:
+        snapshot = api.snapshot(project.session_id)
+    except APIError as exc:
+        st.error(f"Диалог не обновлён; последнее известное состояние сохранено. {exc}")
+        return
+    if snapshot is not None and apply_snapshot(project, snapshot):
+        st.rerun()
+
+
 def render_active_run(last_visible_date: date | None) -> None:
     run = project.run
     if run is None:
         return
-    poll_error = None
-    if run.status in BUSY:
-        try:
-            refresh_run(project, api)
-        except APIError as exc:
-            poll_error = exc  # следующий опрос повторит
-        if project.run.status not in BUSY:
-            load_conversation(project, api)
-            st.rerun()
-    run = project.run
     if run.status in BUSY or run.status == RunStatus.WAITING_FOR_INPUT:
         question = run.question if run.status == RunStatus.WAITING_FOR_INPUT else None
         question_time = (run.updated_at or run.created_at) if question is not None else None
@@ -1343,10 +1433,6 @@ def render_active_run(last_visible_date: date | None) -> None:
                     unsafe_allow_html=True,
                 )
                 st.caption("Отменяем…" if cancelling else f"{STATUS_LABELS[run.status]}…")
-                if poll_error is not None:
-                    st.error(
-                        f"Статус не обновлён; последнее известное состояние сохранено. {poll_error}"
-                    )
             if not cancelling and st.button(
                 "Остановить",
                 icon=":material/stop_circle:",
@@ -1359,15 +1445,16 @@ def render_active_run(last_visible_date: date | None) -> None:
         st.error(run.error_message or "Запрос завершился с ошибкой. Попробуйте ещё раз.")
     elif run.status == RunStatus.CANCELLED:
         st.caption("Запрос остановлен.")
+    elif run.status == RunStatus.COMPLETED:
+        st.caption("Запрос завершён.")
 
 
 # Keep the scrollport collapsed until layout.css gives it the available height.
-with (
-    st.container(
-        key=f"chat_viewport_{project.session_id}", height=1, border=False, autoscroll=False
-    ),
-    st.container(key="conversation"),
-):
+chat_viewport = st.container(
+    key=f"chat_viewport_{project.session_id}", height=1, border=False, autoscroll=False
+)
+conversation = chat_viewport.container(key="conversation")
+with conversation:
     timezone = _browser_timezone()
     timeline = [(_aware(m.created_at), 0, m) for m in project.messages]
     timeline.sort(key=lambda item: (item[0], item[1]))
@@ -1421,10 +1508,8 @@ with (
                     "Файлы загружены." if complete else "Не все файлы подтверждены.",
                 )
             st.rerun()
-    for message_id in sorted(project.pending_runs):
-        if st.button("Проверить запуск", key=f"retry_start_{message_id}", disabled=project.active):
-            check_message_uploads(project, api, message_id)
-            st.rerun()
+    for message_id in sorted(project.pending_runs.difference(m.id for m in project.messages)):
+        render_saved_message_start(message_id, "Проверить запуск")
     st.markdown('<span class="chat-history-end" hidden></span>', unsafe_allow_html=True)
     if previous_date is not None or project.run is not None:
         CHAT_SCROLL_DATE(key=f"chat_scroll_date_{project.session_id}")
@@ -1470,7 +1555,9 @@ with st.bottom:
         submission = st.chat_input(
             placeholder,
             key=chat_key,
-            accept_file=False if waiting else "multiple",
+            # Streamlit includes accept_file in the widget ID. Keep the textarea
+            # mounted when a remote run changes the composer mode during typing.
+            accept_file="multiple",
             file_type=["pdf", "docx", "xlsx", "zip"],
             disabled=busy or project.archived,
         )
@@ -1483,6 +1570,7 @@ with st.bottom:
             key=bridge_key,
             data={
                 "text": project.draft_text,
+                "attachmentsAllowed": not waiting,
                 "filesOnlyAllowed": bool(project.draft_files)
                 and not (waiting or busy or project.archived),
             },
@@ -1531,3 +1619,7 @@ with st.bottom:
             if project.draft_message_saved:
                 project.clear_draft()
         st.rerun()
+
+# Handle any explicit submit before a refresh delivered in the same rerun.
+with conversation:
+    synchronize_chat()

@@ -10,6 +10,7 @@ if __package__:
         DeleteOutcome,
         DeleteReport,
         Document,
+        Message,
         Project,
         RunStatus,
         Snapshot,
@@ -23,6 +24,7 @@ else:
         DeleteOutcome,
         DeleteReport,
         Document,
+        Message,
         Project,
         RunStatus,
         Snapshot,
@@ -419,6 +421,28 @@ def _start_saved_message(project: Project, api: APIClient, message_id: str) -> s
     return run.run_id
 
 
+def _message_attachments_ready(message: Message) -> bool:
+    if not message.attachments:
+        return True
+    has_upload = False
+    for attachment in message.attachments:
+        for item in attachment.items:
+            if item.status == "uploaded":
+                has_upload = True
+            elif attachment.kind != "zip" or item.status != "skipped":
+                return False
+    return has_upload
+
+
+def can_start_saved_message(message: Message) -> bool:
+    return (
+        message.role == "user"
+        and message.run_id is None
+        and bool(message.content.strip())
+        and _message_attachments_ready(message)
+    )
+
+
 def check_message_uploads(project: Project, api: APIClient, message_id: str) -> bool:
     """Refresh server-confirmed upload IDs and start the saved text when complete."""
     try:
@@ -432,14 +456,18 @@ def check_message_uploads(project: Project, api: APIClient, message_id: str) -> 
     message = next((item for item in project.messages if item.id == message_id), None)
     if message is None:
         return False
-    items = [item for attachment in message.attachments for item in attachment.items]
-    if message.attachments and not any(item.status == "uploaded" for item in items):
+    if not _message_attachments_ready(message):
         project.last_submission_outcome = False
         return False
-    if any(item.status in {"unknown", "rejected"} for item in items):
-        project.last_submission_outcome = False
-        return False
-    if message.content.strip() and message.run_id is None:
+    if can_start_saved_message(message):
+        if project.archived or project.active:
+            detail = (
+                "Архивный чат доступен только для чтения."
+                if project.archived
+                else "Дождитесь завершения текущего запуска."
+            )
+            project.notices = [("warning", detail)]
+            return False
         if _start_saved_message(project, api, message_id) is None:
             return False
     project.last_submission_outcome = True
@@ -889,10 +917,30 @@ def load_conversation(project: Project, api: APIClient) -> None:
         apply_snapshot(project, snapshot)
 
 
-def apply_snapshot(project: Project, snapshot: Snapshot) -> None:
+def _conversation_state(project: Project) -> tuple:
+    return (
+        project.name,
+        project.description,
+        project.archived,
+        project.pinned,
+        project.sidebar_order,
+        project.messages,
+        project.documents_loaded,
+        project.documents,
+        project.run,
+        project.run_id,
+        len(project.pending_runs),
+    )
+
+
+def apply_snapshot(project: Project, snapshot: Snapshot) -> bool:
+    """Apply the server state in place and report whether it changed the view."""
+    previous = _conversation_state(project)
     project.apply_metadata(snapshot)
     project.messages = snapshot.messages
     project.pending_runs.difference_update(m.id for m in snapshot.messages if m.run_id)
-    _set_documents(project, snapshot.documents)
+    if not project.documents_loaded or project.documents != snapshot.documents:
+        _set_documents(project, snapshot.documents)
     project.run = snapshot.active_run or snapshot.last_run
     project.run_id = project.run.run_id if project.run else None
+    return previous != _conversation_state(project)
