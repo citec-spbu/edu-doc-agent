@@ -10,7 +10,7 @@ import errno
 import os
 import re
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from hashlib import sha256
@@ -230,14 +230,20 @@ class LocalFileStorage:
 
         return await run_in_thread(scan)
 
-    async def delete_workspace_files(self, workspace: str) -> None:
+    def workspace_prefix(self, workspace: str) -> str:
+        return f"{_SESSIONS_DIRECTORY}/{_session_directory(workspace)}/"
+
+    async def delete_workspace_files(self, workspace: str, *, keep: Collection[str] = ()) -> None:
         """Удаляет файлы из выделенного каталога неподтверждённого шага графа."""
         parts = _key_parts(self.key_for(workspace, "workspace", "marker"))
+        prefix = self.workspace_prefix(workspace)
 
         def clear() -> None:
             try:
                 with self._open_parent(parts) as parent:
                     for name in os.listdir(parent):
+                        if prefix + name in keep:
+                            continue
                         with suppress(FileNotFoundError):
                             os.unlink(name, dir_fd=parent)
             except FileNotFoundError:
@@ -275,7 +281,7 @@ class LocalFileStorage:
             yield fd
 
     def _build_key(self, session_id: str, doc_id: UUID | str, filename: str) -> str:
-        session = _session_directory(session_id)
+        prefix = self.workspace_prefix(session_id)
         document = str(doc_id)
         if document in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(document):
             raise InvalidStoragePathError(f"Некорректный doc_id: {doc_id!r}")
@@ -283,7 +289,7 @@ class LocalFileStorage:
         # Хешируем полное имя до нормализации и обрезки, чтобы сохранить различия.
         digest = sha256(document.encode("ascii") + b"\0" + _encode_utf8(filename)).hexdigest()
         final_name = _fit_filename(f"~{digest}_", safe_name)
-        return f"{_SESSIONS_DIRECTORY}/{session}/{final_name}"
+        return prefix + final_name
 
     async def save(
         self,

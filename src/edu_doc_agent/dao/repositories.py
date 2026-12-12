@@ -39,6 +39,20 @@ def _running_step(run_id: UUID, resume_seq: int, generation: int):
     )
 
 
+def _retire_active_workspace():
+    # Запоминаем точный ID в той же транзакции, которая отзывает право записи.
+    return {
+        "retired_graph_thread_ids": case(
+            (
+                Run.active_graph_thread_id.is_not(None),
+                func.array_append(Run.retired_graph_thread_ids, Run.active_graph_thread_id),
+            ),
+            else_=Run.retired_graph_thread_ids,
+        ),
+        "active_graph_thread_id": None,
+    }
+
+
 @dataclass(frozen=True)
 class ReconciledRun:
     """Запуск, восстановленный Reconciler'ом для повторной постановки в очередь ARQ."""
@@ -741,15 +755,35 @@ class SessionRunDAO:
     ) -> None:
         for run in runs:
             if run.active_graph_thread_id is not None:
-                if storage is not None:
-                    await storage.delete_workspace_files(run.active_graph_thread_id)
-                await delete_workspace(db, run.active_graph_thread_id)
+                await delete_workspace(db, run.active_graph_thread_id, storage)
             run.status = "cancelled"
             run.pending_question = None
             run.reconcile_pending = False
             run.active_graph_thread_id = None
             run.updated_at = func.clock_timestamp()
         await db.commit()
+
+    async def cleanup_retired_graph_workspaces(self, storage: LocalFileStorage, limit: int) -> None:
+        next_run = (
+            select(Run.id, Run.retired_graph_thread_ids)
+            .where(Run.retired_graph_thread_ids.is_not(None))
+            .order_by(Run.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        async with self._session_factory() as db:
+            for _ in range(limit):
+                async with db.begin():
+                    run = (await db.execute(next_run)).one_or_none()
+                    if run is None:
+                        return
+                    for thread_id in run.retired_graph_thread_ids:
+                        await delete_workspace(db, thread_id, storage)
+                    await db.execute(
+                        update(Run)
+                        .where(Run.id == run.id)
+                        .values(retired_graph_thread_ids=None, updated_at=Run.updated_at)
+                    )
 
     async def finish_requested_cancellation(
         self,
@@ -877,7 +911,10 @@ class SessionRunDAO:
                 update(Run)
                 .where(Run.id.in_(target_ids), Run.status == "running")
                 .values(
-                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                    status="failed",
+                    error_message=error_message,
+                    updated_at=func.clock_timestamp(),
+                    **_retire_active_workspace(),
                 )
                 .returning(Run.id)
             )
@@ -915,6 +952,7 @@ class SessionRunDAO:
                     reconcile_pending=True,
                     updated_at=func.clock_timestamp(),
                     last_queue_check_at=None,
+                    **_retire_active_workspace(),
                 )
                 .returning(
                     Run.id,
@@ -1009,7 +1047,10 @@ class SessionRunDAO:
                     Run.reconcile_pending.is_(False),
                 )
                 .values(
-                    status="failed", error_message=error_message, updated_at=func.clock_timestamp()
+                    status="failed",
+                    error_message=error_message,
+                    updated_at=func.clock_timestamp(),
+                    **_retire_active_workspace(),
                 )
                 .returning(Run.id)
             )
@@ -1048,6 +1089,7 @@ class SessionRunDAO:
                     reconcile_pending=True,
                     updated_at=Run.updated_at,
                     last_queue_check_at=func.clock_timestamp(),
+                    **_retire_active_workspace(),
                 )
                 .returning(
                     Run.id,

@@ -55,6 +55,14 @@ class RunReconciler:
 
     async def reconcile(self) -> ReconcileReport:
         """Выполняет один проход реконсиляции."""
+        report = await self._reconcile_runs()
+        if self._workspace_storage is not None:
+            await self._dao.cleanup_retired_graph_workspaces(
+                self._workspace_storage, self._batch_limit
+            )
+        return report
+
+    async def _reconcile_runs(self) -> ReconcileReport:
         cancelled_ids = await self._dao.cancel_stale_running_runs(
             stale_running_seconds=self._stale_running_seconds,
             limit=self._batch_limit,

@@ -83,6 +83,11 @@ class Run(Base):
             unique=True,
             postgresql_where=text("status IN ('queued', 'running', 'waiting_for_input')"),
         ),
+        Index(
+            "ix_runs_retired_graph_threads",
+            "id",
+            postgresql_where=text("retired_graph_thread_ids IS NOT NULL"),
+        ),
     )
     __mapper_args__ = {"eager_defaults": True}
 
@@ -95,6 +100,7 @@ class Run(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     graph_thread_id: Mapped[str | None] = mapped_column(Text)
     active_graph_thread_id: Mapped[str | None] = mapped_column(Text)
+    retired_graph_thread_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(

@@ -2,8 +2,11 @@
 
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from edu_doc_agent.dao.models import Document
+from edu_doc_agent.dao.storage import LocalFileStorage
 
 _NAMESPACES = ("documents", "findings", "changes")
 _CHECKPOINT_COLUMNS = {
@@ -48,7 +51,15 @@ async def copy_workspace(db: AsyncSession, source: str, target: str) -> None:
         )
 
 
-async def delete_workspace(db: AsyncSession, thread_id: str) -> None:
+async def delete_workspace(
+    db: AsyncSession, thread_id: str, storage: LocalFileStorage | None = None
+) -> None:
+    if storage is not None:
+        prefix = storage.workspace_prefix(thread_id)
+        registered = await db.scalars(
+            select(Document.storage_key).where(Document.storage_key.startswith(prefix))
+        )
+        await storage.delete_workspace_files(thread_id, keep=set(registered))
     for table in _CHECKPOINT_COLUMNS:
         await db.execute(
             text(f"DELETE FROM {table} WHERE thread_id = :thread_id"), {"thread_id": thread_id}
