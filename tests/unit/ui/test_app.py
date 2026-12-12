@@ -227,15 +227,19 @@ def test_sidebar_reads_server_pins_in_a_new_session_and_updates_them(http):
     }
     app = AppTest.from_file(APP_FILE).run()
     assert not app.exception
-    assert app.sidebar.button(key="pin_saved").label == "Открепить чат"
+    unpin = app.sidebar.button(key="pin_saved")
+    assert unpin.label == "Открепить чат"
+    assert not unpin.proto.help and unpin.proto.wrap
 
-    app.sidebar.button(key="pin_saved").click().run()
+    unpin.click().run()
     assert not app.exception
     [patch] = [request for request in handler.session_requests if request.method == "PATCH"]
     assert json.loads(patch.content) == {"pinned": False}
     reopened = AppTest.from_file(APP_FILE).run()
     assert not reopened.exception
-    assert reopened.sidebar.button(key="pin_saved").label == "Закрепить чат"
+    pin = reopened.sidebar.button(key="pin_saved")
+    assert pin.label == "Закрепить чат"
+    assert not pin.proto.help and pin.proto.wrap
 
 
 def test_url_restore_and_workspace_switch(http):
@@ -866,6 +870,8 @@ def test_attachment_panel_is_collapsed_and_icons_download_prepared_bytes_once(ht
     assert len(requests) == 3
     assert all(not item.proto.disabled for item in app.get("download_button"))
     assert any(item.value == "#### Прикреплённые документы" for item in app.markdown)
+    for label in ("Выбрать", "Обновить список", "Закрыть прикреплённые документы"):
+        assert button(app, label).proto.help == label
     assert not any(item.label == "Подготовить скачивание" for item in app.button)
     app.run()
     assert len(requests) == 3  # Cached immutable bytes survive reruns.
@@ -1084,7 +1090,8 @@ def test_empty_database_has_no_automatic_project(http):
     assert not requests
     assert [(r.method, r.url.path) for r in handler.session_requests] == [("GET", SESSIONS)]
     assert not any((item.key or "").startswith("send_") for item in app.button)
-    assert any(item.value == "Создайте первый проект" for item in app.subheader)
+    assert any(item.value == "Создайте проект" for item in app.subheader)
+    assert "Создайте проект, чтобы начать работу." in [item.value for item in app.sidebar.caption]
     text_input(app, "Название ОП").set_value("Мой первый проект")
     button(app, "Создать").click().run()
     assert not app.exception

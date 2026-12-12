@@ -444,17 +444,17 @@
     max-width: min(28rem, calc(100vw - 1rem));
     overflow-wrap: anywhere;
 }
-/* Use compact spacing only while a toolbar action is showing its tooltip. */
-body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+/* Drawer tooltips share compact spacing even though Streamlit renders them in a portal. */
+body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
     [data-testid="stTooltipContent"] {
     padding: 2px;
 }
-body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
     [data-testid="stTooltipContent"] * {
     font-size: 10px;
 }
 /* Streamlit offsets paragraph margins on their Markdown container. */
-body:has(.st-key-selection_toolbar [data-testid="stTooltipHoverTarget"][aria-describedby])
+body:has(.st-key-attachments_panel [data-testid="stTooltipHoverTarget"][aria-describedby])
     [data-testid="stTooltipContent"] :is([data-testid="stMarkdownContainer"], p) {
     margin-bottom: 0;
 }

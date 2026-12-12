@@ -382,7 +382,7 @@ def _render_sidebar_project(item: Project) -> None:
                 icon=":material/push_pin:",
                 type="primary" if item.pinned else "tertiary",
                 key=f"pin_{item.session_id}",
-                help=pin_label,
+                wrap=True,
                 on_click=_toggle_project_pin,
                 args=(item.session_id,),
             )
@@ -486,12 +486,12 @@ def _delete_project(session_id: str) -> None:
 @st.dialog("Удалить чат без возможности восстановления?")
 def confirm_delete_project(session_id: str) -> None:
     st.write(f"Чат «{projects[session_id].name}» будет мягко удалён и исчезнет из списка.")
-    left, right = st.columns(2)
-    if left.button("Отмена", key="cancel_project_delete"):
-        st.rerun()
-    if right.button("Удалить чат", type="primary", key="confirm_project_delete"):
-        _delete_project(session_id)
-        st.rerun()
+    with st.container(horizontal=True, horizontal_alignment="distribute", wrap=False):
+        if st.button("Отмена", key="cancel_project_delete"):
+            st.rerun()
+        if st.button("Удалить чат", type="primary", key="confirm_project_delete"):
+            _delete_project(session_id)
+            st.rerun()
 
 
 def _project_group(item: Project, today: date, timezone: tzinfo) -> str:
@@ -606,6 +606,7 @@ def render_documents() -> None:
         icon=":material/checklist:",
         type="tertiary",
         key=f"enable_selection_{project.session_id}",
+        help="Выбрать",
         on_click=toggle_document_selection,
         disabled=not project.documents,
     )
@@ -613,6 +614,7 @@ def render_documents() -> None:
         "Закрыть прикреплённые документы",
         icon=":material/close:",
         type="tertiary",
+        help="Закрыть прикреплённые документы",
         on_click=close_attachments,
         key="close_attachments",
     )
@@ -621,6 +623,7 @@ def render_documents() -> None:
         icon=":material/refresh:",
         type="tertiary",
         key=f"refresh_{project.session_id}",
+        help="Обновить список",
     ):
         try:
             refresh_documents(project, api)
@@ -987,7 +990,7 @@ with st.sidebar:
         st.error(st.session_state.pop("project_action_error"))
 
     if project is None:
-        st.caption("Создайте первый проект, чтобы начать работу.")
+        st.caption("Создайте проект, чтобы начать работу.")
 
 editing_project = st.session_state.get("editing_project")
 if editing_project in projects:
@@ -999,7 +1002,7 @@ if deleting_project in projects:
 
 if project is None:
     with st.container(key="conversation"):
-        st.subheader("Создайте первый проект")
+        st.subheader("Создайте проект")
         st.caption(
             "Укажите название в левой панели. Документы и диалог будут связаны с этим проектом."
         )
