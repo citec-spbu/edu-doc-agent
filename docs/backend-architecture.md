@@ -151,24 +151,28 @@ SHA-256 вычисляется от полного идентификатора 
 
 ## Управление сессиями (Sessions API)
 
-Эндпоинты управления сессиями (`router.py`, префикс `/api/v1/sessions`) позволяют UI создавать рабочие области, редактировать их название и описание, получать список сессий и восстанавливать полное состояние диалога после перезагрузки браузера за один HTTP-запрос.
+Эндпоинты управления сессиями (`router.py`, префикс `/api/v1/sessions`) позволяют UI создавать рабочие области, редактировать их метаданные, закреплять, архивировать, восстанавливать и удалять чаты. Снимок сессии восстанавливает диалог после перезагрузки браузера за один HTTP-запрос.
 
-Таблица `sessions` хранит `id`, `status` (`active` / `archived`), опциональные `title` (`VARCHAR(255)`, nullable) и `description` (`TEXT`, nullable, добавлены миграцией `6ded79fc91c6`), `created_at` и `updated_at`. Неявное создание сессии в `POST /{session_id}/process` и `POST /{session_id}/documents` оставляет `title` и `description` равными `null`.
+Таблица `sessions` хранит `id`, `status` (`active`, `archived` или `deleted`), `pinned` (булево поле, по умолчанию `false`), опциональные `title` (`VARCHAR(255)`, nullable) и `description` (`TEXT`, nullable, добавлены миграцией `6ded79fc91c6`), `created_at` и `updated_at`. Статус `deleted` и закрепление добавлены миграцией `62a0cc52b5cd`. Закрепить можно только активный чат. Неявное создание сессии в `POST /{session_id}/process` и `POST /{session_id}/documents` оставляет `title` и `description` равными `null`.
 
 Идентификатор `session_id` проходит единую проверку: отклоняются пустые строки, ведущие/хвостовые пробелы, dot-сегменты (`.` и `..`), разделители пути (`/`) и управляющие ASCII-символы (`U+0000`–`U+001F`, `U+007F`). В сегменте пути это даёт `400 Bad Request`, в JSON-теле `POST /api/v1/sessions` — `422 Unprocessable Entity`.
 
 - **`POST /api/v1/sessions`** (`201 Created`, `SessionResponse`) — создаёт новую сессию со статусом `active`.
   - Тело запроса (`CreateSessionRequest`) опционально: можно передать `session_id`, `title` (до 255 символов) и `description` либо оставить тело пустым (тогда `session_id` генерируется сервером как UUID).
   - Попытка создать сессию с уже существующим `session_id` → `409 Conflict`.
-- **`PATCH /api/v1/sessions/{session_id}`** (`200 OK`, `SessionResponse` / `404 Not Found`) — обновляет `title` и/или `description` существующей сессии (`UpdateSessionRequest`), обновляя `sessions.updated_at`.
-  - Передаются только изменяемые поля; явно переданный пустой или пробельный `title` → `422 Unprocessable Entity`.
-  - Отсутствующее поле сохраняет прежнее значение, явный `null` очищает соответствующее поле. У строк удаляются пробелы по краям; пустое или пробельное `description` сохраняется как `null`.
+- **`PATCH /api/v1/sessions/{session_id}`** (`200 OK`, `SessionResponse`) — обновляет переданные поля `title`, `description` или `pinned` активной сессии и записывает `sessions.updated_at`. Архивный чат даёт `409 Conflict`, отсутствующий или удалённый — `404 Not Found`.
+  - Отсутствующее поле сохраняет прежнее значение. Явный `null` очищает `title` или `description`, а для `pinned` даёт `422 Unprocessable Entity`. Значение `true` закрепляет чат, `false` снимает закрепление.
+  - У строк удаляются пробелы по краям. Пустой или пробельный `title` даёт `422 Unprocessable Entity`, пустое или пробельное `description` сохраняется как `null`.
+- **`POST /api/v1/sessions/{session_id}/archive`** (`200 OK`, `SessionResponse`) — переводит чат в `archived` и снимает закрепление.
+- **`POST /api/v1/sessions/{session_id}/restore`** (`200 OK`, `SessionResponse`) — переводит архивный чат в `active` без закрепления.
+- **`DELETE /api/v1/sessions/{session_id}`** (`204 No Content`) — переводит чат в `deleted` и снимает закрепление. Связанные записи сохраняются, чат исчезает из списков и становится недоступен по прежнему идентификатору.
+- При смене статуса сессии активный запуск даёт `409 Conflict`. Отсутствующая или уже удалённая сессия даёт `404 Not Found`.
 - **`GET /api/v1/sessions`** (`200 OK`, `SessionListResponse`) — список сессий, отсортированных по дате последней активности (`DESC`).
   - Query-параметры: `status` (`active` по умолчанию; также допустимы `archived` и `all`), `limit` (1–200, по умолчанию 50), `offset` (≥ 0, по умолчанию 0).
   - Выполняется через `SessionRunDAO` одним SQL-запросом в короткой `READ ONLY` транзакции без N+1 (подзапросы `DISTINCT ON` для активного/последнего запуска и `GROUP BY` для документов и сообщений).
-  - Каждая запись (`SessionSummaryResponse`) содержит `session_id`, `status`, `title`, `description`, `created_at`, `updated_at` (дата последней активности по общему для обоих GET правилу ниже), `last_run_status` (статус активного запуска, либо последнего завершённого, либо `null`) и `documents_count` (число доступных документов без `deletion_pending = true`).
+  - Каждая запись (`SessionSummaryResponse`) содержит `session_id`, `status`, `title`, `description`, `pinned`, `created_at`, `updated_at` (дата последней активности по общему для обоих GET правилу ниже), `last_run_status` (статус активного запуска, либо последнего завершённого, либо `null`) и `documents_count` (число доступных документов без `deletion_pending = true`).
 - **`GET /api/v1/sessions/{session_id}`** (`200 OK`, `SessionSnapshotResponse` / `404 Not Found`) — полный агрегированный снимок сессии, читаемый через `SessionRunDAO` в одной транзакции с уровнем изоляции `REPEATABLE READ, READ ONLY` (единый консистентный MVCC-снимок для `sessions`, `runs`, `messages` и `documents`):
-  - метаданные сессии: `session_id`, `status`, `title`, `description`, `created_at`, `updated_at` (актуальная дата последней активности по сессии, запускам, сообщениям и документам);
+  - метаданные сессии: `session_id`, `status`, `title`, `description`, `pinned`, `created_at`, `updated_at` (актуальная дата последней активности по сессии, запускам, сообщениям и документам);
   - `active_run` — полный `RunStatusResponse` (включая `question` при `waiting_for_input` и `files`), если в сессии есть активный запуск (`queued`, `running`, `waiting_for_input`), иначе `null`;
   - `last_run` — полный `RunStatusResponse` последнего запуска (включая `reply` при `completed`, `files`, `error_message` при `failed`), если активного запуска нет, иначе `null`;
   - `messages` — вся история диалога сессии (`MessageResponse`) в хронологическом порядке;
@@ -200,6 +204,7 @@ SHA-256 вычисляется от полного идентификатора 
   - POST разрешён при любом статусе `Run`, включая `queued`, `running` и `waiting_for_input`; в частности, пользователь может загрузить документ, запрошенный во время `waiting_for_input`.
 - **`GET /{session_id}/documents`** (`200 OK`, `DocumentListResponse`) — список метаданных доступных документов сессии в порядке загрузки, без строк с `deletion_pending = true` (`storage_key` в публичный ответ не попадает). В `DocumentResponse` (для `POST` и `GET`) входят поля `run_id` (`null` для загрузок пользователя) и `kind` (`"input"` для загрузок пользователя; `"check_protocol"` / `"corrected_document"` для выходных файлов запуска).
 - **`GET /{session_id}/documents/{doc_id}`** (`200 OK` / `404 Not Found`) — скачивание сохранённых байтов входного или выходного документа с `Content-Disposition: attachment` (ASCII-вариант `filename` и исходное UTF-8-имя в `filename*`) и `X-Content-Type-Options: nosniff`. Для DOCX/XLSX/PDF `Content-Type` канонический по расширению; для остальных расширений используется `content_type` из БД, а при пустом значении — `application/octet-stream`. OpenAPI объявляет DOCX, XLSX, PDF, `text/markdown`, `application/json` и `application/octet-stream` с бинарной схемой (`type: string`, `format: binary`). Если запись есть в БД, а файл отсутствует в `FileStorage`, возвращает `500 Internal Server Error`.
+- Этот GET используется и для входных документов, и для выходных файлов запуска. Интерфейс получает байты каждого файла для скачивания по одному; сбор ZIP для скачивания нескольких файлов выполняет сам UI, серверный маршрут архива не используется.
 - **`DELETE /{session_id}/documents/{doc_id}`** (`204 No Content` / `404 Not Found` / `409 Conflict`) — принимает логическое удаление под блокировкой строки `Session` (`FOR UPDATE`): COMMIT `deletion_pending = true` — момент удаления документа из доступного пакета. После него новые запросы списка не включают документ, а скачивание возвращает `404 Not Found`, даже если исходный файл ещё физически существует. Файловые операции выполняются после завершения транзакции, без удержания блокировки `Session`.
   - Если конкурентное создание активного `Run` (`queued`, `running`, `waiting_for_input`) принято первым, новый DELETE существующего, ещё не удаляемого документа получает `409 Conflict`: `deletion_pending` не меняется, документ остаётся в списке и доступен для скачивания. Вставка Run и логическое удаление сериализуются конфликтующими блокировками одной строки `Session`.
   - Если DELETE принят первым, создание Run дожидается COMMIT логического удаления и затем может продолжиться. Документ уже исключён из доступного пакета; новый Run не отменяет принятого удаления. Завершение очистки и повтор DELETE для строки с `deletion_pending = true` разрешены независимо от последующего активного Run, включая `waiting_for_input`; повторной проверки Run перед физическим удалением метаданных нет. Отсутствующий в сессии документ даёт `404 Not Found`.
@@ -409,6 +414,16 @@ flowchart TB
 - на возобновлении (`is_resume=True` / `resume_seq > 0`) читает ответ пользователя из `messages` через `MessageDAO.get_message_content(role="user", sequence=resume_seq)`;
 - связывает рабочие checkpoint, Store и файлы с тройкой `(run_id, resume_seq, reconcile_attempts)`. Для нового запроса берётся последнее состояние, опубликованное завершённым запуском. Для ответа на уточнение — состояние, опубликованное вместе с этим вопросом. При повторе того же шага в том же поколении используется его рабочая копия;
 - преобразует `Turn` в `WaitingForInputOutcome` или `CompletedOutcome`, вычисляя `content_type`, `size_bytes` и проверяя существование исходника `derived_from_id` в `documents`.
+
+**Очистка рабочих копий графа.** При замене поколения запуска активный `thread_id`
+сначала записывается в `retired_graph_thread_ids` в той же транзакции, где меняется
+указатель поколения. Reconciler удаляет для отмеченных копий checkpoint, Store и
+временные файлы; файлы, уже зарегистрированные как документы, сохраняются.
+Очистка идёт пакетно и повторяется на следующих проходах, если она прервалась.
+Опубликованное состояние графа и активная рабочая копия нового поколения не
+удаляются. Интеграционные сценарии восстановления проверяют очистку старых
+поколений, защиту от поздней записи старого worker, сохранение текущей копии и
+повтор после прерывания очистки (`tests/integration/test_workspace_recovery.py`).
 
 Вся работа со статусами внутри `SessionRunner`:
 

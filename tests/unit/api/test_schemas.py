@@ -60,7 +60,14 @@ def test_submission_preserves_whitespace_and_accepts_file_only():
     file_only = MessageSubmissionRequest(
         message_id=RUN_ID,
         content="",
-        attachments=[{"attachment_id": RUN_ID, "filename": "doc.pdf", "kind": "file", "items": []}],
+        attachments=[
+            {
+                "attachment_id": RUN_ID,
+                "filename": "doc.pdf",
+                "kind": "file",
+                "items": [{"upload_id": RUN_ID, "filename": "doc.pdf", "status": "unknown"}],
+            }
+        ],
     )
     assert file_only.content == ""
 

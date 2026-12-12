@@ -190,7 +190,7 @@ def test_file_only_and_chat_visibility(chat_backend, redis_pool, monkeypatch, tm
     )
     with pytest.raises(APIError) as file_only:
         client.process(session_id, message_id=mid)
-    assert file_only.value.status in {409, 422}
+    assert file_only.value.status == 409
     redis_pool.enqueue_job.assert_not_awaited()
 
     assert client.update_pin(session_id, True).pinned

@@ -1,8 +1,15 @@
 """Exercise the UI client against actual FastAPI routes with existing DAO doubles."""
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
 import httpx
 import pytest
 
+from edu_doc_agent.api.dependencies import get_message_dao
+from edu_doc_agent.main import app
 from tests.unit.api.test_documents_contract import CONTENT
 from ui.api_client import APIClient, APIError
 
@@ -48,20 +55,59 @@ def test_real_routes_upload_list_download_delete_process_status(ui_api):
     assert error.value.status == 404
 
 
-def test_zip_workflow_uses_actual_documents_routes_without_uploading_the_archive(ui_api):
-    from ui.models import Project
-    from ui.workspace import upload_files
-
-    from .test_archives import make_zip
-
+def test_zip_member_uses_saved_message_and_upload_id_routes(ui_api, monkeypatch):
     api, state = ui_api
-    project = Project("synthetic-zip-session", "ZIP test")
-    content = make_zip([("folder/plan.PDF", CONTENT), ("readme.txt", b"skip")])
-    upload_files(project, api, [("package.ZIP", content, "application/zip")])
-    assert len(project.documents) == 1
-    assert project.documents[0].filename == "plan.PDF"
-    assert project.documents[0].content_type == "application/pdf"
-    assert api.download(project.session_id, project.documents[0].id) == CONTENT
+    session_id = "synthetic-zip-session"
+    message_id = str(uuid4())
+    upload_id = str(uuid4())
+    attachment_id = str(uuid4())
+    message_dao = AsyncMock()
+    message_dao.create_submission.return_value = SimpleNamespace(
+        id=message_id,
+        session_id=session_id,
+        run_id=None,
+        role="user",
+        content="",
+        sequence=0,
+        created_at=datetime.now(UTC),
+        attachments=[
+            {
+                "attachment_id": attachment_id,
+                "filename": "package.ZIP",
+                "kind": "zip",
+                "items": [
+                    {"upload_id": upload_id, "filename": "folder/plan.PDF", "status": "unknown"}
+                ],
+            }
+        ],
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_message_dao, lambda: message_dao)
+    api.create_message(
+        session_id,
+        message_id,
+        "",
+        [
+            {
+                "attachment_id": attachment_id,
+                "filename": "package.ZIP",
+                "kind": "zip",
+                "items": [
+                    {"upload_id": upload_id, "filename": "folder/plan.PDF", "status": "unknown"}
+                ],
+            }
+        ],
+    )
+    document = api.upload_message_document(
+        session_id, message_id, upload_id, "folder/plan.PDF", CONTENT, "application/pdf"
+    )
+    assert document.filename == "plan.PDF"
+    assert document.content_type == "application/pdf"
+    assert api.download(session_id, document.id) == CONTENT
+    message_dao.create_submission.assert_awaited_once()
+    assert message_dao.create_submission.await_args.kwargs["message_id"].hex == message_id.replace(
+        "-", ""
+    )
+    assert state.dao.create_document.await_args.kwargs["upload_id"].hex == upload_id.replace(
+        "-", ""
+    )
     assert state.dao.create_document.await_count == 1
-    assert sum(level == "warning" for level, _ in project.notices) == 1
-    assert sum(level == "success" for level, _ in project.notices) == 1
