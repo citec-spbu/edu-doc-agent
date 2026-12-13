@@ -195,6 +195,16 @@ def locate_source(
     return SourceLocation(title=document.title, source_url=url, page=page, page_end=page_end)
 
 
+def _clause_pages(fragments: Sequence[Fragment], page_count: int) -> tuple[int | None, int | None]:
+    """Наследованные страницы всего пункта; неполные/некорректные данные не угадываем."""
+    if not fragments or any(not f.source_pages for f in fragments):
+        return None, None
+    pages = [page for f in fragments for page in f.source_pages]
+    if not all(1 <= page <= page_count for page in pages):
+        return None, None
+    return min(pages), max(pages)
+
+
 def build_source_index(manifest: Path, documents: Sequence[CorpusDocument]) -> SourceIndex:
     """Из тех же PDF и фрагментов, которые загрузчик передаёт в БД (включая overrides)."""
     import pdfplumber
@@ -224,7 +234,13 @@ def build_source_index(manifest: Path, documents: Sequence[CorpusDocument]) -> S
             data = path.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             with pdfplumber.open(io.BytesIO(data)) as pdf:
-                locator = PageLocator([page.extract_text() or "" for page in pdf.pages])
+                page_count = len(pdf.pages)
+                # Только если есть фрагменты без сохранённого происхождения (например overrides).
+                locator = (
+                    PageLocator([page.extract_text() or "" for page in pdf.pages])
+                    if any(not f.source_pages for f in doc.fragments)
+                    else None
+                )
         except Exception:
             # Отсутствие предпросмотра не должно мешать загрузке и поиску по корпусу.
             logger.warning("Не удалось индексировать страницы %s", relative, exc_info=True)
@@ -235,7 +251,9 @@ def build_source_index(manifest: Path, documents: Sequence[CorpusDocument]) -> S
         clauses = {}
         for clause_id, fragments in parts.items():
             text = "".join(f.text for f in sorted(fragments, key=lambda f: f.part))
-            first, last = locator.locate(text)
+            first, last = _clause_pages(fragments, page_count)
+            if first is None and locator is not None:
+                first, last = locator.locate(text)
             clauses[clause_id] = IndexedClause(
                 text_sha256=_text_digest(text), page=first, page_end=last
             )

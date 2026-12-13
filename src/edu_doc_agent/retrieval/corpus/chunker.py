@@ -197,7 +197,12 @@ def _whole(fragments: list[Fragment]) -> list[Fragment]:
     result: list[Fragment] = []
     for f in fragments:
         if f.part and result and result[-1].id == f.id:
-            result[-1] = result[-1].model_copy(update={"text": result[-1].text + f.text})
+            result[-1] = result[-1].model_copy(
+                update={
+                    "text": result[-1].text + f.text,
+                    "source_pages": sorted(set(result[-1].source_pages + f.source_pages)),
+                }
+            )
         else:
             result.append(f.model_copy(update={"part": 0}))
     return result
@@ -223,6 +228,9 @@ def _apply(
                 update = {k: v for k, v in update.items() if k in _REPLACEABLE}
             if f.kind == "clause" and "text" in update:
                 update["codes"] = find_competency_codes(update["text"])
+            if "text" in update and update["text"] != f.text:
+                # Ручная замена текста не является доказательством его расположения в PDF.
+                update["source_pages"] = []
             f = f.model_copy(update=update)
         result.append(f)
     for extra in overrides.add:
@@ -278,6 +286,7 @@ class _Clause:
     section: str
     lines: list[str] = field(default_factory=list)
     changes: list[ChangeNote] = field(default_factory=list)
+    source_pages: list[int] = field(default_factory=list)
     children: list[Fragment] = field(default_factory=list)
 
 
@@ -288,6 +297,7 @@ class _State:
         self.fragments: list[Fragment] = []
         self.warnings: list[str] = []
         self.section = ""
+        self.source_pages: list[int] = []
         self.after_section = False  # предыдущий блок — заголовок раздела
         self.clause: _Clause | None = None
         self.last_key: tuple[int, ...] = ()
@@ -300,6 +310,7 @@ class _State:
     # маршрутизация блоков
 
     def feed(self, block: Block) -> None:
+        self.source_pages = block.source_pages
         if self.appendix:
             self._appendix(block)
         elif block.kind == BlockKind.TABLE:
@@ -342,6 +353,7 @@ class _State:
                 self.last_key = key
                 number = match.group(1)
                 self.clause = _Clause(number, self.section, [text], self.unbound_changes)
+                self.clause.source_pages.extend(self.source_pages)
                 self.unbound_changes = []
                 return
             self.warnings.append(f"номер {match.group(1)} не по порядку — оставлен в тексте")
@@ -351,6 +363,7 @@ class _State:
         if match := _COMPETENCY.match(text):
             self._competency(match.group(1), text, category=None)
             return
+        self.clause.source_pages.extend(self.source_pages)
         self.clause.lines.append(text)
 
     def _change(self, text: str) -> None:
@@ -370,7 +383,10 @@ class _State:
             self.warnings.append("таблица вне пункта пропущена")
             return
         if _is_competency_table(block):
-            for row in block.rows:
+            for index, row in enumerate(block.rows):
+                self.source_pages = (
+                    block.source_row_pages[index] if block.source_row_pages else block.source_pages
+                )
                 cell = next((i for i, c in enumerate(row) if _COMPETENCY.match(c)), None)
                 if cell is None:
                     if any(row) and "компетенц" not in " ".join(row).lower():  # не шапка
@@ -383,6 +399,7 @@ class _State:
                 category = row[0] if cell > 0 and row[0] else None
                 self._competency(code, row[cell], category)
             return
+        self.clause.source_pages.extend(block.source_pages)
         self.clause.lines.extend(_row_text(row) for row in block.rows if any(row))
 
     def _competency(self, raw_code: str, text: str, category: str | None) -> None:
@@ -403,6 +420,7 @@ class _State:
                 parent=parent,
                 category=category,
                 changed_by=self.clause.changes,
+                source_pages=self.source_pages.copy(),
             )
         )
 
@@ -417,7 +435,7 @@ class _State:
             return
         title = " ".join(self.appendix_title) or "Перечень профессиональных стандартов"
         self.appendix_title = []
-        for row in block.rows:
+        for index, row in enumerate(block.rows):
             filled = [c for c in row if c]
             if len(filled) == 1 and _PROF_GROUP.match(filled[0]):
                 self.prof_group = filled[0]
@@ -441,6 +459,11 @@ class _State:
                     text=text,
                     codes=[code],
                     category=self.prof_group,
+                    source_pages=(
+                        block.source_row_pages[index]
+                        if block.source_row_pages
+                        else block.source_pages
+                    ),
                 )
             )
 
@@ -463,6 +486,7 @@ class _State:
                 text=text,
                 codes=find_competency_codes(text),
                 changed_by=clause.changes,
+                source_pages=sorted(set(clause.source_pages)),
             )
         )
         self.fragments.extend(clause.children)

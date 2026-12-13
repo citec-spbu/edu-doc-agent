@@ -101,6 +101,11 @@ class _Table:
     grid: list[list[Cell]] = field(default_factory=list)
     # ячейки, чья последняя строка — оборванное слово (продолжится на следующей странице)
     cut_ends: set = field(default_factory=set)
+    row_pages: list[list[int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.row_pages:
+            self.row_pages = [[self.page + 1] for _ in self.grid]
 
 
 class PdfParser(BaseParser):
@@ -492,7 +497,7 @@ def _blocks(pages: list[list[_Line]], tables: list[list[_Table]]) -> list[Block]
     def close_table() -> None:
         nonlocal open_table
         if open_table is not None:
-            block = table_block(open_table.grid)
+            block = table_block(open_table.grid, source_row_pages=open_table.row_pages)
             if block is not None:
                 blocks.append(block)
             open_table = None
@@ -543,15 +548,20 @@ def _append_continuation(table: _Table, part: _Table) -> None:
     в последнюю строку таблицы.
     """
     rows = part.grid
+    pages = part.row_pages
     if rows and [t for _, t in rows[0]] == [t for _, t in table.grid[0]]:
         rows = rows[1:]
+        pages = pages[1:]
     if rows and _is_row_tail(table.grid[-1], rows[0]):
         table.grid[-1] = [
             (key, _join([text, more], [key in table.cut_ends, False]) if more else text)
             for (key, text), (_, more) in zip(table.grid[-1], rows[0], strict=True)
         ]
+        table.row_pages[-1] = sorted(set(table.row_pages[-1] + pages[0]))
         rows = rows[1:]
+        pages = pages[1:]
     table.grid.extend(rows)
+    table.row_pages.extend(pages)
     table.cut_ends |= part.cut_ends
     table.page, table.bottom, table.height = part.page, part.bottom, part.height
 
@@ -594,7 +604,9 @@ def _paragraph(lines: list[_Line], layout: _Layout) -> Block | None:
     if not text or _FOOTNOTE_MARK.match(text):  # сноска в конце документа
         return None
     bold = all(ln.bold for ln in lines) or lines[0].size >= layout.size + 2
-    return paragraph_block(text, bold=bold)
+    block = paragraph_block(text, bold=bold)
+    block.source_pages = sorted({line.page + 1 for line in lines})
+    return block
 
 
 def _join(parts: list[str], cuts: list[bool] | None = None) -> str:

@@ -53,6 +53,8 @@ class Fragment(BaseModel):
     )  # канонические, как в данных программы (corpus/codes.py)
     parent: str | None = None  # id пункта, к которому относится компетенция
     category: str | None = None  # категория компетенции или группа профстандартов
+    # Страницы исходного PDF для служебного индекса, не поля БД/снимка корпуса.
+    source_pages: list[int] = Field(default_factory=list, exclude=True)
     changed_by: list[ChangeNote] = Field(default_factory=list)
 
 

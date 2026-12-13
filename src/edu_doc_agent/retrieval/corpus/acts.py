@@ -76,6 +76,7 @@ class _Unit:
     key: tuple[str, ...]  # («13», «ч», «5») / («2», «п», «6») / («2»,) / («15»,)
     path: str
     lines: list[str] = field(default_factory=list)
+    source_pages: list[int] = field(default_factory=list)
     changes: list[ChangeNote] = field(default_factory=list)
 
 
@@ -148,6 +149,7 @@ def _law_units(
         if block.kind == BlockKind.TABLE:
             if started and not garant.is_service_table(block) and units:
                 units[-1].lines.extend(_row_text(r) for r in block.rows if any(r))
+                units[-1].source_pages.extend(block.source_pages)
             continue
         text = garant.clean_text(block.text)
         if garant.FOOTNOTE_RULE.match(text):
@@ -181,6 +183,7 @@ def _law_units(
             open_unit((article,), "")
         if not _REPEALED_ITEM.match(text):
             units[-1].lines.append(text)
+            units[-1].source_pages.extend(block.source_pages)
     if not started:
         warnings.append("ОШИБКА: не найдено начало закона («Глава 1. …»)")
     return units, notes
@@ -243,6 +246,7 @@ def _order_units(
         if block.kind == BlockKind.TABLE:
             if not garant.is_service_table(block) and units:
                 units[-1].lines.extend(_row_text(r) for r in block.rows if any(r))
+                units[-1].source_pages.extend(block.source_pages)
             continue
         text = garant.clean_text(block.text)
         if garant.FOOTNOTE_RULE.match(text) or (_APPENDIX.match(text) and units):
@@ -263,6 +267,7 @@ def _order_units(
             continue
         if not _REPEALED_ITEM.match(text):
             units[-1].lines.append(text)
+            units[-1].source_pages.extend(block.source_pages)
     return units, notes
 
 
@@ -302,12 +307,14 @@ def _list_fragments(blocks: list[Block], info: DocumentInfo, warnings: list[str]
     """
     title = group = ""
     rows: list[dict[str, str]] = []
+    row_pages: list[list[int]] = []
     loose = False  # последняя строка пришла абзацем: следующие абзацы — её продолжение
     for block in blocks:
         if block.kind == BlockKind.TABLE:
             if garant.change_note(block) or garant.is_service_table(block) or not title:
                 continue
-            for cells in ([c.replace("\n", " ").strip() for c in row] for row in block.rows):
+            for index, row in enumerate(block.rows):
+                cells = [c.replace("\n", " ").strip() for c in row]
                 if not cells or not _DIRECTION_CODE.fullmatch(cells[0]):
                     continue
                 name = cells[1] if len(cells) > 1 else ""
@@ -318,6 +325,12 @@ def _list_fragments(blocks: list[Block], info: DocumentInfo, warnings: list[str]
                     if not qualification:  # ячейка без рамки: текст парсер не отнёс к ней
                         warnings.append(f"{cells[0]}: квалификация не найдена в таблице")
                     rows.append(_row(cells[0], name, qualification, title, group))
+                    pages = (
+                        block.source_row_pages[index]
+                        if block.source_row_pages
+                        else block.source_pages
+                    )
+                    row_pages.append(pages.copy())
             loose = False
             continue
         text = garant.clean_text(block.text)
@@ -336,13 +349,15 @@ def _list_fragments(blocks: list[Block], info: DocumentInfo, warnings: list[str]
             if not qualification:
                 warnings.append(f"{code}: квалификация не отделена от названия")
             rows.append(_row(code, name, qualification, title, group))
+            row_pages.append(block.source_pages.copy())
             loose = True
         elif loose and rows:  # квалификация из текста — одно слово, продолжение — названия
             rows[-1]["name"] = f"{rows[-1]['name']} {text}"
+            row_pages[-1].extend(block.source_pages)
     if not rows:
         warnings.append("ОШИБКА: не найдено ни одной строки перечня")
     fragments: dict[str, Fragment] = {}
-    for row in rows:
+    for row, pages in zip(rows, row_pages, strict=True):
         fid = f"{info.doc_id}:{row['code']}"
         if fid in fragments:
             warnings.append(f"{row['code']}: повтор строки перечня — оставлена первая")
@@ -361,6 +376,7 @@ def _list_fragments(blocks: list[Block], info: DocumentInfo, warnings: list[str]
             text=text,
             codes=[row["code"]],
             category=row["group"] or None,
+            source_pages=sorted(set(pages)),
         )
     return list(fragments.values())
 
@@ -406,7 +422,12 @@ def _fragments(
         if fid in seen:
             warnings.append(f"{number}: повтор номера — текст присоединён к первому")
             i = next(i for i, f in enumerate(fragments) if f.id == fid)
-            fragments[i] = fragments[i].model_copy(update={"text": f"{fragments[i].text}\n{text}"})
+            fragments[i] = fragments[i].model_copy(
+                update={
+                    "text": f"{fragments[i].text}\n{text}",
+                    "source_pages": sorted(set(fragments[i].source_pages + unit.source_pages)),
+                }
+            )
             continue
         seen.add(fid)
         context = intros.get(unit.key[0], "") if layout == "law" and unit.key[1:2] == ("п",) else ""
@@ -422,6 +443,7 @@ def _fragments(
                 text=text,
                 context=context,
                 changed_by=[*unit.changes, *notes.get(unit.key, [])],
+                source_pages=sorted(set(unit.source_pages)),
             )
         )
     if not fragments:
