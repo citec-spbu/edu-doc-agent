@@ -22,10 +22,13 @@ def upgrade() -> None:
     op.add_column("runs", sa.Column("graph_thread_id", sa.Text()))
     op.add_column("runs", sa.Column("active_graph_thread_id", sa.Text()))
     op.add_column("runs", sa.Column("retired_graph_thread_ids", sa.ARRAY(sa.Text())))
+    op.add_column(
+        "runs", sa.Column("last_workspace_cleanup_attempt_at", sa.DateTime(timezone=True))
+    )
     op.create_index(
         "ix_runs_retired_graph_threads",
         "runs",
-        ["id"],
+        [sa.text("coalesce(last_workspace_cleanup_attempt_at, created_at)"), "id"],
         postgresql_where=sa.text("retired_graph_thread_ids IS NOT NULL"),
     )
     op.drop_constraint("ck_sessions_status", "sessions", type_="check")
@@ -59,6 +62,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("ix_runs_retired_graph_threads", table_name="runs")
+    op.drop_column("runs", "last_workspace_cleanup_attempt_at")
     op.drop_column("runs", "retired_graph_thread_ids")
     op.drop_column("runs", "active_graph_thread_id")
     op.drop_column("runs", "graph_thread_id")

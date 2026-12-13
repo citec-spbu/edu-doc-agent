@@ -85,6 +85,7 @@ class Run(Base):
         ),
         Index(
             "ix_runs_retired_graph_threads",
+            text("coalesce(last_workspace_cleanup_attempt_at, created_at)"),
             "id",
             postgresql_where=text("retired_graph_thread_ids IS NOT NULL"),
         ),
@@ -101,6 +102,9 @@ class Run(Base):
     graph_thread_id: Mapped[str | None] = mapped_column(Text)
     active_graph_thread_id: Mapped[str | None] = mapped_column(Text)
     retired_graph_thread_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    last_workspace_cleanup_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(

@@ -764,26 +764,54 @@ class SessionRunDAO:
         await db.commit()
 
     async def cleanup_retired_graph_workspaces(self, storage: LocalFileStorage, limit: int) -> None:
-        next_run = (
-            select(Run.id, Run.retired_graph_thread_ids)
-            .where(Run.retired_graph_thread_ids.is_not(None))
-            .order_by(Run.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
-        )
+        errors: list[Exception] = []
         async with self._session_factory() as db:
+            async with db.begin():
+                started_at = await db.scalar(select(func.clock_timestamp()))
+            priority = func.coalesce(Run.last_workspace_cleanup_attempt_at, Run.created_at)
+            next_run = (
+                select(Run.id, Run.retired_graph_thread_ids)
+                .where(Run.retired_graph_thread_ids.is_not(None), priority < started_at)
+                .order_by(priority, Run.id)
+                .limit(1)
+                .with_for_update(skip_locked=True)
+            )
             for _ in range(limit):
                 async with db.begin():
                     run = (await db.execute(next_run)).one_or_none()
                     if run is None:
-                        return
-                    for thread_id in run.retired_graph_thread_ids:
-                        await delete_workspace(db, thread_id, storage)
+                        break
+                    try:
+                        # При сбое откатываем удаление, сохраняя блокировку строки для записи
+                        # времени попытки. Следующий проход начнёт с тех, кто ждёт дольше.
+                        async with db.begin_nested():
+                            for thread_id in run.retired_graph_thread_ids:
+                                await delete_workspace(db, thread_id, storage)
+                    except Exception as exc:
+                        await db.execute(
+                            update(Run)
+                            .where(Run.id == run.id)
+                            .values(
+                                last_workspace_cleanup_attempt_at=func.clock_timestamp(),
+                                updated_at=Run.updated_at,
+                            )
+                        )
+                        exc.add_note(f"Workspace cleanup failed for run {run.id}")
+                        errors.append(exc)
+                        continue
                     await db.execute(
                         update(Run)
                         .where(Run.id == run.id)
-                        .values(retired_graph_thread_ids=None, updated_at=Run.updated_at)
+                        .values(
+                            retired_graph_thread_ids=None,
+                            last_workspace_cleanup_attempt_at=None,
+                            updated_at=Run.updated_at,
+                        )
                     )
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Workspace cleanup failures", errors)
 
     async def finish_requested_cancellation(
         self,
@@ -846,7 +874,11 @@ class SessionRunDAO:
             Run.resume_seq == expected_resume_seq,
         )
 
-        values: dict[str, object] = {"status": "failed", "updated_at": func.clock_timestamp()}
+        values: dict[str, object] = {
+            "status": "failed",
+            "updated_at": func.clock_timestamp(),
+            **_retire_active_workspace(),
+        }
         if error_message is not None:
             values["error_message"] = error_message
 

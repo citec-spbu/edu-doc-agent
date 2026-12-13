@@ -228,11 +228,15 @@ class Project:
 
 
 def reconcile_projects(
-    projects: dict[str, Project], sessions: list[SessionMetadata]
+    projects: dict[str, Project],
+    sessions: list[SessionMetadata],
+    *,
+    confirmed_missing: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[set[str], bool]:
-    """Merge a server sidebar listing while retaining each tab's local project state."""
+    """Merge sidebar metadata and evict omissions only after an ID lookup confirms absence."""
     available = {session.session_id: session for session in sessions if session.status != "deleted"}
-    removed = projects.keys() - available.keys()
+    omitted = projects.keys() - available.keys()
+    removed = omitted & confirmed_missing
     changed = bool(removed)
     for session_id, session in available.items():
         project = projects.get(session_id)

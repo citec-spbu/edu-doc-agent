@@ -381,11 +381,11 @@ def _toggle_project_pin(session_id: str) -> None:
     try:
         updated = api.update_pin(session_id, not item.pinned)
     except APIError as exc:
+        st.session_state.pin_error = "Не удалось изменить закрепление чата. Попробуйте ещё раз."
         if exc.status == 404:
             _clear_selected_project(session_id)
             projects.pop(session_id, None)
             st.rerun()
-        st.session_state.pin_error = "Не удалось изменить закрепление чата. Попробуйте ещё раз."
     else:
         item.apply_metadata(updated)
 
@@ -572,23 +572,26 @@ projects = st.session_state.projects
 
 def refresh_sidebar() -> bool:
     try:
-        sessions = api.sessions()
+        sessions = api.sessions(known_ids=projects.keys())
     except APIError as exc:
-        st.sidebar.error(
-            f"Список чатов не обновлён; последнее известное состояние сохранено. {exc}"
-        )
+        message = f"Список чатов не обновлён; последнее известное состояние сохранено. {exc}"
+        st.session_state.workspace_sidebar_error = message
+        st.error(message)
         return False
+    had_sidebar_error = st.session_state.pop("workspace_sidebar_error", None) is not None
 
-    removed, changed = reconcile_projects(projects, sessions)
+    listed_ids = {session.session_id for session in sessions if session.status != "deleted"}
+    confirmed_missing = projects.keys() - listed_ids
+    removed, changed = reconcile_projects(projects, sessions, confirmed_missing=confirmed_missing)
     selected_session = st.session_state.get("selected_session")
     if selected_session in removed:
         _clear_selected_project(selected_session)
         st.session_state.selected_session = None
         st.query_params.clear()
-    return changed
+    return changed or had_sidebar_error
 
 
-@st.fragment
+@st.fragment(key="synchronize_workspace")
 def synchronize_workspace() -> None:
     # Streamlit can batch widget updates from different fragments into one rerun.
     event = WORKSPACE_REFRESH(
@@ -622,6 +625,9 @@ styles = "\n".join(
 )
 st.html(f"<style>{styles}</style>")
 render_upload_notices()
+sidebar_error = st.session_state.get("workspace_sidebar_error")
+if sidebar_error:
+    st.error(sidebar_error)
 if st.session_state.attachments_open:
     st.html("""<style>
     @media (min-width: 901px) {

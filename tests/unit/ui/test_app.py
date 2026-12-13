@@ -1,6 +1,8 @@
 import asyncio
+import inspect
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +17,11 @@ from streamlit.proto.BackMsg_pb2 import BackendOperationRequest
 from streamlit.runtime.backend_operation_handler import DeferredFileHandler
 from streamlit.runtime.media_file_manager import MediaFileManager
 from streamlit.runtime.memory_media_file_storage import MemoryMediaFileStorage
+from streamlit.runtime.scriptrunner_utils.script_requests import ScriptRequests
+from streamlit.runtime.scriptrunner_utils.script_run_context import ThreadState, get_script_run_ctx
 from streamlit.testing.v1 import AppTest
 from streamlit.testing.v1 import app_test as streamlit_app_test
+from streamlit.testing.v1.local_script_runner import LocalScriptRunner
 from streamlit.web.server.starlette.starlette_routes import create_media_routes
 
 from ui.models import Message, Run
@@ -63,6 +68,50 @@ def refresh_workspace(app, monkeypatch):
     assert triggered
 
 
+def refresh_workspace_fragment(app, monkeypatch):
+    """Run the registered workspace fragment with a fragment-scoped rerun request."""
+    original_init = LocalScriptRunner.__init__
+    original_request = LocalScriptRunner.request_rerun
+    fragment_ids = app._fragment_storage.resolve_target("synchronize_workspace")
+    stored_fragment = app._fragment_storage.lookup(fragment_ids[0])
+    fragment_function = inspect.getclosurevars(stored_fragment).nonlocals["non_optional_func"]
+    mount_component = fragment_function.__globals__["WORKSPACE_REFRESH"]
+    triggered = False
+    scoped = False
+
+    def refresh(**options):
+        nonlocal triggered
+        state = mount_component(**options)
+        if not triggered:
+            triggered = True
+            return {"refresh": True}
+        return state
+
+    def request_rerun(runner, rerun_data):
+        nonlocal scoped
+        if not scoped:
+            scoped = True
+            rerun_data = replace(
+                rerun_data,
+                fragment_id_queue=fragment_ids,
+                is_fragment_scoped_rerun=True,
+            )
+        return original_request(runner, rerun_data)
+
+    def initialize(runner, *args, **kwargs):
+        original_init(runner, *args, **kwargs)
+        # LocalScriptRunner queues a full rerun in __init__. A later fragment
+        # request otherwise merges into it and executes the whole app.
+        runner._requests = ScriptRequests()
+
+    with monkeypatch.context() as patch:
+        patch.setitem(fragment_function.__globals__, "WORKSPACE_REFRESH", refresh)
+        patch.setattr(LocalScriptRunner, "__init__", initialize)
+        patch.setattr(LocalScriptRunner, "request_rerun", request_rerun)
+        app.run()
+    assert triggered and scoped
+
+
 @pytest.fixture
 def http(http):
     """Keep server projects across AppTest instances and count session calls separately."""
@@ -72,6 +121,8 @@ def http(http):
     outer.sessions = {}
     outer.session_requests = []
     outer.session_error = {}
+    outer.on_session_request = None
+    outer.session_list_override = None
     runs = {}
     requests = []
 
@@ -80,10 +131,14 @@ def http(http):
         session_path = SESSION_PATH.fullmatch(path)
         if path == SESSIONS or session_path:
             outer.session_requests.append(request)
+            if outer.on_session_request is not None:
+                outer.on_session_request(request)
             if (method, path) in outer.session_error:
                 return outer.session_error[method, path]
             if path == SESSIONS:
                 if method == "GET":
+                    if outer.session_list_override is not None:
+                        return outer.session_list_override
                     return httpx.Response(200, json={"items": list(outer.sessions.values())[::-1]})
                 session_id = f"test-project-{len(outer.sessions) + 1}"
                 created_at = "2026-12-06T12:00:00Z"
@@ -313,13 +368,129 @@ def test_sidebar_refresh_failure_preserves_last_known_sidebar(http, monkeypatch)
     session_id = app.session_state["selected_session"]
     project = app.session_state["projects"][session_id]
     handler.session_error["GET", SESSIONS] = httpx.Response(503)
+    metadata = handler.sessions[session_id]
+    question_message = {
+        **MESSAGE,
+        "id": "remote-question",
+        "role": "assistant",
+        "content": QUESTION["question"],
+    }
+    handler.snapshot = {
+        **SNAPSHOT,
+        "session_id": session_id,
+        "created_at": metadata["created_at"],
+        "updated_at": metadata["updated_at"],
+        "active_run": {**RUN, "status": "waiting_for_input", "question": QUESTION},
+        "messages": [MESSAGE, question_message],
+    }
+    fragment_id = app._fragment_storage.resolve_target("synchronize_workspace")[0]
+    scopes = []
 
-    refresh_workspace(app, monkeypatch)
+    def assert_fragment_scope(request):
+        ctx = get_script_run_ctx()
+        scope = tuple(ctx.fragment_ids_this_run or ())
+        active_fragment = ThreadState.get().fragment_id
+        scopes.append((request.url.path, scope, active_fragment))
+        assert scope == (fragment_id,)
+        assert active_fragment == fragment_id
+
+    handler.on_session_request = assert_fragment_scope
+
+    refresh_workspace_fragment(app, monkeypatch)
 
     assert not app.exception
     assert app.session_state["projects"][session_id] is project
     assert app.sidebar.button(key=f"select_{session_id}")
-    assert any("последнее известное состояние" in item.value for item in app.sidebar.error)
+    assert any("последнее известное состояние" in item.value for item in app.error)
+    assert app.button(key="option_q-1_0").label == QUESTION["options"][0]
+    assert app.query_params["session_id"] == session_id
+    assert [(request.method, request.url.path) for request in handler.session_requests[-2:]] == [
+        ("GET", SESSIONS),
+        ("GET", f"{SESSIONS}/{session_id}"),
+    ]
+    assert [path for path, _, _ in scopes] == [SESSIONS, f"{SESSIONS}/{session_id}"]
+
+    handler.session_error.clear()
+    scopes.clear()
+    fragment_id = app._fragment_storage.resolve_target("synchronize_workspace")[0]
+    refresh_workspace_fragment(app, monkeypatch)
+    assert not app.exception
+    assert not any("Список чатов не обновлён" in item.value for item in app.error)
+    assert app.button(key="option_q-1_0")
+    assert [path for path, _, _ in scopes] == [SESSIONS, f"{SESSIONS}/{session_id}"]
+
+
+def test_failed_omission_confirmation_preserves_chat_and_local_composer_state(http, monkeypatch):
+    handler, _ = http
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    project = app.session_state["projects"][session_id]
+    project.draft_text = "Unsent text"
+    project.draft_files = [("draft.pdf", b"synthetic draft", "application/pdf")]
+    project.selection_mode = True
+    project.selected_documents = {"doc-1"}
+    selected_url = app.query_params["session_id"]
+    handler.sessions.clear()  # The offset listing no longer contains this known ID.
+    handler.session_error["GET", f"{SESSIONS}/{session_id}"] = httpx.Response(503)
+
+    refresh_workspace_fragment(app, monkeypatch)
+
+    assert not app.exception
+    assert app.session_state["projects"][session_id] is project
+    assert app.session_state["selected_session"] == session_id
+    assert app.query_params["session_id"] == selected_url
+    assert project.draft_text == "Unsent text"
+    assert project.draft_files == [("draft.pdf", b"synthetic draft", "application/pdf")]
+    assert project.selection_mode and project.selected_documents == {"doc-1"}
+
+
+def test_live_chat_omitted_by_list_is_reconciled_without_resetting_local_state(http, monkeypatch):
+    handler, _ = http
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    project = app.session_state["projects"][session_id]
+    project.draft_text = "Unsent text"
+    project.draft_files = [("draft.pdf", b"synthetic draft", "application/pdf")]
+    project.selection_mode = True
+    project.selected_documents = {"doc-1"}
+    selected_url = app.query_params["session_id"]
+    handler.session_list_override = httpx.Response(200, json={"items": []})
+    handler.snapshot = {
+        **SNAPSHOT,
+        "session_id": session_id,
+        "title": "Confirmed live chat",
+        "messages": [],
+        "documents": [DOC],
+    }
+    refresh_workspace(app, monkeypatch)
+
+    assert not app.exception
+    assert app.session_state["projects"][session_id] is project
+    assert project.name == "Confirmed live chat"
+    assert project.draft_text == "Unsent text"
+    assert project.draft_files == [("draft.pdf", b"synthetic draft", "application/pdf")]
+    assert project.selection_mode and project.selected_documents == {"doc-1"}
+    assert app.session_state["selected_session"] == session_id
+    assert app.query_params["session_id"] == selected_url
+    assert [request.url.path for request in handler.session_requests[-3:]] == [
+        SESSIONS,
+        f"{SESSIONS}/{session_id}",
+        f"{SESSIONS}/{session_id}",
+    ]
+
+
+def test_confirmed_missing_chat_keeps_existing_selection_fallback(http, monkeypatch):
+    handler, _ = http
+    app = app_with_project()
+    session_id = app.session_state["selected_session"]
+    handler.sessions.pop(session_id)
+
+    refresh_workspace_fragment(app, monkeypatch)
+
+    assert not app.exception
+    assert session_id not in app.session_state["projects"]
+    assert app.session_state["selected_session"] is None
+    assert "session_id" not in app.query_params
 
 
 def test_refresh_removes_answered_question_actions_and_keeps_history(http, monkeypatch):
@@ -485,6 +656,29 @@ def test_pin_failure_shows_safe_error_and_preserves_pin_state(http):
         "Не удалось изменить закрепление чата. Попробуйте ещё раз."
     ]
     assert "synthetic upstream failure" not in " ".join(error.value for error in app.sidebar.error)
+
+
+def test_missing_chat_pin_failure_shows_safe_notice_and_removes_stale_row(http):
+    handler, _ = http
+    handler.sessions["saved"] = {
+        "session_id": "saved",
+        "title": "Удалённый проект",
+        "pinned": True,
+    }
+    handler.session_error["PATCH", f"{SESSIONS}/saved"] = httpx.Response(
+        404, json={"detail": "synthetic missing chat"}
+    )
+    app = AppTest.from_file(APP_FILE).run()
+
+    app.sidebar.button(key="pin_saved").click().run()
+
+    assert not app.exception
+    assert "saved" not in app.session_state["projects"]
+    assert not any(item.key == "select_saved" for item in app.sidebar.button)
+    assert [error.value for error in app.sidebar.error] == [
+        "Не удалось изменить закрепление чата. Попробуйте ещё раз."
+    ]
+    assert "synthetic missing chat" not in " ".join(error.value for error in app.sidebar.error)
 
 
 def test_url_restore_and_workspace_switch(http):

@@ -1,6 +1,7 @@
 """Finite, single-attempt HTTP operations. No backend internals or retries."""
 
 import os
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -68,7 +69,16 @@ class APIClient:
     def health(self) -> None:
         self._request("GET", "/health")
 
-    def sessions(self, status: str = "all") -> list[SessionMetadata]:
+    def sessions(
+        self, status: str = "all", *, known_ids: Iterable[str] = ()
+    ) -> list[SessionMetadata]:
+        """List sessions and confirm known IDs omitted by offset pagination.
+
+        A changing list can shift rows between page requests. Confirm omissions
+        individually so a still-existing session is not mistaken for deletion.
+        A failed confirmation raises APIError and lets callers retain their
+        last-known state.
+        """
         sessions: dict[str, SessionMetadata] = {}
         limit = 200
         offset = 0
@@ -80,8 +90,14 @@ class APIClient:
             for session in page:
                 sessions.setdefault(session.session_id, session)
             if len(page) < limit:
-                return list(sessions.values())
+                break
             offset += len(page)
+
+        for session_id in set(known_ids) - sessions.keys():
+            snapshot = self.snapshot(session_id)
+            if snapshot is not None:
+                sessions[session_id] = snapshot
+        return list(sessions.values())
 
     def create_session(self, title: str, description: str) -> SessionMetadata:
         response = self._request(

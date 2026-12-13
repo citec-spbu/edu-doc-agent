@@ -149,6 +149,59 @@ def test_session_metadata_requests_and_list_pagination(http):
     assert json.loads(requests[-1].content) == {"title": "Программа", "description": None}
 
 
+def test_session_list_confirms_known_id_omitted_by_pagination_race(http):
+    handler, requests = http
+    api = APIClient("http://api:8000")
+    first_page = [{"session_id": f"session-{index}"} for index in range(200)]
+    recovered = {"session_id": "session-200", "title": "Still exists"}
+
+    def respond(request):
+        if request.url.path == "/api/v1/sessions":
+            if request.url.params["offset"] == "0":
+                return httpx.Response(200, json={"items": first_page})
+            # Rows shifted between requests, so session-200 fell beyond this page.
+            return httpx.Response(200, json={"items": [first_page[-1], {"session_id": "new"}]})
+        if request.url.path == "/api/v1/sessions/session-200":
+            return httpx.Response(200, json=recovered)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    handler.side_effect = respond
+    sessions = api.sessions(known_ids={"session-200"})
+
+    confirmed = next(item for item in sessions if item.session_id == "session-200")
+    assert confirmed.title == "Still exists"
+    assert [request.url.params.get("offset") for request in requests[:2]] == ["0", "200"]
+    assert requests[-1].url.path == "/api/v1/sessions/session-200"
+
+
+def test_session_list_distinguishes_confirmed_missing_from_failed_confirmation(http):
+    handler, _ = http
+    api = APIClient("http://api:8000")
+    first_page = [{"session_id": f"session-{index}"} for index in range(200)]
+    shifted_page = {"items": [{"session_id": "new"}]}
+
+    def respond(status):
+        def route(request):
+            if request.url.path == "/api/v1/sessions":
+                return httpx.Response(
+                    200,
+                    json={"items": first_page}
+                    if request.url.params["offset"] == "0"
+                    else shifted_page,
+                )
+            return httpx.Response(status)
+
+        return route
+
+    handler.side_effect = respond(404)
+    sessions = api.sessions(known_ids={"gone"})
+    assert "gone" not in {item.session_id for item in sessions}
+
+    handler.side_effect = respond(503)
+    with pytest.raises(APIError):
+        api.sessions(known_ids={"temporarily-unavailable"})
+
+
 def test_message_upload_archive_pin_and_lifecycle_wire_contracts(http):
     handler, requests = http
     api = APIClient("http://api:8000")

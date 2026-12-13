@@ -41,9 +41,16 @@ def test_sidebar_reconciliation_applies_lifecycle_metadata_and_removes_deleted_c
     assert project.name == "Renamed" and project.archived and project.pinned
     assert project.draft_text == "keep draft" and "new" in projects
 
+    _, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active", pinned=False)],
+    )
+    assert changed and "new" in projects
+
     removed, changed = reconcile_projects(
         projects,
         [SessionMetadata(session_id="session", title="Renamed", status="active", pinned=False)],
+        confirmed_missing={"new"},
     )
     assert changed and removed == {"new"} and not project.archived and not project.pinned
 
