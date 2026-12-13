@@ -40,6 +40,7 @@ services:
       - "8000:8000"
     volumes:
       - ./storage:/app/storage
+      - ./data/regulations:/app/data/regulations:ro
     depends_on:
       db:
         condition: service_healthy
@@ -60,6 +61,7 @@ services:
     environment: *backend_environment
     volumes:
       - ./storage:/app/storage
+      - ./data/regulations:/app/data/regulations:ro
     depends_on:
       db:
         condition: service_healthy

@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from edu_doc_agent.extraction.source import SourceRef
+from edu_doc_agent.retrieval.sources import SourceLocation
 from edu_doc_agent.validation.catalog import Requirement, RuleSet
 
 FindingStatus = Literal["violation", "not_checked"]
@@ -44,5 +45,6 @@ class Finding(BaseModel):
     missing_rpds: list[str] = []
     evidence: list[Evidence] = []
     requirement: Requirement | None = None
+    regulation_source: SourceLocation | None = None
     needs_human: bool = False  # чекер и ревьюер не согласились за 3 раунда
     opinions: list[str] = []  # мнения агентов при needs_human

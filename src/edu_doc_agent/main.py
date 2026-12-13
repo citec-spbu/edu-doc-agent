@@ -8,6 +8,7 @@ from fastapi.responses import RedirectResponse
 
 from edu_doc_agent import __version__
 from edu_doc_agent.api.documents_router import router as documents_router
+from edu_doc_agent.api.regulations_router import router as regulations_router
 from edu_doc_agent.api.router import router as sessions_router
 from edu_doc_agent.config import get_settings
 
@@ -46,6 +47,7 @@ app = FastAPI(
 )
 
 app.include_router(sessions_router)
+app.include_router(regulations_router)
 app.include_router(documents_router)
 
 
