@@ -1,5 +1,6 @@
 .PHONY: help sync lint fmt test test-llm cov run-api run-ui run-worker up up-db \
-	up-ollama init-ollama migrate migrate-down migrate-docker down logs clean
+	up-ollama init-ollama load-regulations load-regulations-docker \
+	migrate migrate-down migrate-docker down logs clean
 
 help:  ## Показать список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -44,6 +45,16 @@ up-ollama:  ## Запустить Ollama в Docker и дождаться гот�
 
 init-ollama: up-ollama  ## Первый запуск Ollama и загрузка bge-m3
 	docker compose --profile local-llm exec -T ollama ollama pull bge-m3
+
+load-regulations:  ## Загрузить корпус нормативов с хоста
+	uv run python -m edu_doc_agent.retrieval.corpus.load \
+		data/regulations/manifest.yaml --overrides data/regulations/overrides.yaml
+
+load-regulations-docker:  ## Загрузить корпус нормативов через Compose
+	docker compose run --rm --no-deps -T \
+		-v "$(CURDIR)/data/regulations:/app/data/regulations:ro" \
+		worker python -m edu_doc_agent.retrieval.corpus.load \
+		data/regulations/manifest.yaml --overrides data/regulations/overrides.yaml
 
 migrate:  ## Применить все миграции к БД
 	uv run alembic upgrade head
