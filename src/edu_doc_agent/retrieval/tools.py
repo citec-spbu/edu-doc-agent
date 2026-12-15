@@ -141,6 +141,13 @@ class RegulationTools:
         результата поиска). None — такого фрагмента в этой редакции нет."""
         return await self._search.get_clause(id, edition)
 
+    async def get_regulation_clause(self, id: str, edition: str) -> RegulationHit | None:
+        """Точный пункт любого норматива программы: id, edition, text и source (PDF)."""
+        hit = await self._search.get_clause(id, edition)
+        if hit is None or (self.doc_ids is not None and hit.doc_id not in self.doc_ids):
+            return None
+        return hit
+
     def as_functions(self) -> dict[str, Callable[..., Awaitable]]:
         """Инструменты по именам из ADR-0003 (и search_federal_acts / get_federal_act_clause
         для федеральных актов) — для регистрации в графе."""
@@ -155,6 +162,7 @@ class RegulationTools:
                 "get_fgos_clause",
                 "get_spbu_clause",
                 "get_federal_act_clause",
+                "get_regulation_clause",
             )
         }
 

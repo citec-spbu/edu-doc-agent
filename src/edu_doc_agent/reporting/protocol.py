@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from docx import Document
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 from edu_doc_agent.validation.findings import Finding
 
@@ -187,3 +190,24 @@ def _finding(doc, f: Finding) -> None:
     if f.requirement:
         r = f.requirement
         doc.add_paragraph(f"Основание: {r.clause_id} ({r.edition}): «{quote_text(r.quote)}»")
+        if source := f.regulation_source:
+            _hyperlink(doc.add_paragraph(), source.label, source.source_url)
+
+
+def _hyperlink(paragraph, label: str, url: str) -> None:
+    """Кликабельная внешняя ссылка DOCX, не просто строка с URL."""
+    rel = paragraph.part.relate_to(url, RT.HYPERLINK, is_external=True)
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), rel)
+    run = OxmlElement("w:r")
+    props = OxmlElement("w:rPr")
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0563C1")
+    underline = OxmlElement("w:u")
+    underline.set(qn("w:val"), "single")
+    props.extend([color, underline])
+    text = OxmlElement("w:t")
+    text.text = label
+    run.extend([props, text])
+    link.append(run)
+    paragraph._p.append(link)

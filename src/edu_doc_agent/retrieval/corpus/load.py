@@ -21,6 +21,7 @@ from edu_doc_agent.dao.regulations import DOCUMENT_FIELDS, FRAGMENT_FIELDS, Regu
 from edu_doc_agent.llm.embeddings import Embedder
 from edu_doc_agent.retrieval.corpus.build import build
 from edu_doc_agent.retrieval.corpus.models import CorpusDocument, Fragment
+from edu_doc_agent.retrieval.sources import write_source_index
 
 
 @dataclass
@@ -183,6 +184,11 @@ async def _run(args: argparse.Namespace) -> int:
         return 2
     finally:
         await engine.dispose()
+    try:
+        await asyncio.to_thread(write_source_index, args.manifest, documents)
+    except OSError as error:
+        errors.append(str(error))
+        print(f"ОШИБКА индекса источников: {error}", file=sys.stderr)
     print(f"Загружено: {', '.join(result.loaded) or '—'} (эмбеддингов: {result.embedded})")
     print(f"Без изменений: {', '.join(result.unchanged) or '—'}")
     if result.removed:

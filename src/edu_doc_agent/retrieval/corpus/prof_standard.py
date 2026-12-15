@@ -93,21 +93,45 @@ _FUNCTION_FIELDS = (
 class _Block:
     number: str  # «3.1», «3.1.2»
     generalized: bool
+    source_pages: list[int] = field(default_factory=list)
     fields: dict[str, list[str]] = field(default_factory=dict)
 
     def value(self, key: str) -> str:
         return " ".join(self.fields.get(key, [])).strip()
 
 
-def chunk_prof_standard(text: str, source_file: str, **given: str) -> CorpusDocument:
+def chunk_prof_standard(
+    text: str, source_file: str, *, line_pages: list[list[int]] | None = None, **given: str
+) -> CorpusDocument:
     """Нарезать профстандарт. `given` — метаданные из манифеста, они важнее найденных."""
-    lines = [ln.strip() for ln in text.splitlines()]
-    lines = [ln for ln in lines if ln]
+    raw_lines = text.splitlines()
+    if line_pages is None:
+        line_pages = [[] for _ in raw_lines]
+    pairs = [
+        (ln.strip(), pages) for ln, pages in zip(raw_lines, line_pages, strict=True) if ln.strip()
+    ]
+    lines = [ln for ln, _ in pairs]
+    pages_by_line = [pages for _, pages in pairs]
     warnings: list[str] = []
     info = _info(lines, source_file, given)
     code = info.doc_id.removeprefix("ps-")
-    blocks = _blocks(lines)
-    fragments = [_general(lines, info, code, blocks)]
+    blocks = _blocks(lines, pages_by_line)
+    general = _general(lines, info, code, blocks)
+    # Общие сведения собраны из раздела I и заголовков обобщённых функций.
+    general_pages: list[int] = []
+    in_general = False
+    for line, pages in pairs:
+        if line == "I. Общие сведения":
+            in_general = True
+        elif line.startswith(("II.", "III.")):
+            in_general = False
+        if in_general:
+            general_pages.extend(pages)
+    for block in blocks:
+        if block.generalized:
+            general_pages.extend(block.source_pages)
+    general.source_pages = sorted(set(general_pages))
+    fragments = [general]
     # обобщённая функция открытого блока: буква кода и строка-контекст её трудовых функций
     letter, current = "", ""
     for block in blocks:
@@ -151,6 +175,7 @@ def chunk_prof_standard(text: str, source_file: str, **given: str) -> CorpusDocu
                 text="\n".join(body),
                 context=context,
                 codes=[f"{code}:{fcode}"],
+                source_pages=sorted(set(block.source_pages)),
             )
         )
     if len(fragments) == 1:
@@ -194,24 +219,30 @@ def _after(lines: list[str], marker: str) -> str | None:
     return None
 
 
-def _blocks(lines: list[str]) -> list[_Block]:
+def _blocks(lines: list[str], line_pages: list[list[int]] | None = None) -> list[_Block]:
     """Раздел III -> блоки обобщённых и трудовых функций с полями по подписям."""
     blocks: list[_Block] = []
     label: str | None = None
-    for line in lines:
+    if line_pages is None:
+        line_pages = [[] for _ in lines]
+    for line, pages in zip(lines, line_pages, strict=True):
         if _END.match(line):
             break
         if match := _GENERALIZED.match(line):
             blocks.append(_Block(f"3.{match.group(1)}", generalized=True))
+            blocks[-1].source_pages.extend(pages)
             label = None
             continue
         if match := _FUNCTION.match(line):
             blocks.append(_Block(f"3.{match.group(1)}.{match.group(2)}", generalized=False))
+            blocks[-1].source_pages.extend(pages)
             label = None
             continue
         if not blocks or line in _SKIP:
             continue
         fields = blocks[-1].fields
+        if label is not None or line in _LABELS:
+            blocks[-1].source_pages.extend(pages)
         if label == "classifiers":  # таблица ОКЗ/ЕКС/ОКСО — до конца блока, свои «Код»
             fields["classifiers"].append(line)
         elif line in _LABELS:
@@ -301,7 +332,7 @@ _TOC = re.compile(r"\.{5,}")  # строка оглавления с отточ�
 _CODE_IN_LINE = re.compile(r"(\d{2}\.\d{3})$")
 
 
-def card_from_pdf(path: Path) -> str:
+def card_from_pdf(path: Path, *, line_pages: list[list[int]] | None = None) -> str:
     """PDF профстандарта с текстовым слоем -> текст в формате карточки (см. начало модуля).
 
     Таблицы (`pdfplumber.find_tables`) дают подписи и значения по ячейкам: «Трудовые
@@ -314,6 +345,8 @@ def card_from_pdf(path: Path) -> str:
     import pdfplumber
 
     out: list[str] = []
+    out_pages: list[list[int]] = []
+    pending_page = 0
     in_functions = toc = False
     pending_head: list[dict] = []  # слова шапки функции, перенесённой на следующую страницу
     last_row: dict[int, int] = {}  # колонка -> индекс строки в out для последней строки таблицы
@@ -336,7 +369,9 @@ def card_from_pdf(path: Path) -> str:
             if pending_head:
                 end = tables[0].bbox[1] if tables else page.height
                 shifted = [{**w, "top": w["top"] + page.height} for w in words if w["top"] < end]
-                out += _function_head(pending_head + shifted)
+                head_lines = _function_head(pending_head + shifted)
+                out += head_lines
+                out_pages.extend([[pending_page, page.page_number] for _ in head_lines])
                 pending_head, skip_until = [], end
             first_row = True
             events.sort(key=lambda e: (e[0], e[1]))
@@ -347,11 +382,13 @@ def card_from_pdf(path: Path) -> str:
                         if first_row and _continues(cells, last_row):
                             for i, c in cells.items():  # строка таблицы разорвана страницей
                                 out[last_row[i]] += " " + c
+                                out_pages[last_row[i]].append(page.page_number)
                         elif cells and not cells[min(cells)].startswith("Оригинал"):
                             last_row = {}
                             for i, c in cells.items():
                                 last_row[i] = len(out)
                                 out.append(c)
+                                out_pages.append([page.page_number])
                         first_row = False
                     continue
                 first_row = False
@@ -366,6 +403,7 @@ def card_from_pdf(path: Path) -> str:
                 if _MARKER.match(text):
                     in_functions = True
                     out.append(text)
+                    out_pages.append([page.page_number])
                     start = obj["bottom"]
                     if not _balanced(text):  # название ОТФ перенеслось на следующие строки
                         quoted = [text]
@@ -379,8 +417,11 @@ def card_from_pdf(path: Path) -> str:
                     head = [w for w in words if start < w["top"] < (end or page.height)]
                     if end is None:  # шапка может продолжиться на следующей странице
                         pending_head, skip_until = head, page.height
+                        pending_page = page.page_number
                     else:
-                        out += _function_head(head)
+                        head_lines = _function_head(head)
+                        out += head_lines
+                        out_pages.extend([[page.page_number] for _ in head_lines])
                         skip_until = end
                     continue
                 if (
@@ -390,7 +431,18 @@ def card_from_pdf(path: Path) -> str:
                 ):
                     continue
                 out.append(text)
-    return "\n".join(_card_header(out) + out)
+                out_pages.append([page.page_number])
+    header = _card_header(out)
+    card = header + out
+    if line_pages is not None:
+        line_pages.clear()
+        for index, (line, pages) in enumerate(
+            zip(card, [[] for _ in header] + out_pages, strict=True)
+        ):
+            # Учитываем и вложенные переносы, сохраняя исходный текст карточки.
+            piece = line + ("\n" if index < len(card) - 1 else "")
+            line_pages.extend([pages.copy() for _ in piece.splitlines()])
+    return "\n".join(card)
 
 
 def _continues(cells: dict[int, str], last_row: dict[int, int]) -> bool:

@@ -38,6 +38,8 @@ from edu_doc_agent.reporting.protocol import (
     rule_name,
     violation_title,
 )
+from edu_doc_agent.retrieval.search import RegulationHit
+from edu_doc_agent.retrieval.sources import quote_matches
 from edu_doc_agent.validation.findings import Finding
 
 logger = logging.getLogger(__name__)
@@ -103,6 +105,8 @@ def _finding_lines(i: int, f: Finding) -> list[str]:
     if f.requirement:
         r = f.requirement
         shown.append(f"Основание: {r.clause_id} ({r.edition}): «{quote_text(r.quote)}»")
+        if source := f.regulation_source:
+            shown.append(f"[{source.label}]({source.source_url})")
     return [head + violation_title(f)] + [" " * len(head) + f"- {line}" for line in shown]
 
 
@@ -240,6 +244,49 @@ def _violation_lines(violations: list[Finding], after_fixes: bool = False) -> li
     if len(violations) > MAX_CHAT_FINDINGS:
         lines.append(f"…и ещё нарушений: {len(violations) - MAX_CHAT_FINDINGS}.")
     return lines
+
+
+async def attach_regulation_sources(
+    deps: GraphDeps,
+    findings: list[Finding],
+    resolved: list[Finding],
+    direction_code: str | None,
+) -> tuple[list[Finding], list[Finding]]:
+    """Обогащаем протокол точными ссылками из RAG, а не из ответа модели."""
+    findings = [f.model_copy(update={"regulation_source": None}) for f in findings]
+    resolved = [f.model_copy(update={"regulation_source": None}) for f in resolved]
+    if deps.regulations is None or not any(f.requirement for f in [*findings, *resolved]):
+        return findings, resolved
+    try:
+        tools = await deps.regulations(direction_code)
+        get_clause = tools.get("get_regulation_clause")
+    except Exception:
+        logger.warning("Не удалось получить инструменты нормативов", exc_info=True)
+        return findings, resolved
+    if get_clause is None:
+        return findings, resolved
+    hits: dict[tuple[str, str], RegulationHit | None] = {}
+    enriched = []
+    for finding in [*findings, *resolved]:
+        source = None
+        if (r := finding.requirement) is not None and finding.status == "violation":
+            key = (r.clause_id, r.edition)
+            if key not in hits:
+                try:
+                    hit = await get_clause(id=r.clause_id, edition=r.edition)
+                    hits[key] = hit if isinstance(hit, RegulationHit) else None
+                except Exception:
+                    logger.warning("Не удалось получить норматив %s", key, exc_info=True)
+                    hits[key] = None
+            hit = hits[key]
+            if (
+                hit is not None
+                and (hit.id, hit.edition) == key
+                and quote_matches(r.quote, hit.text)
+            ):
+                source = hit.source
+        enriched.append(finding.model_copy(update={"regulation_source": source}))
+    return enriched[: len(findings)], enriched[len(findings) :]
 
 
 async def save_protocol(
