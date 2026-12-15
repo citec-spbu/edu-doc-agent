@@ -38,6 +38,7 @@ from edu_doc_agent.orchestration.orchestrator import decide
 from edu_doc_agent.orchestration.program import direction_codes, invalidate, session_id_of
 from edu_doc_agent.orchestration.qa import build_qa_subgraph
 from edu_doc_agent.orchestration.report import (
+    attach_regulation_sources,
     change_report,
     check_report,
     reporter_message,
@@ -332,6 +333,9 @@ def build_graph(
             fixes = [edit_text(e, titles) for c in applied for e in c.edits]
             fixes += [f"Документ: {note}" for c in applied for note in c.document_notes]
             findings = await deps.stores.get_findings(session_id, summary["finding_ids"])
+            findings, resolved = await attach_regulation_sources(
+                deps, findings, resolved, state["direction_code"]
+            )
             saved = await save_protocol(
                 deps, session_id, state["run_id"], summary, findings, resolved, fixes
             )

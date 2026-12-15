@@ -150,6 +150,7 @@ def test_tools_are_named_as_in_adr_documented_and_json_serializable() -> None:
         "get_fgos_clause",
         "get_spbu_clause",
         "get_federal_act_clause",
+        "get_regulation_clause",
     }
     assert all(inspect.iscoroutinefunction(f) and f.__doc__ for f in functions.values())
     hits = run(functions["search_all_regulations"]("объем программы"))

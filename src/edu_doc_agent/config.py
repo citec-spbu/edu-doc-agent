@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     llm_rpm: int | None = Field(
         default=None, gt=0
     )  # лимит запросов в минуту у ключа; None — без ограничения
+    # Оригиналы нормативов и индекс страниц; URL API должен быть доступен браузеру.
+    regulation_source_dir: Path = Path("data/regulations")
+    regulation_public_api_url: str = "http://localhost:8000"
+
     # Эмбеддинги для RAG (ADR-0005): Ollama, по умолчанию http://localhost:11434 и bge-m3
     embedding_model: str | None = None
     embedding_base_url: str | None = None

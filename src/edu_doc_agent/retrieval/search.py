@@ -32,6 +32,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from edu_doc_agent.config import get_settings
 from edu_doc_agent.dao.regulations import ClauseKey, RegulationDAO, TextMatch
 from edu_doc_agent.llm.embeddings import Embedder
 from edu_doc_agent.llm.openai_compat import LLMError
@@ -42,6 +43,7 @@ from edu_doc_agent.retrieval.ranking import (
     query_keys,
     rrf,
 )
+from edu_doc_agent.retrieval.sources import SourceLocation, locate_source
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +78,7 @@ class RegulationHit(BaseModel):
     rank: int  # место в выдаче, с 1
     method: Method
     covers: list[str] = []  # у перечня: id всех вошедших пунктов (вводный и подпункты)
+    source: SourceLocation | None = None  # предпросмотр исходного PDF, страницы с 1
     # косинусное сходство запроса с пунктом (у перечня — с лучшим из пунктов); None — без
     # модели эмбеддингов
     similarity: float | None = None
@@ -217,12 +220,23 @@ class RegulationSearch:
                 covers = [clauses[n][0]["id"] for n in order]
                 first = clauses[number][0] if number in clauses else None
                 text = "\n".join(texts)
+                citation_parts = list(zip(covers, texts, strict=True))
             else:
                 rows = by_key.get(key, [])
                 first = rows[0] if rows else None
                 text = "".join(r["text"] for r in rows)
+                citation_parts = [(key[0], text)]
             if first is None:
                 continue
+            settings = get_settings()
+            source = await asyncio.to_thread(
+                locate_source,
+                settings.regulation_source_dir,
+                settings.regulation_public_api_url,
+                first["doc_id"],
+                first["edition"],
+                citation_parts,
+            )
             hits.append(
                 RegulationHit(
                     id=first["id"],
@@ -237,6 +251,7 @@ class RegulationSearch:
                     rank=len(hits) + 1,
                     method=method,
                     covers=covers,
+                    source=source,
                 )
             )
         return hits

@@ -78,6 +78,9 @@ class Block:
     spans: list[CellSpan] = field(default_factory=list)  # таблица: объединенные ячейки
     grid_widths: list[int] = field(default_factory=list)  # ширины tblGrid в twips (1/1440 дюйма)
     source_rows: list[int] = field(default_factory=list)  # XLSX: исходные строки листа, с 1
+    # PDF: физические страницы с 1; у таблицы — отдельно для каждой строки.
+    source_pages: list[int] = field(default_factory=list, compare=False, kw_only=True)
+    source_row_pages: list[list[int]] = field(default_factory=list, compare=False, kw_only=True)
     source_columns: list[int] = field(default_factory=list)  # XLSX: исходные столбцы, с 1
 
     def to_markdown(self) -> str:
@@ -124,7 +127,12 @@ class ParsedDocument:
         return "\n\n".join(parts) + "\n"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        # Сохраняем прежний внешний контракт парсера; страницы нужны сборщику корпуса.
+        for block in data["blocks"]:
+            block.pop("source_pages")
+            block.pop("source_row_pages")
+        return data
 
 
 class BaseParser(ABC):

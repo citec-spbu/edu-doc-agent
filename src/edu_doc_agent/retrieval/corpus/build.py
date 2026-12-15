@@ -77,11 +77,13 @@ def _build_one(
 ) -> CorpusDocument:
     doc_type = entry["type"]
     if doc_type == "prof_standard":
+        line_pages: list[list[int]] | None = None
         if path.suffix.lower() == ".pdf":
-            text = card_from_pdf(path)
+            line_pages = []
+            text = card_from_pdf(path, line_pages=line_pages)
         else:
             text = path.read_text(encoding="utf-8")
-        doc = chunk_prof_standard(text, path.name, **given)
+        doc = chunk_prof_standard(text, path.name, line_pages=line_pages, **given)
         return apply_overrides(doc, patches.get(doc.document.doc_id))
     if doc_type == "federal_act":
         layout = entry.get("layout")

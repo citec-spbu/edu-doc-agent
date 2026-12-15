@@ -64,7 +64,9 @@ def paragraph_block(text: str, *, bold: bool = False, list_style: bool = False) 
     return Block(BlockKind.PARAGRAPH, text)
 
 
-def table_block(grid: Sequence[Sequence[Cell]]) -> Block | None:
+def table_block(
+    grid: Sequence[Sequence[Cell]], *, source_row_pages: Sequence[list[int]] | None = None
+) -> Block | None:
     """Сетка ячеек -> блок-таблица по контракту.
 
     Объединение по горизонтали — значение остаётся только в первой ячейке, по вертикали —
@@ -72,18 +74,29 @@ def table_block(grid: Sequence[Sequence[Cell]]) -> Block | None:
     длины, объединённые ячейки описываются в `Block.spans`. Если таблица пустая — None.
     """
     lines = []
-    for row in grid:
+    kept_pages: list[list[int]] = []
+    if source_row_pages is not None and len(source_row_pages) != len(grid):
+        raise ValueError("Количество страниц строк не совпадает с сеткой таблицы")
+    for index, row in enumerate(grid):
         line = [
             (key, "" if key is not None and c > 0 and key == row[c - 1][0] else text)
             for c, (key, text) in enumerate(row)
         ]
         if any(text for _, text in line):
             lines.append(line)
+            if source_row_pages is not None:
+                kept_pages.append(source_row_pages[index])
     if not lines:
         return None
     width = max(len(line) for line in lines)
     rows = [[text for _, text in line] + [""] * (width - len(line)) for line in lines]
-    return Block(BlockKind.TABLE, rows=rows, spans=_spans(lines))
+    return Block(
+        BlockKind.TABLE,
+        rows=rows,
+        spans=_spans(lines),
+        source_row_pages=kept_pages,
+        source_pages=sorted({page for pages in kept_pages for page in pages}),
+    )
 
 
 def _spans(lines: list[list[Cell]]) -> list[CellSpan]:
