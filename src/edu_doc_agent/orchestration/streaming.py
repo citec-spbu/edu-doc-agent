@@ -1,5 +1,6 @@
 """Контекст потоковой передачи прогресса и токенов внутри графа."""
 
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,13 +18,88 @@ from edu_doc_agent.events import (
 EventCallback = Callable[[RunEvent], Awaitable[None]]
 CancelCheck = Callable[[], Awaitable[None]]
 
+_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+class JsonStringFieldStreamer:
+    """Инкрементально извлекает дельты строкового поля из JSON-аргументов tool_call_chunks."""
+
+    def __init__(self, field_name: str) -> None:
+        self._pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*"')
+        self._buf = ""
+        self._pos = 0
+        self._started = False
+        self._done = False
+        self.emitted = False
+
+    def feed(self, chunk: str) -> str:
+        if self._done or not chunk:
+            return ""
+        self._buf += chunk
+        if not self._started:
+            match = self._pattern.search(self._buf)
+            if match is None:
+                return ""
+            self._started = True
+            self._pos = match.end()
+
+        out: list[str] = []
+        n = len(self._buf)
+        while self._pos < n:
+            ch = self._buf[self._pos]
+            if ch == '"':
+                self._done = True
+                self._pos += 1
+                break
+            if ch == "\\":
+                if self._pos + 1 >= n:
+                    break  # ждём следующий чанк
+                nxt = self._buf[self._pos + 1]
+                if nxt == "u":
+                    if self._pos + 6 > n:
+                        break  # ждём оставшиеся hex-цифры
+                    hex_part = self._buf[self._pos + 2 : self._pos + 6]
+                    try:
+                        out.append(chr(int(hex_part, 16)))
+                    except ValueError:
+                        out.append(self._buf[self._pos : self._pos + 6])
+                    self._pos += 6
+                else:
+                    out.append(_ESCAPES.get(nxt, nxt))
+                    self._pos += 2
+            else:
+                out.append(ch)
+                self._pos += 1
+
+        delta = "".join(out)
+        if delta:
+            self.emitted = True
+        return delta
+
 
 @dataclass
 class CheckProgress:
     """Счётчик прогресса для параллельных веток подграфа проверки."""
 
-    total: int
+    total: int = 0
     completed: int = 0
+
+    def reset(self, total: int) -> None:
+        self.total = total
+        self.completed = 0
+
+    def increment(self) -> tuple[int, int]:
+        self.completed += 1
+        return self.completed, self.total
 
 
 event_callback: ContextVar[EventCallback | None] = ContextVar("graph_event_callback", default=None)

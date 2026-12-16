@@ -22,7 +22,7 @@ from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import direction_codes, session_id_of
 from edu_doc_agent.orchestration.state import empty_scope
 from edu_doc_agent.orchestration.stores import DOC_TYPE_TITLES, StoredDocument
-from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage, emit_token
+from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage
 from edu_doc_agent.orchestration.structured import user_error
 from edu_doc_agent.orchestration.tools import (
     SessionTools,
@@ -174,13 +174,13 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 max_steps=12,
                 last_step_hint=f"Ответь на вопрос пользователя «{state['message']}» по уже "
                 "найденным данным.",
+                stream_field=("QAAnswer", "answer"),
             )
         except (AgentLimitError, openai.APIError) as error:  # LLM недоступна после повторов
             return {
                 "reply": f"Не удалось подготовить ответ: {user_error(error)}. Повторите запрос."
             }
         await check_cancelled()
-        await emit_token(result.answer)
         return {"reply": result.answer}
 
     graph = StateGraph(QAState, input_schema=QAInput, output_schema=QAOutput)

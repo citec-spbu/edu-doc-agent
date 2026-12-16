@@ -36,7 +36,13 @@ from edu_doc_agent.orchestration.state import (
     ResumeAnswer,
     make_input,
 )
-from edu_doc_agent.orchestration.streaming import EventCallback, cancel_check, event_callback
+from edu_doc_agent.orchestration.streaming import (
+    CheckProgress,
+    EventCallback,
+    cancel_check,
+    check_progress,
+    event_callback,
+)
 
 MAX_CONCURRENCY = 8  # параллельных веток проверки (вызовов LLM) в одном запуске
 POOL_SIZE = MAX_CONCURRENCY + 2
@@ -154,6 +160,7 @@ async def run_turn(
 
     event_token = event_callback.set(on_event)
     cancel_token = cancel_check.set(check_cancel)
+    progress_token = check_progress.set(CheckProgress())
     try:
         if check_cancel is not None:
             await check_cancel()
@@ -178,6 +185,7 @@ async def run_turn(
     finally:
         event_callback.reset(event_token)
         cancel_check.reset(cancel_token)
+        check_progress.reset(progress_token)
 
 
 def _turn(values: dict[str, Any], interrupts: Any) -> Turn:
