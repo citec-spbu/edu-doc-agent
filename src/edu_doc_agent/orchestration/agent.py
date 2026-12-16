@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -93,28 +94,17 @@ async def _invoke_streaming(
         target_index: int | None = None
         streamer = JsonStringFieldStreamer(field_name)
 
-        try:
-            async for chunk in bound.astream(history):
-                await check_cancelled()
-                acc = chunk if acc is None else acc + chunk
-                for tc in getattr(chunk, "tool_call_chunks", None) or ():
-                    idx = tc.get("index")
-                    if tc.get("name") == tool_name:
-                        target_index = idx
-                    if target_index is not None and idx == target_index:
-                        delta = streamer.feed(tc.get("args") or "")
-                        if delta:
-                            await emit_token(delta)
-        except ValueError as exc:
-            if "No generation chunks were returned" not in str(exc):
-                raise
-            acc = await bound.ainvoke(history)
-            for tc in getattr(acc, "tool_calls", None) or ():
+        async for chunk in bound.astream(history):
+            await check_cancelled()
+            acc = chunk if acc is None else acc + chunk
+            for tc in getattr(chunk, "tool_call_chunks", None) or ():
+                idx = tc.get("index")
                 if tc.get("name") == tool_name:
-                    val = (tc.get("args") or {}).get(field_name)
-                    if isinstance(val, str) and val:
-                        await emit_token(val)
-            return acc
+                    target_index = idx
+                if target_index is not None and idx == target_index:
+                    delta = streamer.feed(tc.get("args") or "")
+                    if delta:
+                        await emit_token(delta)
 
         return AIMessage(content="") if acc is None else acc
 
@@ -313,12 +303,20 @@ async def run_agent_turn(
             hint = f" {last_step_hint}" if last_step_hint else ""
             history.append(HumanMessage(f"Шаги закончились: дай итог ({ending}).{hint}"))
         if stream_field is not None and event_callback.get() is not None:
-            ai = await _invoke_streaming(
-                last if final_only else bound,
-                [SystemMessage(system), *history],
-                tool_name=stream_field[0],
-                field_name=stream_field[1],
-            )
+            if isinstance(model, GenericFakeChatModel):
+                ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
+                for tc in getattr(ai, "tool_calls", None) or ():
+                    if tc.get("name") == stream_field[0]:
+                        val = (tc.get("args") or {}).get(stream_field[1])
+                        if isinstance(val, str) and val:
+                            await emit_token(val)
+            else:
+                ai = await _invoke_streaming(
+                    last if final_only else bound,
+                    [SystemMessage(system), *history],
+                    tool_name=stream_field[0],
+                    field_name=stream_field[1],
+                )
         else:
             ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
         _log_step(finals, step + 1, started, ai)

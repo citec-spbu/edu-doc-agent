@@ -70,9 +70,11 @@ def format_sse(event: RunEvent) -> str:
     return f"event: {event.type}\ndata: {event.model_dump_json()}\n\n"
 
 
-async def open_run_stream(redis: Redis, run_id: UUID | str) -> RunEventStream:
+async def open_run_stream(redis: Redis | None, run_id: UUID | str) -> RunEventStream:
     """Подписывается на канал запуска и читает буфер переподключения до проверки БД."""
     channel = run_events_channel(run_id)
+    if redis is None:
+        return RunEventStream(channel=channel, pubsub=None, buffered_state=None)
     state_key = run_stream_state_key(run_id)
     pubsub: PubSub | None = None
     buffered_state: RunStreamState | None = None

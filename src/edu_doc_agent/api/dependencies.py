@@ -31,6 +31,6 @@ def get_message_dao() -> MessageDAO:
     return MessageDAO()
 
 
-def get_pubsub_redis(request: Request) -> Redis:
+def get_pubsub_redis(request: Request) -> Redis | None:
     """Отдельный клиент redis.asyncio для SSE-подписок Pub/Sub."""
-    return request.app.state.pubsub_redis
+    return getattr(request.app.state, "pubsub_redis", None)

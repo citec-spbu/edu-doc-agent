@@ -408,7 +408,7 @@ async def stream_run_progress(
     session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
     run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
-    pubsub_redis: Annotated[Redis, Depends(get_pubsub_redis)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
 ) -> StreamingResponse:
     """
     SSE-поток прогресса выполнения и генерации итогового ответа запуска.
@@ -582,7 +582,7 @@ async def cancel_run(
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
     message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
     document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
-    pubsub_redis: Annotated[Redis, Depends(get_pubsub_redis)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
 ) -> RunStatusResponse:
     """Запрашивает отмену running или сразу отменяет queued / waiting_for_input."""
     validate_session_id(session_id)
