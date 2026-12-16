@@ -14,7 +14,6 @@ from datetime import datetime
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel
 
 from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.storage import FileStorageError
@@ -72,10 +71,6 @@ REPORTER_PROMPT = """\
 
 Пересказывай только протокол: не делай выводов о том, чего в нём нет, и не пиши, что что-то \
 «соответствует» или «совпадает», если это не следует из перечисленных правил."""
-
-
-class ReporterAnswer(BaseModel):
-    message: str
 
 
 def _short(line: str) -> str:

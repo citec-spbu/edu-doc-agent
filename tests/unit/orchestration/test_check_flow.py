@@ -851,14 +851,15 @@ def test_table_row_quote_reads_as_text() -> None:
 
 
 def test_summary_that_repeats_the_protocol_is_dropped() -> None:
-    from graph_helpers import call
+
+    from langchain_core.messages import AIMessage
 
     from edu_doc_agent.llm import FakeChatModel
     from edu_doc_agent.orchestration.report import reporter_message
 
     protocol = "Изменение: внесено в данные.\n1. Физика, цели дисциплины: было «», стало «Цели.»"
-    echo = FakeChatModel(messages=iter([call("ReporterAnswer", message=protocol)]))
-    short = FakeChatModel(messages=iter([call("ReporterAnswer", message="Цели заменены.")]))
+    echo = FakeChatModel(messages=iter([AIMessage(content=protocol)]))
+    short = FakeChatModel(messages=iter([AIMessage(content="Цели заменены.")]))
 
     assert asyncio.run(reporter_message(echo, protocol)) is None
     assert asyncio.run(reporter_message(short, protocol)) == "Цели заменены."
