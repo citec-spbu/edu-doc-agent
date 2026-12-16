@@ -100,8 +100,13 @@ def test_wire_contracts(http):
     api.reply("session", "run-1", "q-1", "Применить")
     assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/reply"
     assert json.loads(requests[-1].content) == {"question_id": "q-1", "answer": "Применить"}
-    handler.return_value = httpx.Response(200, json={**RUN, "status": "cancelled"})
-    assert api.cancel("session", "run-1").status == "cancelled"
+    handler.return_value = httpx.Response(
+        200,
+        json={**RUN, "status": "running", "cancel_requested_at": "2026-12-12T10:00:00Z"},
+    )
+    cancelled = api.cancel("session", "run-1")
+    assert cancelled.status == "running"
+    assert cancelled.cancel_requested_at is not None
     assert requests[-1].url.path == "/api/v1/sessions/session/runs/run-1/cancel"
     handler.return_value = httpx.Response(200, json=SNAPSHOT)
     snapshot = api.snapshot("session")
@@ -142,6 +147,105 @@ def test_session_metadata_requests_and_list_pagination(http):
     assert api.update_session("older", "Программа", "").description is None
     assert requests[-1].method == "PATCH" and requests[-1].url.path == "/api/v1/sessions/older"
     assert json.loads(requests[-1].content) == {"title": "Программа", "description": None}
+
+
+def test_session_list_confirms_known_id_omitted_by_pagination_race(http):
+    handler, requests = http
+    api = APIClient("http://api:8000")
+    first_page = [{"session_id": f"session-{index}"} for index in range(200)]
+    recovered = {"session_id": "session-200", "title": "Still exists"}
+
+    def respond(request):
+        if request.url.path == "/api/v1/sessions":
+            if request.url.params["offset"] == "0":
+                return httpx.Response(200, json={"items": first_page})
+            # Rows shifted between requests, so session-200 fell beyond this page.
+            return httpx.Response(200, json={"items": [first_page[-1], {"session_id": "new"}]})
+        if request.url.path == "/api/v1/sessions/session-200":
+            return httpx.Response(200, json=recovered)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    handler.side_effect = respond
+    sessions = api.sessions(known_ids={"session-200"})
+
+    confirmed = next(item for item in sessions if item.session_id == "session-200")
+    assert confirmed.title == "Still exists"
+    assert [request.url.params.get("offset") for request in requests[:2]] == ["0", "200"]
+    assert requests[-1].url.path == "/api/v1/sessions/session-200"
+
+
+def test_session_list_distinguishes_confirmed_missing_from_failed_confirmation(http):
+    handler, _ = http
+    api = APIClient("http://api:8000")
+    first_page = [{"session_id": f"session-{index}"} for index in range(200)]
+    shifted_page = {"items": [{"session_id": "new"}]}
+
+    def respond(status):
+        def route(request):
+            if request.url.path == "/api/v1/sessions":
+                return httpx.Response(
+                    200,
+                    json={"items": first_page}
+                    if request.url.params["offset"] == "0"
+                    else shifted_page,
+                )
+            return httpx.Response(status)
+
+        return route
+
+    handler.side_effect = respond(404)
+    sessions = api.sessions(known_ids={"gone"})
+    assert "gone" not in {item.session_id for item in sessions}
+
+    handler.side_effect = respond(503)
+    with pytest.raises(APIError):
+        api.sessions(known_ids={"temporarily-unavailable"})
+
+
+def test_message_upload_archive_pin_and_lifecycle_wire_contracts(http):
+    handler, requests = http
+    api = APIClient("http://api:8000")
+    message = {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "session_id": "session",
+        "run_id": None,
+        "role": "user",
+        "content": "",
+        "sequence": 0,
+        "created_at": "2026-12-11T10:00:00Z",
+        "attachments": [],
+    }
+    handler.return_value = httpx.Response(201, json=message)
+    api.create_message("session", message["id"], "", [])
+    assert requests[-1].url.path.endswith("/messages")
+    assert json.loads(requests[-1].content) == {
+        "message_id": message["id"],
+        "content": "",
+        "attachments": [],
+    }
+    handler.return_value = httpx.Response(200, json=message)
+    api.update_message_attachments("session", message["id"], [])
+    assert requests[-1].url.path.endswith(f"/messages/{message['id']}/attachments")
+    assert json.loads(requests[-1].content) == {"attachments": []}
+    handler.return_value = httpx.Response(201, json=DOC)
+    api.upload_message_document(
+        "session", message["id"], "upload-id", "folder/план.pdf", b"pdf", "application/pdf"
+    )
+    assert b'name="message_id"' in requests[-1].content
+    assert b'name="upload_id"' in requests[-1].content
+    assert b'filename="\xd0\xbf\xd0\xbb\xd0\xb0\xd0\xbd.pdf"' in requests[-1].content
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "pinned": True})
+    api.update_pin("session", True)
+    assert json.loads(requests[-1].content) == {"pinned": True}
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "status": "archived"})
+    api.archive_session("session")
+    assert requests[-1].url.path.endswith("/archive")
+    handler.return_value = httpx.Response(200, json={"session_id": "session", "status": "active"})
+    assert api.restore_session("session").status == "active"
+    assert requests[-1].method == "POST" and requests[-1].url.path.endswith("/restore")
+    handler.return_value = httpx.Response(204)
+    api.delete_session("session")
+    assert requests[-1].method == "DELETE"
 
 
 @pytest.mark.parametrize("status", [400, 404, 409, 413, 415, 422, 500, 503])

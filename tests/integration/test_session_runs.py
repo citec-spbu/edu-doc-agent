@@ -33,12 +33,135 @@ from edu_doc_agent.dao import (
 )
 from edu_doc_agent.main import app
 from edu_doc_agent.worker.outcomes import OutputFileSpec
+from edu_doc_agent.worker.reconciler import RunReconciler
 from tests.integration.dao.support import ACTIVE_STATUSES, TERMINAL_STATUSES, Database
 from tests.integration.worker_fakes import install_session_logic
 
 pytestmark = pytest.mark.integration
 ALL_STATUSES = (*ACTIVE_STATUSES, *TERMINAL_STATUSES)
 _PROCESS_PAYLOAD = {"message": "Проверь документы"}
+
+
+@pytest.mark.parametrize("winner", ["completion", "cancellation", "concurrent"])
+def test_cancel_and_publication_have_one_winner(
+    runs_api, run_dao, run_sessions, winner: str
+) -> None:
+    async def scenario() -> None:
+        previous = await run_dao.create_queued_run("race", input_message="Предыдущий запрос")
+        assert await run_dao.claim_run_for_execution(previous.id) == 0
+        assert await run_dao.mark_run_completed(
+            previous.id,
+            reply="Предыдущий ответ",
+            files=[
+                OutputFileSpec(
+                    "previous.docx", "application/octet-stream", 1, "old", "check_protocol"
+                )
+            ],
+        )
+        source = await DocumentDAO(run_sessions).create_document(
+            session_id="race",
+            doc_id=uuid4(),
+            filename="source.docx",
+            content_type="application/octet-stream",
+            size_bytes=1,
+            storage_key="input",
+        )
+        run = await run_dao.create_queued_run("race", input_message="Синтетический запрос")
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        files = [
+            OutputFileSpec("test.docx", "application/octet-stream", 1, "test", "check_protocol")
+        ]
+
+        async def publish():
+            return await run_dao.mark_run_completed(run.id, reply="Готово", files=files)
+
+        session_url = f"/api/v1/sessions/{run.session_id}"
+        run_url = f"{session_url}/runs/{run.id}"
+        async with runs_api as client:
+            if winner == "concurrent":
+                finished, response = await asyncio.gather(
+                    publish(), client.post(f"{run_url}/cancel")
+                )
+                assert response.status_code == 200
+                assert response.json()["status"] == ("completed" if finished else "running")
+            elif winner == "completion":
+                assert await publish()
+                response = await client.post(f"{run_url}/cancel")
+            else:
+                response = await client.post(f"{run_url}/cancel")
+                assert response.json()["status"] == "running"
+
+            if response.json()["status"] == "completed":
+                assert response.json()["cancel_requested_at"] is None
+                assert response.json()["reply"] == "Готово"
+                assert len(response.json()["files"]) == 1
+            else:
+                requested = response.json()["cancel_requested_at"]
+                assert response.status_code == 200 and requested
+                assert response.json()["status"] == "running"
+                assert (await client.post(f"{run_url}/cancel")).json()[
+                    "cancel_requested_at"
+                ] == requested
+                assert (await client.get(run_url)).json()["cancel_requested_at"] == requested
+                snapshot = (await client.get(session_url)).json()
+                assert snapshot["active_run"]["cancel_requested_at"] == requested
+                assert (
+                    await client.post(f"{session_url}/process", json=_PROCESS_PAYLOAD)
+                ).status_code == 409
+                assert not await publish()
+                assert not await run_dao.mark_run_waiting_for_input(
+                    run.id, pending_question={"question": "Поздний вопрос"}, files=files
+                )
+                assert await run_dao.finish_requested_cancellation(run.id, 0, 0)
+                after = (await client.get(run_url)).json()
+                assert after["status"] == "cancelled"
+                assert after["cancel_requested_at"] == requested
+                assert after["reply"] is None and after["question"] is None and after["files"] == []
+                history = (await client.get(session_url)).json()
+                assert {item["filename"] for item in history["documents"]} == {
+                    source.filename,
+                    "previous.docx",
+                }
+                assert any(
+                    message["content"] == "Предыдущий ответ" for message in history["messages"]
+                )
+                async with run_sessions() as db:
+                    messages = (
+                        await db.scalars(select(Message).where(Message.run_id == run.id))
+                    ).all()
+                    assert [(message.role, message.content) for message in messages] == [
+                        ("user", "Синтетический запрос")
+                    ]
+
+    asyncio.run(scenario())
+
+
+def test_reconciler_finalizes_cancellation_after_worker_disappears(
+    run_sessions, run_dao, redis_pool
+) -> None:
+    async def scenario() -> None:
+        run = await run_dao.create_queued_run("crashed")
+        assert await run_dao.claim_run_for_execution(run.id) == 0
+        await run_dao.cancel_run(run.session_id, run.id)
+        # Завершение отмены зависит от PostgreSQL даже при недоступной очереди.
+        redis_pool.ping = AsyncMock(side_effect=RedisConnectionError("synthetic disconnect"))
+        reconciler = RunReconciler(dao=run_dao, redis=redis_pool)
+        assert (await reconciler.reconcile()).cancelled_count == 0
+        async with run_sessions() as db:
+            await db.execute(
+                update(Run)
+                .where(Run.id == run.id)
+                .values(last_heartbeat_at=func.clock_timestamp() - timedelta(minutes=5))
+            )
+            await db.commit()
+        assert (await reconciler.reconcile()).cancelled_count == 1
+        assert not await run_dao.touch_heartbeat(run.id)
+        assert not await run_dao.mark_run_completed(run.id, reply="Устаревший ответ")
+        assert not await run_dao.requeue_running_run(run.id)
+        assert (await run_dao.get_run(run.session_id, run.id)).status == "cancelled"
+        assert (await run_dao.create_queued_run(run.session_id)).id != run.id
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(
@@ -977,6 +1100,7 @@ def test_get_returns_database_status_identifiers_and_timestamps_without_redis(
             "reply",
             "files",
             "error_message",
+            "cancel_requested_at",
         }
         assert (UUID(body["run_id"]), body["session_id"], body["status"]) == (
             run.id,

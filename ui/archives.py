@@ -3,7 +3,7 @@
 import re
 import stat
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from lzma import LZMAError
 from pathlib import PurePosixPath
@@ -30,6 +30,7 @@ class ArchiveError(ValueError):
 class ZipContents:
     files: list[tuple[str, bytes, str]]
     unsupported: list[str]
+    entries: list[tuple[str, bytes | None, str | None]] = field(default_factory=list)
 
 
 def pack_documents(files: list[tuple[str, bytes]]) -> bytes:
@@ -96,6 +97,7 @@ def unpack_zip(content: bytes) -> ZipContents:
                 raise ArchiveError("Распакованный ZIP превышает лимит интерфейса (200 МиБ).")
             files = []
             unsupported = []
+            ordered_entries = []
             total = 0
             for info in entries:
                 filename = info.filename
@@ -118,6 +120,7 @@ def unpack_zip(content: bytes) -> ZipContents:
                 suffix = path.suffix.lower()
                 if suffix not in CONTENT_TYPES:
                     unsupported.append(filename)
+                    ordered_entries.append((filename, None, None))
                     continue
                 if info.flag_bits & 1:
                     raise ArchiveError("ZIP с зашифрованными документами не поддерживается.")
@@ -127,7 +130,8 @@ def unpack_zip(content: bytes) -> ZipContents:
                 if total > MAX_UNPACKED_BYTES:
                     raise ArchiveError("Распакованный ZIP превышает лимит интерфейса (200 МиБ).")
                 files.append((path.name, data, CONTENT_TYPES[suffix]))
-            return ZipContents(files, unsupported)
+                ordered_entries.append((filename, data, CONTENT_TYPES[suffix]))
+            return ZipContents(files, unsupported, ordered_entries)
     except ArchiveError:
         raise
     except (

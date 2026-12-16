@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID
 
 from edu_doc_agent.dao import SessionRunDAO
+from edu_doc_agent.dao.storage import LocalFileStorage
 from edu_doc_agent.worker.outcomes import (
     CompletedOutcome,
     RunOutcome,
@@ -18,6 +19,7 @@ from edu_doc_agent.worker.outcomes import (
 _ERROR_INTERNAL = "Внутренняя ошибка при обработке задачи."
 _ERROR_TIMEOUT = "Превышено допустимое время выполнения задачи."
 _ERROR_CANCELLED_LAST_TRY = "Обработка задачи прервана, попытки выполнения исчерпаны."
+_CANCEL_POLL_INTERVAL = 0.25
 
 logger = logging.getLogger(__name__)
 
@@ -82,12 +84,14 @@ class SessionRunner:
         heartbeat_interval: float | None = 30.0,
         *,
         lease_timeout: float = 120.0,
+        workspace_storage: LocalFileStorage | None = None,
     ) -> None:
         if lease_timeout <= 0:
             raise ValueError("lease_timeout must be positive")
         self._dao = dao
         self._heartbeat_interval = heartbeat_interval
         self._lease_timeout = lease_timeout
+        self._workspace_storage = workspace_storage
 
     async def _heartbeat_loop(
         self,
@@ -180,6 +184,16 @@ class SessionRunner:
                 expected_resume_seq=resume_seq,
             )
 
+        async def finish_cancellation() -> bool:
+            if lease_token is None or lease_lost:
+                return False
+            return await self._dao.finish_requested_cancellation(
+                run_uuid, resume_seq, lease_token, storage=self._workspace_storage
+            )
+
+        def cancelled_result() -> dict[str, str]:
+            return {"status": "cancelled", "session_id": session_id, "run_id": str(run_uuid)}
+
         try:
             await _finish_status_update(claim_run())
             if lease_token is None:
@@ -231,6 +245,8 @@ class SessionRunner:
                     raise TypeError("Resume business callable must accept is_resume and resume_seq")
                 if "run_id" in accepted_keywords:
                     kwargs["run_id"] = run_uuid
+                if "generation" in accepted_keywords:
+                    kwargs["generation"] = lease_token
 
                 outcome = await logic_callable(session_id, **kwargs)
                 if outcome is None:
@@ -240,6 +256,24 @@ class SessionRunner:
                 return outcome
 
             logic_task = asyncio.create_task(invoke_logic())
+
+            async def watch_cancellation() -> None:
+                while not logic_task.done():
+                    await asyncio.sleep(_CANCEL_POLL_INTERVAL)
+                    try:
+                        pending = await self._dao.cancellation_pending(
+                            run_uuid, resume_seq, lease_token
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Не удалось проверить отмену run_id=%s", run_uuid, exc_info=True
+                        )
+                        continue
+                    if pending:
+                        logic_task.cancel()
+                        return
+
+            cancel_watch = asyncio.create_task(watch_cancellation())
             final_status = "completed"
             transitioned = False
             business_succeeded = False
@@ -298,6 +332,11 @@ class SessionRunner:
                             "run_id": str(run_uuid),
                         }
 
+                    checkpoint = (
+                        {"graph_thread_id": outcome.graph_thread_id}
+                        if outcome.graph_thread_id
+                        else {}
+                    )
                     if isinstance(outcome, WaitingForInputOutcome):
                         final_status = "waiting_for_input"
                         transitioned = await _finish_status_update(
@@ -307,6 +346,7 @@ class SessionRunner:
                                 expected_reconcile_attempts=lease_token,
                                 expected_resume_seq=resume_seq,
                                 files=outcome.files,
+                                **checkpoint,
                             )
                         )
                     else:
@@ -318,12 +358,21 @@ class SessionRunner:
                                 expected_resume_seq=resume_seq,
                                 reply=outcome.reply,
                                 files=outcome.files,
+                                **checkpoint,
                             )
                         )
+                    if not transitioned and await _finish_status_update(finish_cancellation()):
+                        final_status = "cancelled"
+                        transitioned = True
                     if transitioned and lease_timer is not None:
                         lease_timer.cancel()
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
+                    if (current is None or not current.cancelling()) and (
+                        await _finish_status_update(finish_cancellation())
+                    ):
+                        transitioned = True
+                        return cancelled_result()
                     if lease_lost and (current is None or not current.cancelling()):
                         logger.warning(
                             "Выполнение прервано из-за потери lease: session_id=%s, run_id=%s",
@@ -352,15 +401,18 @@ class SessionRunner:
                                 )
                     finally:
                         try:
-                            await _stop_heartbeat(heartbeat_task)
+                            await _stop_heartbeat(cancel_watch)
                         finally:
-                            if lease_timer is not None:
-                                lease_timer.cancel()
+                            try:
+                                await _stop_heartbeat(heartbeat_task)
+                            finally:
+                                if lease_timer is not None:
+                                    lease_timer.cancel()
             except Exception:
                 if lease_lost or business_succeeded:
                     raise
                 try:
-                    await _finish_status_update(
+                    failed = await _finish_status_update(
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
@@ -368,6 +420,8 @@ class SessionRunner:
                             error_message=_ERROR_INTERNAL,
                         )
                     )
+                    if not failed and await _finish_status_update(finish_cancellation()):
+                        return cancelled_result()
                 except Exception:
                     logger.exception(
                         "Failed to mark run as failed after business logic error. "
@@ -408,11 +462,13 @@ class SessionRunner:
                 job_deadline is not None and asyncio.get_running_loop().time() >= job_deadline
             )
             try:
+                if await _finish_status_update(finish_cancellation()):
+                    raise asyncio.CancelledError
                 if is_last_try or deadline_expired:
                     error_message = (
                         _ERROR_TIMEOUT if deadline_expired else _ERROR_CANCELLED_LAST_TRY
                     )
-                    await _finish_status_update(
+                    transitioned = await _finish_status_update(
                         self._dao.mark_run_failed(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
@@ -421,13 +477,15 @@ class SessionRunner:
                         )
                     )
                 else:
-                    await _finish_status_update(
+                    transitioned = await _finish_status_update(
                         self._dao.requeue_running_run(
                             run_uuid,
                             expected_reconcile_attempts=lease_token,
                             expected_resume_seq=resume_seq,
                         )
                     )
+                if not transitioned:
+                    await _finish_status_update(finish_cancellation())
             except asyncio.CancelledError:
                 pass
             except Exception:

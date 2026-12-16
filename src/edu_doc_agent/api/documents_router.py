@@ -1,6 +1,7 @@
 """Роутер для загрузки, просмотра, скачивания и удаления документов сессии."""
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Coroutine
@@ -34,6 +35,12 @@ from edu_doc_agent.dao import (
     FileStorageError,
     InvalidStoragePathError,
     LocalFileStorage,
+)
+from edu_doc_agent.dao.chat_state import (
+    SessionReadOnlyError,
+    SessionUnavailableError,
+    SubmissionConflictError,
+    SubmissionNotFoundError,
 )
 from edu_doc_agent.dao.documents import DocumentCreateRolledBackError
 from edu_doc_agent.parsing import supported_suffixes
@@ -185,9 +192,13 @@ async def upload_document(
     dao: Annotated[DocumentDAO, Depends(get_document_dao)],
     storage: Annotated[FileStorage, Depends(get_file_storage)],
     doc_type: Annotated[str | None, Form(description="Тип документа (rpd, plan, ...)")] = None,
+    message_id: Annotated[UUID | None, Form()] = None,
+    upload_id: Annotated[UUID | None, Form()] = None,
 ) -> DocumentResponse:
     """Загружает документ в хранилище и сохраняет его метаданные в PostgreSQL."""
     validate_session_id(session_id)
+    if (message_id is None) != (upload_id is None):
+        raise HTTPException(400, detail="message_id и upload_id должны передаваться вместе.")
     filename, suffix = _validate_upload_filename(file.filename)
     if doc_type is not None and "\x00" in doc_type:
         raise HTTPException(status_code=400, detail="Некорректный тип документа.")
@@ -286,10 +297,25 @@ async def upload_document(
                 size_bytes=len(content),
                 storage_key=storage_key,
                 doc_type=normalized_doc_type,
+                message_id=message_id,
+                upload_id=upload_id,
+                content_digest=hashlib.sha256(content).hexdigest() if upload_id else None,
             )
         except DocumentCreateRolledBackError:
             await compensate_known_failure()
             raise
+        except (
+            SessionUnavailableError,
+            SessionReadOnlyError,
+            SubmissionConflictError,
+            SubmissionNotFoundError,
+        ) as exc:
+            await compensate_known_failure()
+            if isinstance(exc, (SessionUnavailableError, SubmissionNotFoundError)):
+                raise HTTPException(404, "Сессия или сообщение не найдены.") from exc
+            if isinstance(exc, SessionReadOnlyError):
+                raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
+            raise HTTPException(409, "Конфликт идентификатора загрузки.") from exc
         except BaseException as exc:
             # Новый SELECT способен подтвердить COMMIT только найденной
             # строкой с исходным ключом. Пустой результат не доказывает
@@ -317,7 +343,8 @@ async def upload_document(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=f"Исход загрузки требует сверки. Идентификатор документа: {doc_id}",
                 ) from exc
-
+        if doc.id != doc_id:
+            await compensate_known_failure()
         response = DocumentResponse.model_validate(doc)
         await _cleanup_storage(storage, intent_key)
         return response
@@ -342,7 +369,10 @@ async def list_documents(
 ) -> DocumentListResponse:
     """Возвращает список документов, загруженных в рамках сессии."""
     validate_session_id(session_id)
-    docs = await dao.list_by_session(session_id)
+    try:
+        docs = await dao.list_by_session(session_id)
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
     return DocumentListResponse(items=[DocumentResponse.model_validate(d) for d in docs])
 
 
@@ -419,6 +449,10 @@ async def delete_document(
             status_code=status.HTTP_409_CONFLICT,
             detail="Нельзя удалить документ во время активного запуска обработки.",
         ) from exc
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
+    except SessionReadOnlyError as exc:
+        raise HTTPException(409, "Архивная сессия доступна только для чтения.") from exc
 
     if storage_key is None:
         raise HTTPException(

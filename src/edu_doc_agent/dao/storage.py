@@ -10,13 +10,15 @@ import errno
 import os
 import re
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import copy_context
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
+
+from edu_doc_agent.async_work import run_in_thread
 
 _SAFE_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -226,7 +228,28 @@ class LocalFileStorage:
                         )
             return sorted(keys)
 
-        return await asyncio.to_thread(scan)
+        return await run_in_thread(scan)
+
+    def workspace_prefix(self, workspace: str) -> str:
+        return f"{_SESSIONS_DIRECTORY}/{_session_directory(workspace)}/"
+
+    async def delete_workspace_files(self, workspace: str, *, keep: Collection[str] = ()) -> None:
+        """Удаляет файлы из выделенного каталога неподтверждённого шага графа."""
+        parts = _key_parts(self.key_for(workspace, "workspace", "marker"))
+        prefix = self.workspace_prefix(workspace)
+
+        def clear() -> None:
+            try:
+                with self._open_parent(parts) as parent:
+                    for name in os.listdir(parent):
+                        if prefix + name in keep:
+                            continue
+                        with suppress(FileNotFoundError):
+                            os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                return
+
+        await _finish_file_change(clear)
 
     def resolve_path(self, storage_key: str) -> Path:
         """Возвращает путь для осмотра. Файловые операции работают через дескрипторы."""
@@ -258,7 +281,7 @@ class LocalFileStorage:
             yield fd
 
     def _build_key(self, session_id: str, doc_id: UUID | str, filename: str) -> str:
-        session = _session_directory(session_id)
+        prefix = self.workspace_prefix(session_id)
         document = str(doc_id)
         if document in {".", ".."} or not _SAFE_SEGMENT_RE.fullmatch(document):
             raise InvalidStoragePathError(f"Некорректный doc_id: {doc_id!r}")
@@ -266,7 +289,7 @@ class LocalFileStorage:
         # Хешируем полное имя до нормализации и обрезки, чтобы сохранить различия.
         digest = sha256(document.encode("ascii") + b"\0" + _encode_utf8(filename)).hexdigest()
         final_name = _fit_filename(f"~{digest}_", safe_name)
-        return f"{_SESSIONS_DIRECTORY}/{session}/{final_name}"
+        return prefix + final_name
 
     async def save(
         self,
@@ -328,7 +351,7 @@ class LocalFileStorage:
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise StorageFileNotFoundError(missing) from exc
 
-        return await asyncio.to_thread(_read)
+        return await run_in_thread(_read)
 
     async def exists(self, storage_key: str) -> bool:
         parts = _key_parts(storage_key)
@@ -340,7 +363,7 @@ class LocalFileStorage:
             except (FileNotFoundError, NotADirectoryError):
                 return False
 
-        return await asyncio.to_thread(_exists)
+        return await run_in_thread(_exists)
 
     async def delete(self, storage_key: str) -> bool:
         parts = _key_parts(storage_key)

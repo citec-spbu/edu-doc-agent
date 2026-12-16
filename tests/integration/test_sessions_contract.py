@@ -74,6 +74,7 @@ def metadata(identifier, *, status="active", day=0, title=None, description=None
     return {
         "session_id": identifier,
         "status": status,
+        "pinned": False,
         "title": title,
         "description": description,
         "created_at": iso(0),
@@ -349,6 +350,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                 else None,
                 "reply": "Итоговый ответ" if status == "completed" else None,
                 "error_message": "Не показывать вне failed" if status == "failed" else None,
+                "cancel_requested_at": None,
             }
             assert run_response.json() == expected_run
             assert response.json() == {
@@ -365,6 +367,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                         "content": "Проверить пакет",
                         "sequence": 0,
                         "created_at": iso(4),
+                        "attachments": [],
                     },
                     {
                         "id": str(M2),
@@ -374,6 +377,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                         "content": "Промежуточный ответ",
                         "sequence": 0,
                         "created_at": iso(5),
+                        "attachments": [],
                     },
                     {
                         "id": str(M3),
@@ -383,6 +387,7 @@ def test_snapshot_nested_run_matches_standalone_and_has_only_public_fields(pg_se
                         "content": "Итоговый ответ",
                         "sequence": 1,
                         "created_at": iso(7),
+                        "attachments": [],
                     },
                 ],
             }

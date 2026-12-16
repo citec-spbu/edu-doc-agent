@@ -6,13 +6,13 @@
 синхронные и тяжёлые, поэтому идут в отдельном потоке.
 """
 
-import asyncio
 import logging
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.storage import FileStorage
 from edu_doc_agent.extraction.characteristic import extract_characteristic
 from edu_doc_agent.extraction.ckmv import extract_ckmv
@@ -76,7 +76,7 @@ class ExtractionIngestor:
         if self.storage is None:
             raise ValueError(f"{file['filename']}: нет хранилища файлов")
         content = await self.storage.read(file["storage_key"])
-        return await asyncio.to_thread(self._ingest, session_id, file, content)
+        return await run_in_thread(self._ingest, session_id, file, content)
 
     def _ingest(self, session_id: str, file: InputFile, content: bytes) -> StoredDocument:
         name = file["filename"]

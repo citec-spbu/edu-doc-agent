@@ -1,20 +1,64 @@
+from datetime import UTC, datetime
 from unittest.mock import Mock
 
 import pytest
 
 from ui.api_client import APIClient, APIError
-from ui.models import Document, Project, Run, Snapshot
+from ui.models import Document, Project, Run, SessionMetadata, Snapshot, reconcile_projects
 from ui.workspace import (
     answer_question,
     cancel_run,
+    check_message_uploads,
     delete_document,
     load_conversation,
     refresh_run,
+    retry_pending_message,
     start_run,
     upload_files,
 )
 
-from .test_api_client import DOC, QUESTION, RUN, SNAPSHOT
+from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
+
+
+def test_sidebar_reconciliation_applies_lifecycle_metadata_and_removes_deleted_chats():
+    project = Project("session", "Local", draft_text="keep draft")
+    projects = {project.session_id: project}
+
+    _, changed = reconcile_projects(
+        projects,
+        [
+            SessionMetadata(
+                session_id="session",
+                title="Renamed",
+                status="archived",
+                pinned=True,
+                updated_at=datetime(2026, 12, 12, tzinfo=UTC),
+            ),
+            SessionMetadata(session_id="new", title="New chat"),
+        ],
+    )
+    assert changed and projects["session"] is project
+    assert project.name == "Renamed" and project.archived and project.pinned
+    assert project.draft_text == "keep draft" and "new" in projects
+
+    _, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active", pinned=False)],
+    )
+    assert changed and "new" in projects
+
+    removed, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active", pinned=False)],
+        confirmed_missing={"new"},
+    )
+    assert changed and removed == {"new"} and not project.archived and not project.pinned
+
+    removed, changed = reconcile_projects(
+        projects,
+        [SessionMetadata(session_id="session", title="Renamed", status="active")],
+    )
+    assert not changed and not removed and set(projects) == {"session"}
 
 
 def test_partial_upload_and_server_list():
@@ -30,6 +74,19 @@ def test_partial_upload_and_server_list():
     assert project.documents == [doc]
     assert project.upload_epoch == 1
     api.process.assert_not_called()
+
+
+def test_document_list_activity_advances_project_after_unknown_upload():
+    api = Mock(spec=APIClient)
+    doc = Document(**DOC)
+    api.upload.side_effect = APIError("Сбой", 503)
+    api.documents.return_value = [doc]
+    project = Project("session", "Local", updated_at=datetime(2026, 11, 27, tzinfo=UTC))
+
+    upload_files(project, api, [(doc.filename, b"file", doc.content_type)])
+
+    assert project.updated_at == doc.created_at
+    assert project.documents == [doc]
 
 
 def test_hidden_delete_retains_id_until_confirmed():
@@ -281,8 +338,30 @@ def test_conversation_loads_dialogue_outputs_and_active_run():
     load_conversation(project, api)
     assert [m.content for m in project.messages] == ["сверь документы", "Найдено 2 нарушения."]
     assert [doc.id for doc in project.outputs] == ["doc-2"]
-    assert [doc.id for doc in project.documents] == ["doc-1"]
+    assert [doc.id for doc in project.documents] == ["doc-1", "doc-2"]
     assert project.run_id == "run-1" and project.run.question.question_id == "q-1"
+
+
+def test_document_list_keeps_all_kinds_deduplicated_and_prunes_deleted_history_files():
+    from ui.workspace import refresh_documents
+
+    api = Mock(spec=APIClient)
+    input_doc = Document(**DOC)
+    corrected = Document(**{**DOC, "id": "doc-2", "kind": "corrected_document", "run_id": "run-1"})
+    protocol = Document(**{**DOC, "id": "doc-3", "kind": "check_protocol", "run_id": "run-1"})
+    project = Project("session", "Local", downloads={"doc-3": b"cached"})
+    api.documents.return_value = [input_doc, corrected, protocol, protocol]
+
+    refresh_documents(project, api)
+
+    assert [doc.id for doc in project.documents] == ["doc-1", "doc-2", "doc-3"]
+    assert [doc.id for doc in project.outputs] == ["doc-2", "doc-3"]
+    assert project.downloads == {"doc-3": b"cached"}
+
+    api.documents.return_value = [input_doc, corrected]
+    refresh_documents(project, api)
+    assert [doc.id for doc in project.outputs] == ["doc-2"]
+    assert project.downloads == {}
 
 
 def test_conversation_read_failure_keeps_last_known_state():
@@ -320,3 +399,94 @@ def test_failed_answer_and_cancel_keep_the_run():
     assert project.run is waiting and "Ответ не отправлен" in project.notices[0][1]
     cancel_run(project, api)
     assert project.run is waiting and "не отменён" in project.notices[0][1]
+
+
+def test_running_cancel_acknowledgement_keeps_slot_until_later_poll():
+    api = Mock(spec=APIClient)
+    requested = "2026-12-12T10:00:00Z"
+    api.cancel.return_value = Run(**{**RUN, "status": "running", "cancel_requested_at": requested})
+    project = Project("session", "Local")
+    project.run = Run(**{**RUN, "status": "running"})
+    project.run_id = "run-1"
+
+    cancel_run(project, api)
+
+    assert project.active
+    assert project.run.cancel_requested_at.isoformat().startswith("2026-12-12T10:00:00")
+    api.snapshot.assert_not_called()
+
+
+def test_retry_pending_text_only_message_processes_stable_id_and_clears_draft():
+    api = Mock(spec=APIClient)
+    user_message = {
+        **MESSAGE,
+        "id": "stable-message",
+        "content": "сверь документы",
+        "run_id": None,
+    }
+    snapshot = Snapshot(
+        **{
+            **SNAPSHOT,
+            "messages": [user_message],
+            "active_run": None,
+            "last_run": None,
+            "documents": [],
+        }
+    )
+    api.snapshot.return_value = snapshot
+    api.process.return_value = Run(**RUN)
+    project = Project("session", "Local", draft_text="сверь документы")
+    project.draft_message_id = "stable-message"
+    project.pending_messages["stable-message"] = {
+        "content": "сверь документы",
+        "attachments": [],
+        "files": {},
+    }
+
+    assert retry_pending_message(project, api, "stable-message")
+
+    api.process.assert_called_once_with("session", message_id="stable-message")
+    assert project.draft_text == "" and project.draft_message_id is None
+    assert "stable-message" not in project.pending_messages
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "waiting_for_input"])
+def test_check_message_uploads_respects_active_run_discovered_on_refresh(status):
+    api = Mock(spec=APIClient)
+    project = Project("session", "Local")
+    message = {**MESSAGE, "run_id": None}
+    api.snapshot.return_value = Snapshot(
+        **{**SNAPSHOT, "messages": [message], "active_run": {**RUN, "status": status}}
+    )
+
+    assert not check_message_uploads(project, api, message["id"])
+
+    assert project.active
+    api.process.assert_not_called()
+    api.create_message.assert_not_called()
+
+
+def test_lost_process_response_is_reconciled_by_saved_message_id():
+    api = Mock(spec=APIClient)
+    project = Project("session", "Local")
+    message = {**MESSAGE, "id": "stable-message", "run_id": None}
+    snapshot = {**SNAPSHOT, "messages": [message], "active_run": None, "last_run": None}
+    api.snapshot.side_effect = [
+        Snapshot(**snapshot),
+        APIError("synthetic connection loss"),
+        Snapshot(
+            **{
+                **snapshot,
+                "messages": [{**message, "run_id": RUN["run_id"]}],
+                "active_run": RUN,
+            }
+        ),
+    ]
+    api.process.side_effect = APIError("synthetic lost process response")
+
+    assert not check_message_uploads(project, api, "stable-message")
+    assert project.pending_runs == {"stable-message"}
+    assert check_message_uploads(project, api, "stable-message")
+    assert not project.pending_runs
+    assert project.run_id == RUN["run_id"]
+    api.process.assert_called_once_with("session", message_id="stable-message")

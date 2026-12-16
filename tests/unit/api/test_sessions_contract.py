@@ -9,8 +9,13 @@ from fastapi.testclient import TestClient
 
 from edu_doc_agent.api.dependencies import get_arq_pool, get_session_run_dao
 from edu_doc_agent.api.router import router
+from edu_doc_agent.dao.chat_state import SessionUnavailableError
 from edu_doc_agent.dao.models import Session
-from edu_doc_agent.dao.repositories import SessionAlreadyExistsError, SessionRunDAO
+from edu_doc_agent.dao.repositories import (
+    ActiveRunConflictError,
+    SessionAlreadyExistsError,
+    SessionRunDAO,
+)
 
 STAMP = datetime(2026, 11, 20, 12, tzinfo=UTC)
 BASE = "/api/v1/sessions"
@@ -22,6 +27,7 @@ def http_contract():
     dao.create_session.return_value = Session(
         id="server-id",
         status="active",
+        pinned=False,
         title=None,
         description=None,
         created_at=STAMP,
@@ -46,6 +52,7 @@ def test_create_without_body(http_contract):
     assert response.json() == {
         "session_id": "server-id",
         "status": "active",
+        "pinned": False,
         "title": None,
         "description": None,
         "created_at": "2026-11-20T12:00:00Z",
@@ -76,6 +83,8 @@ def test_create_explicit_id_normalizes_metadata_and_maps_conflict(http_contract)
         ({"description": None}, {"description": None}),
         ({"description": "  "}, {"description": None}),
         ({"title": "я" * 255}, {"title": "я" * 255}),
+        ({"pinned": True}, {"pinned": True}),
+        ({"pinned": False}, {"pinned": False}),
         ({}, {}),
     ],
 )
@@ -94,6 +103,7 @@ def test_patch_forwards_only_present_fields(http_contract, payload, forwarded):
         {"title": "я" * 256},
         {"title": "bad\x00title"},
         {"description": "bad\x00description"},
+        {"pinned": None},
     ],
 )
 def test_invalid_patch_does_not_reach_dao(http_contract, payload):
@@ -116,6 +126,27 @@ def test_missing_patch_and_snapshot(http_contract):
     assert client.patch(f"{BASE}/missing", json={"title": "Title"}).status_code == 404
     assert client.get(f"{BASE}/missing").status_code == 404
     dao.get_session_snapshot.assert_awaited_once_with("missing")
+
+
+def test_restore_returns_active_metadata_without_redis(http_contract):
+    client, dao = http_contract
+    dao.restore_session.return_value = dao.create_session.return_value
+
+    response = client.post(f"{BASE}/server-id/restore")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "active" and response.json()["pinned"] is False
+    dao.restore_session.assert_awaited_once_with("server-id")
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [(SessionUnavailableError("server-id"), 404), (ActiveRunConflictError("server-id"), 409)],
+)
+def test_restore_reports_unavailable_chat_or_active_run(http_contract, error, status):
+    client, dao = http_contract
+    dao.restore_session.side_effect = error
+    assert client.post(f"{BASE}/server-id/restore").status_code == status
 
 
 @pytest.mark.parametrize(
