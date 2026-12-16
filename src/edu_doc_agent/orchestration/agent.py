@@ -30,6 +30,7 @@ from edu_doc_agent.orchestration.streaming import (
     JsonStringFieldStreamer,
     check_cancelled,
     emit_token,
+    event_callback,
 )
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
@@ -83,34 +84,43 @@ async def _invoke_streaming(
     *,
     tool_name: str,
     field_name: str,
-) -> tuple[BaseMessage, bool]:
+) -> BaseMessage:
     """Стримит ответ модели и на лету эмитит дельты поля `field_name` вызова `tool_name`."""
 
-    async def _run() -> tuple[BaseMessage, bool]:
+    async def _run() -> BaseMessage:
         await check_cancelled()
         acc: Any = None
         target_index: int | None = None
         streamer = JsonStringFieldStreamer(field_name)
 
-        async for chunk in bound.astream(history):
-            await check_cancelled()
-            acc = chunk if acc is None else acc + chunk
-            for tc in getattr(chunk, "tool_call_chunks", None) or ():
-                idx = tc.get("index")
+        try:
+            async for chunk in bound.astream(history):
+                await check_cancelled()
+                acc = chunk if acc is None else acc + chunk
+                for tc in getattr(chunk, "tool_call_chunks", None) or ():
+                    idx = tc.get("index")
+                    if tc.get("name") == tool_name:
+                        target_index = idx
+                    if target_index is not None and idx == target_index:
+                        delta = streamer.feed(tc.get("args") or "")
+                        if delta:
+                            await emit_token(delta)
+        except ValueError as exc:
+            if "No generation chunks were returned" not in str(exc):
+                raise
+            acc = await bound.ainvoke(history)
+            for tc in getattr(acc, "tool_calls", None) or ():
                 if tc.get("name") == tool_name:
-                    target_index = idx
-                if target_index is not None and idx == target_index:
-                    delta = streamer.feed(tc.get("args") or "")
-                    if delta:
-                        await emit_token(delta)
+                    val = (tc.get("args") or {}).get(field_name)
+                    if isinstance(val, str) and val:
+                        await emit_token(val)
+            return acc
 
-        if acc is None:
-            return AIMessage(content=""), False
-        return acc, streamer.emitted
+        return AIMessage(content="") if acc is None else acc
 
     return await call_provider(
         _run,
-        lambda pair: pair[0].response_metadata.get("finish_reason") == "error",
+        lambda ai: ai.response_metadata.get("finish_reason") == "error",
     )
 
 
@@ -302,8 +312,8 @@ async def run_agent_turn(
         if step == max_steps - 1:
             hint = f" {last_step_hint}" if last_step_hint else ""
             history.append(HumanMessage(f"Шаги закончились: дай итог ({ending}).{hint}"))
-        if stream_field is not None:
-            ai, _ = await _invoke_streaming(
+        if stream_field is not None and event_callback.get() is not None:
+            ai = await _invoke_streaming(
                 last if final_only else bound,
                 [SystemMessage(system), *history],
                 tool_name=stream_field[0],
