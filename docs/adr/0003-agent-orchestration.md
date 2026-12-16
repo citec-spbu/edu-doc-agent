@@ -354,6 +354,7 @@ async def run_turn(
     action: Literal["check", "generate", "qa"] | None = None,  # если задано, маршрут без LLM
     resume_seq: int = 0,
     check_cancel: Callable[[], Awaitable[None]] | None = None,
+    on_event: Callable[[RunEvent], Awaitable[None]] | None = None,  # прогресс и стриминг ответа
 ) -> Turn: ...
 
 
@@ -382,6 +383,8 @@ class Turn:
 - LLM вызывается только через `llm/`, все вызовы асинхронные. Для агентов нужен чат-клиент с
   поддержкой tool calling: `llm.get_chat_model(role: str) -> BaseChatModel` (настройки те же, что у
   `OpenAICompatibleClient`).
+- `on_event` — опциональный callback событий прогресса (смена этапов `stage` и потоковые фрагменты итогового ответа `token` от Q&A-агента и агента-репортера). При его передаче граф выполняется через `astream`; без него сохраняется прежнее поведение.
+
 
 ## Инструменты
 
