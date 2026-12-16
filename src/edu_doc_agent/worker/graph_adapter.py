@@ -34,6 +34,7 @@ _OUTPUT_CONTENT_TYPES: dict[str, str] = {
     ".json": "application/json",
 }
 _DEFAULT_CONTENT_TYPE = "application/octet-stream"
+_CANCEL_CHECK_INTERVAL_SECONDS = 0.25
 
 
 def _guess_content_type(filename: str) -> str:
@@ -117,8 +118,24 @@ class GraphSessionAdapter:
             len(input_files) if input_files is not None else 0,
         )
 
-        async def check_cancel() -> None:
+        cancel_checked_at = 0.0
+        cancel_detected = False
+
+        async def is_cancelled() -> bool:
+            nonlocal cancel_checked_at, cancel_detected
+            if cancel_detected:
+                return True
+            now = asyncio.get_running_loop().time()
+            if now - cancel_checked_at < _CANCEL_CHECK_INTERVAL_SECONDS:
+                return False
+            cancel_checked_at = now
             if await self._dao.cancellation_pending(run_id, resume_seq, generation):
+                cancel_detected = True
+                return True
+            return False
+
+        async def check_cancel() -> None:
+            if await is_cancelled():
                 raise asyncio.CancelledError
 
         thread_id = await self._dao.prepare_graph_step(run_id, resume_seq, generation)
@@ -127,7 +144,7 @@ class GraphSessionAdapter:
         publisher = (
             RunEventPublisher(
                 redis=self._redis,
-                dao=self._dao,
+                is_cancelled=is_cancelled,
                 run_id=run_id,
                 resume_seq=resume_seq,
                 generation=generation,
