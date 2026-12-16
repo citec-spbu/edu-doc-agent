@@ -61,6 +61,7 @@ from edu_doc_agent.dao.chat_state import (
     SubmissionNotFoundError,
 )
 from edu_doc_agent.job_ids import process_session_job_id
+from edu_doc_agent.worker.events import publish_terminal_event
 
 logger = logging.getLogger(__name__)
 
@@ -581,6 +582,7 @@ async def cancel_run(
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
     message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
     document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+    pubsub_redis: Annotated[Redis, Depends(get_pubsub_redis)],
 ) -> RunStatusResponse:
     """Запрашивает отмену running или сразу отменяет queued / waiting_for_input."""
     validate_session_id(session_id)
@@ -594,6 +596,15 @@ async def cancel_run(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    if run.status == "cancelled":
+        await publish_terminal_event(
+            redis=pubsub_redis,
+            run_id=run.id,
+            resume_seq=run.resume_seq,
+            generation=run.reconcile_attempts,
+            event_type="cancelled",
         )
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
