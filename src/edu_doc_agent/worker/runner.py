@@ -10,6 +10,8 @@ from uuid import UUID
 
 from edu_doc_agent.dao import SessionRunDAO
 from edu_doc_agent.dao.storage import LocalFileStorage
+from edu_doc_agent.events import TerminalEventType
+from edu_doc_agent.worker.events import publish_terminal_event
 from edu_doc_agent.worker.outcomes import (
     CompletedOutcome,
     RunOutcome,
@@ -85,6 +87,7 @@ class SessionRunner:
         *,
         lease_timeout: float = 120.0,
         workspace_storage: LocalFileStorage | None = None,
+        redis: Any | None = None,
     ) -> None:
         if lease_timeout <= 0:
             raise ValueError("lease_timeout must be positive")
@@ -92,6 +95,7 @@ class SessionRunner:
         self._heartbeat_interval = heartbeat_interval
         self._lease_timeout = lease_timeout
         self._workspace_storage = workspace_storage
+        self._redis = redis
 
     async def _heartbeat_loop(
         self,
@@ -187,12 +191,29 @@ class SessionRunner:
         async def finish_cancellation() -> bool:
             if lease_token is None or lease_lost:
                 return False
-            return await self._dao.finish_requested_cancellation(
+            cancelled = await self._dao.finish_requested_cancellation(
                 run_uuid, resume_seq, lease_token, storage=self._workspace_storage
             )
+            if cancelled:
+                await notify_terminal("cancelled")
+            return cancelled
 
         def cancelled_result() -> dict[str, str]:
             return {"status": "cancelled", "session_id": session_id, "run_id": str(run_uuid)}
+
+        async def notify_terminal(
+            event_type: TerminalEventType, *, error_message: str | None = None
+        ) -> None:
+            if lease_token is None:
+                return
+            await publish_terminal_event(
+                redis=self._redis,
+                run_id=run_uuid,
+                resume_seq=resume_seq,
+                generation=lease_token,
+                event_type=event_type,
+                error_message=error_message,
+            )
 
         try:
             await _finish_status_update(claim_run())
@@ -364,8 +385,13 @@ class SessionRunner:
                     if not transitioned and await _finish_status_update(finish_cancellation()):
                         final_status = "cancelled"
                         transitioned = True
-                    if transitioned and lease_timer is not None:
-                        lease_timer.cancel()
+                    if transitioned:
+                        if lease_timer is not None:
+                            lease_timer.cancel()
+                        if final_status == "completed":
+                            await notify_terminal("done")
+                        elif final_status == "waiting_for_input":
+                            await notify_terminal("waiting_for_input")
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
                     if (current is None or not current.cancelling()) and (
@@ -420,7 +446,9 @@ class SessionRunner:
                             error_message=_ERROR_INTERNAL,
                         )
                     )
-                    if not failed and await _finish_status_update(finish_cancellation()):
+                    if failed:
+                        await notify_terminal("failed", error_message=_ERROR_INTERNAL)
+                    elif await _finish_status_update(finish_cancellation()):
                         return cancelled_result()
                 except Exception:
                     logger.exception(
@@ -476,6 +504,8 @@ class SessionRunner:
                             error_message=error_message,
                         )
                     )
+                    if transitioned:
+                        await notify_terminal("failed", error_message=error_message)
                 else:
                     transitioned = await _finish_status_update(
                         self._dao.requeue_running_run(

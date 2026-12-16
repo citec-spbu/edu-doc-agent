@@ -4,7 +4,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 from langgraph.graph.state import CompiledStateGraph
@@ -15,6 +15,7 @@ from edu_doc_agent.dao.documents import OutputDocumentKind
 from edu_doc_agent.orchestration.output import write_guard
 from edu_doc_agent.orchestration.session import Turn, run_turn
 from edu_doc_agent.orchestration.state import Action, InputFile, OutputFile
+from edu_doc_agent.worker.events import RunEventPublisher
 from edu_doc_agent.worker.outcomes import (
     OutputFileSpec,
     PendingQuestion,
@@ -59,12 +60,14 @@ class GraphSessionAdapter:
         document_dao: DocumentDAO,
         message_dao: MessageDAO,
         storage: FileStorage,
+        redis: Any | None = None,
     ) -> None:
         self._graph = graph
         self._dao = dao
         self._document_dao = document_dao
         self._message_dao = message_dao
         self._storage = storage
+        self._redis = redis
 
     async def __call__(
         self,
@@ -121,6 +124,17 @@ class GraphSessionAdapter:
         thread_id = await self._dao.prepare_graph_step(run_id, resume_seq, generation)
         if thread_id is None:
             raise asyncio.CancelledError
+        publisher = (
+            RunEventPublisher(
+                redis=self._redis,
+                dao=self._dao,
+                run_id=run_id,
+                resume_seq=resume_seq,
+                generation=generation,
+            )
+            if self._redis is not None
+            else None
+        )
         token = write_guard.set(lambda: self._dao.guard_graph_write(run_id, resume_seq, generation))
         try:
             async with drain_thread_operations():
@@ -134,10 +148,14 @@ class GraphSessionAdapter:
                     action=action,
                     resume_seq=resume_seq,
                     check_cancel=check_cancel,
+                    on_event=publisher.emit if publisher is not None else None,
                 )
                 file_specs = await self._build_output_specs(session_id, turn.files)
         finally:
+            if publisher is not None:
+                await publisher.aclose()
             write_guard.reset(token)
+
         logger.info(
             "Шаг графа завершён: session_id=%s, run_id=%s, has_question=%s, output_files=%d",
             session_id,
