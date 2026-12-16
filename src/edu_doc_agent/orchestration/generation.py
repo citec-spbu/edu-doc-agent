@@ -54,6 +54,7 @@ from edu_doc_agent.orchestration.state import (
     question,
 )
 from edu_doc_agent.orchestration.stores import Change, ChangeEdit, StoredDocument
+from edu_doc_agent.orchestration.streaming import emit_stage
 from edu_doc_agent.orchestration.structured import user_error
 from edu_doc_agent.orchestration.tools import SessionTools
 from edu_doc_agent.reporting.protocol import PROGRAM, by_document
@@ -268,6 +269,7 @@ def build_generation_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         }
 
     async def generator(state: GenState, config: RunnableConfig) -> dict:
+        await emit_stage("generate")
         if state["goal"] is None:
             return {**_unchanged(state), "work": [], "work_agent": None}
         session_id = session_id_of(config)

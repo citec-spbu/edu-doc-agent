@@ -7,13 +7,13 @@
 репортеру не передаётся: на вопросы отвечает Q&A-агент, репортер лишь пересказывает, что сделано.
 """
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from datetime import datetime
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel
 
 from edu_doc_agent.async_work import run_in_thread
 from edu_doc_agent.dao.storage import FileStorageError
@@ -24,7 +24,7 @@ from edu_doc_agent.orchestration.output import save_output
 from edu_doc_agent.orchestration.program import load_program
 from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
 from edu_doc_agent.orchestration.stores import Change
-from edu_doc_agent.orchestration.structured import invoke_structured
+from edu_doc_agent.orchestration.streaming import stream_text
 from edu_doc_agent.reporting.protocol import (
     MISSING_DOCUMENTS,
     ProtocolHeader,
@@ -71,10 +71,6 @@ REPORTER_PROMPT = """\
 
 Пересказывай только протокол: не делай выводов о том, чего в нём нет, и не пиши, что что-то \
 «соответствует» или «совпадает», если это не следует из перечисленных правил."""
-
-
-class ReporterAnswer(BaseModel):
-    message: str
 
 
 def _short(line: str) -> str:
@@ -371,18 +367,18 @@ def change_report(change: Change, titles: dict[str, str], *, after_check: bool =
 async def reporter_message(model: BaseChatModel, protocol: str) -> str | None:
     """Короткий итог агента-репортера по протоколу; None, если LLM недоступна."""
     try:
-        answer = await invoke_structured(
+        raw = await stream_text(
             model,
-            ReporterAnswer,
             [
                 SystemMessage(REPORTER_PROMPT),
                 HumanMessage(protocol[:20_000]),
             ],
         )
+    except asyncio.CancelledError:
+        raise
     except Exception:
         return None
-    message = answer.message.strip()
-    # итог, который повторяет протокол, не нужен: протокол и так показан под ним
+    message = raw.strip()
     if not message or " ".join(message.split())[:200] in " ".join(protocol.split()):
         return None
     return message

@@ -53,6 +53,7 @@ from edu_doc_agent.orchestration.state import (
     empty_scope,
     question,
 )
+from edu_doc_agent.orchestration.streaming import emit_stage, emit_token
 from edu_doc_agent.orchestration.tools import SessionTools, document_title
 from edu_doc_agent.validation.findings import Finding
 
@@ -164,6 +165,7 @@ def build_graph(
     async def ingest(state: GraphState, config: RunnableConfig) -> dict:
         """Новые документы сессии. Документ с именем уже загруженного файла — его новая
         версия: прежний документ и его замечания убираются."""
+        await emit_stage("ingest")
         assert deps.ingestor is not None
         session_id = session_id_of(config)
         document_ids = list(state["document_ids"])
@@ -244,6 +246,7 @@ def build_graph(
         )
 
     async def orchestrator(state: GraphState, config: RunnableConfig) -> dict:
+        await emit_stage("orchestrator")
         tools = await session_tools(state, config)
         documents = await deps.stores.list_documents(session_id_of(config))
         titles = [
@@ -261,6 +264,7 @@ def build_graph(
         )
 
     async def confirm(state: GraphState, config: RunnableConfig) -> dict:
+        await emit_stage("confirm")
         session_id = session_id_of(config)
         change = await deps.stores.get_change(session_id, state["change_id"])
         assert change is not None
@@ -287,6 +291,7 @@ def build_graph(
         }
 
     async def apply(state: GraphState, config: RunnableConfig) -> Command:
+        await emit_stage("apply_change")
         session_id = session_id_of(config)
         answer = state["answer"]
         assert answer is not None
@@ -309,6 +314,7 @@ def build_graph(
         )
 
     async def reporter(state: GraphState, config: RunnableConfig) -> dict:
+        await emit_stage("report")
         session_id = session_id_of(config)
         parts = []
         if state["ingest_errors"]:
@@ -350,6 +356,8 @@ def build_graph(
                 parts += [change_report(c, titles, after_check=after_check) for c in changes]
         protocol = "\n\n".join(parts)
         message = await reporter_message(deps.models("reporter"), protocol) if protocol else None
+        if protocol:
+            await emit_token(f"\n\n{protocol}" if message else protocol)
         return {"reply": "\n\n".join(p for p in (message, protocol) if p), "files": files}
 
     async def remember_turns(state: GraphState) -> dict:

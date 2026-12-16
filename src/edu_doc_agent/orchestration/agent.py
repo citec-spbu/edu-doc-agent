@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -26,6 +27,12 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
+from edu_doc_agent.orchestration.streaming import (
+    JsonStringFieldStreamer,
+    check_cancelled,
+    emit_token,
+    event_callback,
+)
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
     call_provider,
@@ -65,8 +72,44 @@ def to_json(value: Any) -> str:
 
 async def _invoke(bound: Any, history: list[BaseMessage]) -> BaseMessage:
     """Вызов модели; временный сбой провайдера повторяется (`call_provider`)."""
+    await check_cancelled()
     return await call_provider(
         functools.partial(bound.ainvoke, history),
+        lambda ai: ai.response_metadata.get("finish_reason") == "error",
+    )
+
+
+async def _invoke_streaming(
+    bound: Any,
+    history: list[BaseMessage],
+    *,
+    tool_name: str,
+    field_name: str,
+) -> BaseMessage:
+    """Стримит ответ модели и на лету эмитит дельты поля `field_name` вызова `tool_name`."""
+
+    async def _run() -> BaseMessage:
+        await check_cancelled()
+        acc: Any = None
+        target_index: int | None = None
+        streamer = JsonStringFieldStreamer(field_name)
+
+        async for chunk in bound.astream(history):
+            await check_cancelled()
+            acc = chunk if acc is None else acc + chunk
+            for tc in getattr(chunk, "tool_call_chunks", None) or ():
+                idx = tc.get("index")
+                if tc.get("name") == tool_name:
+                    target_index = idx
+                if target_index is not None and idx == target_index:
+                    delta = streamer.feed(tc.get("args") or "")
+                    if delta:
+                        await emit_token(delta)
+
+        return AIMessage(content="") if acc is None else acc
+
+    return await call_provider(
+        _run,
         lambda ai: ai.response_metadata.get("finish_reason") == "error",
     )
 
@@ -231,6 +274,7 @@ async def run_agent_turn(
     max_steps: int = MAX_STEPS,
     ask: type[Question] | None = None,
     last_step_hint: str = "",
+    stream_field: tuple[str, str] | None = None,
 ) -> AgentTurn:
     """Работа агента до итога или (`ask`) до вопроса пользователю.
 
@@ -258,7 +302,23 @@ async def run_agent_turn(
         if step == max_steps - 1:
             hint = f" {last_step_hint}" if last_step_hint else ""
             history.append(HumanMessage(f"Шаги закончились: дай итог ({ending}).{hint}"))
-        ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
+        if stream_field is not None and event_callback.get() is not None:
+            if isinstance(model, GenericFakeChatModel):
+                ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
+                for tc in getattr(ai, "tool_calls", None) or ():
+                    if tc.get("name") == stream_field[0]:
+                        val = (tc.get("args") or {}).get(stream_field[1])
+                        if isinstance(val, str) and val:
+                            await emit_token(val)
+            else:
+                ai = await _invoke_streaming(
+                    last if final_only else bound,
+                    [SystemMessage(system), *history],
+                    tool_name=stream_field[0],
+                    field_name=stream_field[1],
+                )
+        else:
+            ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
         _log_step(finals, step + 1, started, ai)
         if not isinstance(ai, AIMessage) or not ai.tool_calls:
             logger.info(
@@ -348,6 +408,7 @@ async def run_agent[T: BaseModel](
     validate: Validate | None = None,
     max_steps: int = MAX_STEPS,
     last_step_hint: str = "",
+    stream_field: tuple[str, str] | None = None,
 ) -> T:
     """Итог агента по схеме `final` без вопросов пользователю."""
     turn = await run_agent_turn(
@@ -359,6 +420,7 @@ async def run_agent[T: BaseModel](
         validate=validate,
         max_steps=max_steps,
         last_step_hint=last_step_hint,
+        stream_field=stream_field,
     )
     assert isinstance(turn.result, final)
     return turn.result

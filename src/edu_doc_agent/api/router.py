@@ -10,13 +10,16 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, status
+from fastapi.responses import StreamingResponse
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from edu_doc_agent.api.dependencies import (
     get_arq_pool,
     get_document_dao,
     get_message_dao,
+    get_pubsub_redis,
     get_session_run_dao,
 )
 from edu_doc_agent.api.schemas import (
@@ -36,6 +39,7 @@ from edu_doc_agent.api.schemas import (
     SessionSummaryResponse,
     UpdateSessionRequest,
 )
+from edu_doc_agent.api.sse import SSE_HEADERS, open_run_stream, stream_run_events
 from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.dao import (
     ActiveRunConflictError,
@@ -57,6 +61,7 @@ from edu_doc_agent.dao.chat_state import (
     SubmissionNotFoundError,
 )
 from edu_doc_agent.job_ids import process_session_job_id
+from edu_doc_agent.worker.events import publish_terminal_event
 
 logger = logging.getLogger(__name__)
 
@@ -393,6 +398,45 @@ async def get_run_status(
     return _build_run_status_response(run, reply=reply, output_docs=output_docs)
 
 
+@router.get(
+    "/{session_id}/runs/{run_id}/events",
+    status_code=status.HTTP_200_OK,
+    response_class=StreamingResponse,
+)
+async def stream_run_progress(
+    request: Request,
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
+) -> StreamingResponse:
+    """
+    SSE-поток прогресса выполнения и генерации итогового ответа запуска.
+    Сначала подписывается на Redis-канал и читает буфер, затем проверяет статус в PostgreSQL.
+    """
+    validate_session_id(session_id)
+
+    stream = await open_run_stream(pubsub_redis, run_id)
+    try:
+        run = await dao.get_run(session_id=session_id, run_id=run_id)
+    except BaseException:
+        await stream.aclose()
+        raise
+
+    if run is None:
+        await stream.aclose()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    return StreamingResponse(
+        stream_run_events(request, run, stream),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
@@ -538,6 +582,7 @@ async def cancel_run(
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
     message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
     document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
 ) -> RunStatusResponse:
     """Запрашивает отмену running или сразу отменяет queued / waiting_for_input."""
     validate_session_id(session_id)
@@ -551,6 +596,15 @@ async def cancel_run(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    if run.status == "cancelled":
+        await publish_terminal_event(
+            redis=pubsub_redis,
+            run_id=run.id,
+            resume_seq=run.resume_seq,
+            generation=run.reconcile_attempts,
+            event_type="cancelled",
         )
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)

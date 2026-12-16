@@ -36,6 +36,13 @@ from edu_doc_agent.orchestration.state import (
     ResumeAnswer,
     make_input,
 )
+from edu_doc_agent.orchestration.streaming import (
+    CheckProgress,
+    EventCallback,
+    cancel_check,
+    check_progress,
+    event_callback,
+)
 
 MAX_CONCURRENCY = 8  # параллельных веток проверки (вызовов LLM) в одном запуске
 POOL_SIZE = MAX_CONCURRENCY + 2
@@ -117,6 +124,7 @@ async def run_turn(
     action: Action | None = None,
     resume_seq: int = 0,
     check_cancel: Callable[[], Awaitable[None]] | None = None,
+    on_event: EventCallback | None = None,
 ) -> Turn:
     """Один шаг запуска `run_id`. `resume_seq` = 0 — новый запрос `message`; вопрос
     прежнего запуска без ответа (запуск отменён) при этом снимается. `resume_seq` = N > 0 —
@@ -146,28 +154,38 @@ async def run_turn(
         value = None  # шаг не завершён: продолжить с последнего сохранённого состояния
     else:
         return _turn(values, state.interrupts)  # итог уже есть
-    if check_cancel is None:
+    if check_cancel is None and on_event is None:
         result = await graph.ainvoke(value, config)
         return _turn(result, result.get("__interrupt__"))
 
-    await check_cancel()
-    result = {}
-    interrupts = ()
-    async with aclosing(
-        graph.astream(
-            value, config, stream_mode="values", subgraphs=True, version="v2", durability="sync"
-        )
-    ) as stream:
-        async for chunk in stream:
+    event_token = event_callback.set(on_event)
+    cancel_token = cancel_check.set(check_cancel)
+    progress_token = check_progress.set(CheckProgress())
+    try:
+        if check_cancel is not None:
             await check_cancel()
-            if not chunk["ns"]:
-                result = chunk["data"]
-                interrupts = chunk.get("interrupts") or interrupts
-    # Фоновый checkpoint может понадобиться для повторной доставки до публикации.
-    # Оставляем только состояние, нужное для продолжения этого шага или его копирования.
-    if isinstance(graph.checkpointer, WorkerCheckpointSaver):
-        await graph.checkpointer.aprune([session_id])
-    return _turn(result, interrupts)
+        result = {}
+        interrupts = ()
+        async with aclosing(
+            graph.astream(
+                value, config, stream_mode="values", subgraphs=True, version="v2", durability="sync"
+            )
+        ) as stream:
+            async for chunk in stream:
+                if check_cancel is not None:
+                    await check_cancel()
+                if not chunk["ns"]:
+                    result = chunk["data"]
+                    interrupts = chunk.get("interrupts") or interrupts
+        # Фоновый checkpoint может понадобиться для повторной доставки до публикации.
+        # Оставляем только состояние, нужное для продолжения этого шага или его копирования.
+        if isinstance(graph.checkpointer, WorkerCheckpointSaver):
+            await graph.checkpointer.aprune([session_id])
+        return _turn(result, interrupts)
+    finally:
+        event_callback.reset(event_token)
+        cancel_check.reset(cancel_token)
+        check_progress.reset(progress_token)
 
 
 def _turn(values: dict[str, Any], interrupts: Any) -> Turn:

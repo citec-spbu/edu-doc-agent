@@ -35,6 +35,7 @@ from edu_doc_agent.orchestration.checker import check_rule
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.program import load_program, session_id_of
 from edu_doc_agent.orchestration.state import CheckSummary, Scope, empty_scope
+from edu_doc_agent.orchestration.streaming import check_progress, emit_stage
 from edu_doc_agent.orchestration.structured import user_error
 from edu_doc_agent.validation.catalog import Rule, load_rules
 from edu_doc_agent.validation.checks import not_checked
@@ -159,6 +160,7 @@ def _fgos_not_checked(session_id: str, run_id: str) -> Finding:
 
 def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
     async def select(state: CheckState, config: RunnableConfig) -> dict:
+        await emit_stage("check_select")
         session_id = session_id_of(config)
         scope = state["scope"] or empty_scope()
         program, _ = await load_program(deps, session_id)
@@ -183,6 +185,9 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             results.append(
                 {"id": fgos.id, "finding": fgos.model_dump(mode="json") if unknown else None}
             )
+        llm_total = sum(1 for w in work if w["node"] == "checker")
+        if (progress := check_progress.get()) is not None:
+            progress.reset(llm_total)
         return {"work": work, "results": results}
 
     def fan_out(state: CheckState) -> list[Send] | str:
@@ -196,6 +201,12 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         return [Send(w["node"], common | w) for w in state["work"]]
 
     async def code_rules(branch: dict, config: RunnableConfig) -> dict:
+        _RULE_SET_LABELS = {
+            "fgos": "Проверяю формальные требования ФГОС…",
+            "spbu": "Проверяю формальные нормы СПбГУ…",
+            "cross_check": "Сверяю документы между собой…",
+        }
+        await emit_stage("check_code", label=_RULE_SET_LABELS.get(branch["rule_set"]))
         session_id = session_id_of(config)
         scope = branch["scope"] or empty_scope()
         program, _ = await load_program(deps, session_id)
@@ -262,9 +273,19 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             evidence=evidence,
             **extra,
         )
+        progress = check_progress.get()
+        if progress is not None and progress.total > 0:
+            current, total = progress.increment()
+            await emit_stage(
+                "check_llm",
+                label="Проверяю содержание документов",
+                current=current,
+                total=total,
+            )
         return {"results": [_result(result.unit_id, result.finding)]}
 
     async def assemble(state: CheckState, config: RunnableConfig) -> dict:
+        await emit_stage("check_assemble")
         session_id = session_id_of(config)
         program, _ = await load_program(deps, session_id)
         # одинаковые замечания (то же правило и та же единица) объединяются
