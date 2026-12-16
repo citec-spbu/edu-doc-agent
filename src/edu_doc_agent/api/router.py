@@ -10,13 +10,16 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, status
+from fastapi.responses import StreamingResponse
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from edu_doc_agent.api.dependencies import (
     get_arq_pool,
     get_document_dao,
     get_message_dao,
+    get_pubsub_redis,
     get_session_run_dao,
 )
 from edu_doc_agent.api.schemas import (
@@ -36,6 +39,7 @@ from edu_doc_agent.api.schemas import (
     SessionSummaryResponse,
     UpdateSessionRequest,
 )
+from edu_doc_agent.api.sse import SSE_HEADERS, open_run_stream, stream_run_events
 from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.dao import (
     ActiveRunConflictError,
@@ -391,6 +395,45 @@ async def get_run_status(
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
     return _build_run_status_response(run, reply=reply, output_docs=output_docs)
+
+
+@router.get(
+    "/{session_id}/runs/{run_id}/events",
+    status_code=status.HTTP_200_OK,
+    response_class=StreamingResponse,
+)
+async def stream_run_progress(
+    request: Request,
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    pubsub_redis: Annotated[Redis, Depends(get_pubsub_redis)],
+) -> StreamingResponse:
+    """
+    SSE-поток прогресса выполнения и генерации итогового ответа запуска.
+    Сначала подписывается на Redis-канал и читает буфер, затем проверяет статус в PostgreSQL.
+    """
+    validate_session_id(session_id)
+
+    stream = await open_run_stream(pubsub_redis, run_id)
+    try:
+        run = await dao.get_run(session_id=session_id, run_id=run_id)
+    except BaseException:
+        await stream.aclose()
+        raise
+
+    if run is None:
+        await stream.aclose()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    return StreamingResponse(
+        stream_run_events(request, run, stream),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
 
 
 @router.post(

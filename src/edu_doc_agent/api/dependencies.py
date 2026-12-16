@@ -1,5 +1,6 @@
 from arq.connections import ArqRedis
 from fastapi import Request
+from redis.asyncio import Redis
 
 from edu_doc_agent.config import get_settings
 from edu_doc_agent.dao import DocumentDAO, FileStorage, LocalFileStorage, MessageDAO, SessionRunDAO
@@ -28,3 +29,8 @@ def get_document_dao() -> DocumentDAO:
 def get_message_dao() -> MessageDAO:
     """DAO для Message. В тестах подменяется через app.dependency_overrides."""
     return MessageDAO()
+
+
+def get_pubsub_redis(request: Request) -> Redis:
+    """Отдельный клиент redis.asyncio для SSE-подписок Pub/Sub."""
+    return request.app.state.pubsub_redis
