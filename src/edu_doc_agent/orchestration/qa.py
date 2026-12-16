@@ -22,6 +22,7 @@ from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import direction_codes, session_id_of
 from edu_doc_agent.orchestration.state import empty_scope
 from edu_doc_agent.orchestration.stores import DOC_TYPE_TITLES, StoredDocument
+from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage, emit_token
 from edu_doc_agent.orchestration.structured import user_error
 from edu_doc_agent.orchestration.tools import (
     SessionTools,
@@ -130,6 +131,7 @@ def _session_documents(documents: list[StoredDocument]) -> str:
 
 def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
     async def answer(state: QAState, config: RunnableConfig) -> dict:
+        await emit_stage("qa")
         session_id = session_id_of(config)
         documents = await deps.stores.list_documents(session_id)
         code = state["direction_code"]
@@ -177,6 +179,8 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             return {
                 "reply": f"Не удалось подготовить ответ: {user_error(error)}. Повторите запрос."
             }
+        await check_cancelled()
+        await emit_token(result.answer)
         return {"reply": result.answer}
 
     graph = StateGraph(QAState, input_schema=QAInput, output_schema=QAOutput)

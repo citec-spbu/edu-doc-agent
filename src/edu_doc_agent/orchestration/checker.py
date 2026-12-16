@@ -25,6 +25,7 @@ from edu_doc_agent.extraction.md_utils import split_sections
 from edu_doc_agent.extraction.models import RPDExtraction
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.orchestration.fields import field_title
+from edu_doc_agent.orchestration.streaming import emit_stage
 from edu_doc_agent.orchestration.structured import StructuredOutputError, invoke_structured
 from edu_doc_agent.orchestration.tools import plain_data
 from edu_doc_agent.validation.catalog import Rule
@@ -338,6 +339,7 @@ async def _review(
     checker_history: list[BaseMessage],
 ) -> CheckerVerdict:
     """Спор ревьюера с чекером: до `MAX_REVIEW_ROUNDS` раундов, затем решает человек."""
+    await emit_stage("review")
     evidence = [Evidence(document=q.document, quote=q.quote) for q in answer.quotes]
     sections = _sections_with(answer.quotes, case.texts)
     quotes = "\n".join(f"- [{q.document}] «{q.quote}»" for q in answer.quotes)

@@ -26,6 +26,7 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
+from edu_doc_agent.orchestration.streaming import check_cancelled
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
     call_provider,
@@ -65,6 +66,7 @@ def to_json(value: Any) -> str:
 
 async def _invoke(bound: Any, history: list[BaseMessage]) -> BaseMessage:
     """Вызов модели; временный сбой провайдера повторяется (`call_provider`)."""
+    await check_cancelled()
     return await call_provider(
         functools.partial(bound.ainvoke, history),
         lambda ai: ai.response_metadata.get("finish_reason") == "error",
