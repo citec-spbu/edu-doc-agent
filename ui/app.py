@@ -15,6 +15,7 @@ if __package__:
     from .chat_menu import chat_menu
     from .models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from .upload_notices import emit_upload_notice, render_upload_notices
+    from .version_diff import show_versions
     from .workspace import (
         add_files_to_message,
         answer_question,
@@ -38,6 +39,7 @@ else:
     from chat_menu import chat_menu
     from models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from upload_notices import emit_upload_notice, render_upload_notices
+    from version_diff import show_versions
     from workspace import (
         add_files_to_message,
         answer_question,
@@ -846,6 +848,15 @@ def render_documents() -> None:
                     size = f"{document.size_bytes / (1024 * 1024):.1f} МиБ"
                 uploaded_at = _local_time(document.created_at).strftime("%d.%m.%Y %H:%M")
                 st.caption(f"{size} · {uploaded_at}")
+                if not project.selection_mode and document.kind in ("input", "corrected_document"):
+                    if st.button(
+                        "Сравнить версии",
+                        key=f"versions_{document.id}",
+                        help="Сравнить версии",
+                        icon=":material/difference:",
+                        type="tertiary",
+                    ):
+                        show_versions(api, project.session_id, document.id)
             if not project.selection_mode:
                 with download:
                     st.download_button(

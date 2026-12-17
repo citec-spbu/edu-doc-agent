@@ -30,7 +30,14 @@ def documents_api():
 
 @pytest.mark.parametrize(
     "method,suffix",
-    [("GET", ""), ("POST", ""), ("GET", f"/{DOC_ID}"), ("DELETE", f"/{DOC_ID}")],
+    [
+        ("GET", ""),
+        ("POST", ""),
+        ("GET", f"/{DOC_ID}"),
+        ("DELETE", f"/{DOC_ID}"),
+        ("GET", f"/{DOC_ID}/versions"),
+        ("GET", f"/{DOC_ID}/diff/{DOC_ID}"),
+    ],
 )
 def test_empty_session_id_returns_400_without_dependencies(documents_api, method, suffix):
     client, dao, storage, dao_provider, storage_provider = documents_api
@@ -81,9 +88,15 @@ def test_swagger_contains_only_regular_document_routes(documents_api):
     response = client.get("/openapi.json")
     assert response.status_code == 200
     paths = response.json()["paths"]
+    base = "/api/v1/sessions/{session_id}/documents/{doc_id}"
+    versions = base + "/versions"
+    diff = base + "/diff/{other_id}"
     assert set(paths) == {
+        versions,
+        diff,
         "/api/v1/sessions/{session_id}/documents",
         "/api/v1/sessions/{session_id}/documents/{doc_id}",
     }
     assert set(paths["/api/v1/sessions/{session_id}/documents"]) == {"get", "post"}
     assert set(paths["/api/v1/sessions/{session_id}/documents/{doc_id}"]) == {"get", "delete"}
+    assert set(paths[versions]) == set(paths[diff]) == {"get"}
