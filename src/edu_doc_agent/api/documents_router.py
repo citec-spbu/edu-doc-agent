@@ -43,6 +43,8 @@ from edu_doc_agent.dao.chat_state import (
     SubmissionNotFoundError,
 )
 from edu_doc_agent.dao.documents import DocumentCreateRolledBackError
+from edu_doc_agent.dao.models import Document
+from edu_doc_agent.document_diff import DiffRow, align_lines, document_lines, version_history
 from edu_doc_agent.parsing import supported_suffixes
 from edu_doc_agent.reconcile_uploads import clear_upload_marker, record_upload_rollback
 
@@ -78,9 +80,11 @@ async def _reject_empty_session_id() -> None:
     validate_session_id("")
 
 
-# Только четыре операции Documents API; без зависимостей и разбора multipart.
+# Операции Documents API; без зависимостей и разбора multipart.
 # UUID-конвертер оставляет неизвестные пути вне этих обработчиков.
 for _path, _methods in (
+    ("//documents/{doc_id:uuid}/versions", ["GET"]),
+    ("//documents/{doc_id:uuid}/diff/{other_id:uuid}", ["GET"]),
     ("//documents", ["GET", "POST"]),
     ("//documents/{doc_id:uuid}", ["GET", "DELETE"]),
 ):
@@ -486,3 +490,52 @@ async def delete_document(
     )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+async def _versions(session_id: str, doc_id: UUID, dao: DocumentDAO) -> list[Document]:
+    validate_session_id(session_id)
+    try:
+        docs = await dao.list_by_session(session_id)
+    except SessionUnavailableError as exc:
+        raise HTTPException(404, "Сессия не найдена.") from exc
+    history = version_history(docs, doc_id)
+    if not history:
+        raise HTTPException(404, "Документ не найден.")
+    return history
+
+
+@router.get("/{session_id}/documents/{doc_id}/versions")
+async def list_versions(
+    session_id: str, doc_id: UUID, dao: Annotated[DocumentDAO, Depends(get_document_dao)]
+) -> DocumentListResponse:
+    """Все доступные версии от ранних к поздним."""
+    history = await _versions(session_id, doc_id, dao)
+    return DocumentListResponse(items=[DocumentResponse.model_validate(d) for d in history])
+
+
+@router.get("/{session_id}/documents/{doc_id}/diff/{other_id}")
+async def compare_versions(
+    session_id: str,
+    doc_id: UUID,
+    other_id: UUID,
+    dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+    storage: Annotated[FileStorage, Depends(get_file_storage)],
+) -> list[DiffRow]:
+    """Слева doc_id, справа other_id. Обе версии принадлежат одной истории."""
+    versions = {d.id: d for d in await _versions(session_id, doc_id, dao)}
+    if other_id not in versions:
+        raise HTTPException(404, "Версия документа не найдена.")
+
+    async def read(doc: Document) -> list[str]:
+        try:
+            content = await storage.read(doc.storage_key)
+        except (FileStorageError, OSError) as exc:
+            raise HTTPException(503, "Файл версии недоступен.") from exc
+        try:
+            return await asyncio.to_thread(document_lines, doc.filename, content)
+        except Exception as exc:
+            raise HTTPException(422, "Не удалось разобрать файл версии.") from exc
+
+    left = await read(versions[doc_id])
+    right = left if other_id == doc_id else await read(versions[other_id])
+    return await asyncio.to_thread(align_lines, left, right)

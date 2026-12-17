@@ -265,3 +265,10 @@ def reconcile_projects(
     for session_id in removed:
         del projects[session_id]
     return set(removed), changed
+
+
+class DiffRow(BaseModel):
+    left_number: int | None
+    left: str | None
+    right_number: int | None
+    right: str | None
