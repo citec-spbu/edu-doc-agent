@@ -107,9 +107,7 @@ class Run(Base):
         DateTime(timezone=True)
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    stream_attempt: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default="0"
-    )
+    stream_attempt: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
