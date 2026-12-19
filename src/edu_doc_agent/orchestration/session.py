@@ -10,12 +10,14 @@
 `run_turn` вместо заглушки бизнес-логики.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.errors import NodeCancelledError
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore
 from langgraph.store.postgres import AsyncPostgresStore
@@ -37,11 +39,13 @@ from edu_doc_agent.orchestration.state import (
     make_input,
 )
 from edu_doc_agent.orchestration.streaming import (
-    CheckProgress,
+    CancelCheck,
     EventCallback,
-    cancel_check,
-    check_progress,
-    event_callback,
+    TurnStream,
+    check_cancelled,
+    clean,
+    current_stream,
+    ready,
 )
 
 MAX_CONCURRENCY = 8  # параллельных веток проверки (вызовов LLM) в одном запуске
@@ -123,7 +127,7 @@ async def run_turn(
     files_are_snapshot: bool = False,
     action: Action | None = None,
     resume_seq: int = 0,
-    check_cancel: Callable[[], Awaitable[None]] | None = None,
+    check_cancel: CancelCheck | None = None,
     on_event: EventCallback | None = None,
 ) -> Turn:
     """Один шаг запуска `run_id`. `resume_seq` = 0 — новый запрос `message`; вопрос
@@ -150,42 +154,65 @@ async def run_turn(
             raise RunStateError(f"запуск {run_id} не ждёт ответа")
         answer: ResumeAnswer = {"message": message, "resume_seq": resume_seq}
         value = Command(resume=answer)
-    elif state.next and not state.interrupts:
-        value = None  # шаг не завершён: продолжить с последнего сохранённого состояния
     else:
-        return _turn(values, state.interrupts)  # итог уже есть
-    if check_cancel is None and on_event is None:
-        result = await graph.ainvoke(value, config)
-        return _turn(result, result.get("__interrupt__"))
+        value = None  # продолжение с контрольной точки либо уже готовый ответ
 
-    event_token = event_callback.set(on_event)
-    cancel_token = cancel_check.set(check_cancel)
-    progress_token = check_progress.set(CheckProgress())
+    stream = TurnStream(on_event, check_cancel)
+    token = current_stream.set(stream)
     try:
-        if check_cancel is not None:
-            await check_cancel()
-        result = {}
-        interrupts = ()
-        async with aclosing(
-            graph.astream(
-                value, config, stream_mode="values", subgraphs=True, version="v2", durability="sync"
-            )
-        ) as stream:
-            async for chunk in stream:
-                if check_cancel is not None:
-                    await check_cancel()
-                if not chunk["ns"]:
-                    result = chunk["data"]
-                    interrupts = chunk.get("interrupts") or interrupts
-        # Фоновый checkpoint может понадобиться для повторной доставки до публикации.
-        # Оставляем только состояние, нужное для продолжения этого шага или его копирования.
-        if isinstance(graph.checkpointer, WorkerCheckpointSaver):
-            await graph.checkpointer.aprune([session_id])
-        return _turn(result, interrupts)
+        await check_cancelled()
+        if value is None and (state.interrupts or not state.next):
+            result, interrupts = values, state.interrupts
+        elif check_cancel is None and on_event is None:
+            result = await graph.ainvoke(value, config)
+            interrupts = result.get("__interrupt__")
+        else:
+            result = {}
+            interrupts = ()
+            async with aclosing(
+                graph.astream(
+                    value,
+                    config,
+                    stream_mode="values",
+                    subgraphs=True,
+                    version="v2",
+                    durability="sync",
+                )
+            ) as chunks:
+                async for chunk in chunks:
+                    await check_cancelled()
+                    if not chunk["ns"]:
+                        result = chunk["data"]
+                        interrupts = chunk.get("interrupts") or interrupts
+            if isinstance(graph.checkpointer, WorkerCheckpointSaver):
+                await graph.checkpointer.aprune([session_id])
+        turn = _turn(result, interrupts)
+        if on_event is not None:
+            # В том числе восстановление между созданием вопроса и interrupt(),
+            # либо между готовым ответом и записью в историю.
+            if turn.question:
+                kind = turn.question["type"]
+                text = clean(turn.question["question"])
+                turn.question = {**turn.question, "question": text}
+            else:
+                kind = result.get("reply_kind") or (
+                    "qa" if result.get("kind") == "question" else "report"
+                )
+                text = clean(turn.reply or "")
+                if turn.reply is not None:
+                    turn.reply = text
+            if stream.message is None and text:
+                await ready(kind, text)
+            if stream.message is not None:
+                assert stream.message.text == text and stream.message.kind == kind
+        return turn
+    except NodeCancelledError as error:
+        # LangGraph оборачивает CancelledError, поднятый самой проверкой внутри узла.
+        if isinstance(error.__cause__, asyncio.CancelledError):
+            raise error.__cause__ from None
+        raise
     finally:
-        event_callback.reset(event_token)
-        cancel_check.reset(cancel_token)
-        check_progress.reset(progress_token)
+        current_stream.reset(token)
 
 
 def _turn(values: dict[str, Any], interrupts: Any) -> Turn:

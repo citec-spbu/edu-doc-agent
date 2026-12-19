@@ -19,7 +19,7 @@ from graph_helpers import (
     rpd,
     run,
 )
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
 from edu_doc_agent.orchestration import history as history_module
@@ -49,9 +49,8 @@ def test_question_goes_to_qa_agent() -> None:
 def test_check_route_and_reporter() -> None:
     models = Models(
         orchestrator=[decision(kind="check")],
-        reporter=[AIMessage(content="Коротко о проверке.")],
+        reporter=[call("ReporterAnswer", message="Коротко о проверке.")],
     )
-
     graph, _ = make_graph(models, RPD_FILES)
 
     state, nodes = run(graph, make_input("r1", "проверь", files=inputs("a.md")))

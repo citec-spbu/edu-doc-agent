@@ -22,6 +22,7 @@ StageCode = Literal[
 ]
 
 TerminalEventType = Literal["done", "waiting_for_input", "failed", "cancelled"]
+MessageKind = Literal["qa", "report", "clarification", "missing_data", "confirmation", "error"]
 
 STAGE_LABELS: dict[StageCode, str] = {
     "queued": "Задача в очереди…",
@@ -54,12 +55,23 @@ class StageEvent(BaseModel):
     total: int | None = Field(default=None, ge=1)
 
 
+class MessageStartEvent(BaseModel):
+    """Начало сообщения заменяет ранее показанный текст."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["message_start"] = "message_start"
+    message_id: str = Field(min_length=1)
+    kind: MessageKind
+
+
 class TokenEvent(BaseModel):
     """Потоковый фрагмент итогового ответа пользователю."""
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["token"] = "token"
+    message_id: str = Field(min_length=1)
     delta: str = Field(min_length=1)
 
 
@@ -72,7 +84,9 @@ class TerminalEvent(BaseModel):
     error_message: str | None = Field(default=None, max_length=500)
 
 
-RunEvent = Annotated[StageEvent | TokenEvent | TerminalEvent, Field(discriminator="type")]
+RunEvent = Annotated[
+    StageEvent | MessageStartEvent | TokenEvent | TerminalEvent, Field(discriminator="type")
+]
 
 
 class RunEventEnvelope(BaseModel):
@@ -83,6 +97,7 @@ class RunEventEnvelope(BaseModel):
     run_id: str
     resume_seq: int = Field(ge=0)
     generation: int = Field(ge=0)
+    attempt: int = Field(ge=0)
     seq: int = Field(ge=1)
     event: RunEvent
 
@@ -95,8 +110,10 @@ class RunStreamState(BaseModel):
     run_id: str
     resume_seq: int = Field(ge=0)
     generation: int = Field(ge=0)
+    attempt: int = Field(ge=0)
     last_seq: int = Field(default=0, ge=0)
     stage: StageEvent | None = None
+    message_start: MessageStartEvent | None = None
     reply_buffer: str = ""
     terminal: TerminalEvent | None = None
 
@@ -136,3 +153,18 @@ def run_events_channel(run_id: UUID | str) -> str:
 def run_stream_state_key(run_id: UUID | str) -> str:
     """Ключ Redis для краткоживущего буфера переподключения."""
     return f"run:{run_id}:stream_state"
+
+
+_DB_STATUS_TO_TERMINAL: dict[str, TerminalEventType] = {
+    "completed": "done",
+    "waiting_for_input": "waiting_for_input",
+    "failed": "failed",
+    "cancelled": "cancelled",
+}
+
+
+def terminal_for_run(status: str, error_message: str | None) -> TerminalEvent | None:
+    event_type = _DB_STATUS_TO_TERMINAL.get(status)
+    if event_type is None:
+        return None
+    return make_terminal_event(event_type, error_message=error_message)

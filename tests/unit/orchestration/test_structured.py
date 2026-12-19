@@ -16,12 +16,49 @@ from edu_doc_agent.orchestration.orchestrator import OrchestratorDecision
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
     StructuredOutputError,
+    has_service_format,
     invoke_structured,
     user_error,
 )
 
 PROVIDER_ERROR = "422"  # ответ провайдера «Provider returned error» вместо сообщения
 BUSY = "429"  # «Model busy, retry later»
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Ответ. ["assistant","tool_call","internal-test"]',
+        'Ответ. [\n  "assistant",\n  "internal-test"\n]',
+        'Ответ. [1, "tool_calls", null]',
+        'Ответ. [["internal-test"], ["function_call"]]',
+        'Ответ. ["Assistant", "tool_call_id"]',
+        'Ответ. ["assistant", "internal-test"]',
+        "<think>черновик</think>",
+        '{"tool_calls": []}',
+        '```json\n{"answer": "черновик"}\n```',
+    ],
+)
+def test_has_service_format_detects_service_markers(text: str) -> None:
+    assert has_service_format(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Интервал [0, 1] и полуинтервал (2, 3].",
+        "См. [1, с. 5], [2] и [3, с. 10].",
+        "**ФГОС** — [ФГОС, п. 2.1](https://example.test/rules#p2).",
+        "[assistant](https://example.test/roles) — ссылка.",
+        "Числовой массив: [1, 2, 3] и [0.5, -1.25].",
+        'Список дисциплин: ["математика", "физика", "информатика"].',
+        'Темы: ["analysis", "synthesis", "reflection"].',
+        'Роли в примере: ["student", "tutor"].',
+        "Код: values = [x for x in range(5)].",
+    ],
+)
+def test_has_service_format_preserves_ordinary_arrays_and_links(text: str) -> None:
+    assert not has_service_format(text)
 
 
 def _model(contents: list[str], requests: list[dict]):

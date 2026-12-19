@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -34,7 +35,6 @@ _OUTPUT_CONTENT_TYPES: dict[str, str] = {
     ".json": "application/json",
 }
 _DEFAULT_CONTENT_TYPE = "application/octet-stream"
-_CANCEL_CHECK_INTERVAL_SECONDS = 0.25
 
 
 def _guess_content_type(filename: str) -> str:
@@ -78,10 +78,23 @@ class GraphSessionAdapter:
         is_resume: bool = False,
         resume_seq: int = 0,
         generation: int = 0,
+        stop: asyncio.Event | None = None,
+        lease_valid: Callable[[], bool] = lambda: True,
     ) -> RunOutcome:
         run = await self._dao.get_run(session_id=session_id, run_id=run_id)
         if run is None:
             raise RuntimeError(f"Run {run_id} not found for session {session_id!r}")
+
+        if (
+            run.status != "running"
+            or run.resume_seq != resume_seq
+            or run.reconcile_attempts != generation
+            or run.cancel_requested_at is not None
+        ):
+            if stop is not None:
+                stop.set()
+            raise asyncio.CancelledError
+        attempt = run.stream_attempt
 
         if is_resume or resume_seq > 0:
             message = await self._message_dao.get_message_content(
@@ -118,39 +131,20 @@ class GraphSessionAdapter:
             len(input_files) if input_files is not None else 0,
         )
 
-        cancel_checked_at = 0.0
-        cancel_detected = False
-
-        async def is_cancelled() -> bool:
-            nonlocal cancel_checked_at, cancel_detected
-            if cancel_detected:
-                return True
-            now = asyncio.get_running_loop().time()
-            if now - cancel_checked_at < _CANCEL_CHECK_INTERVAL_SECONDS:
-                return False
-            cancel_checked_at = now
-            if await self._dao.cancellation_pending(run_id, resume_seq, generation):
-                cancel_detected = True
-                return True
-            return False
-
-        async def check_cancel() -> None:
-            if await is_cancelled():
-                raise asyncio.CancelledError
-
         thread_id = await self._dao.prepare_graph_step(run_id, resume_seq, generation)
         if thread_id is None:
+            if stop is not None:
+                stop.set()
             raise asyncio.CancelledError
-        publisher = (
-            RunEventPublisher(
-                redis=self._redis,
-                is_cancelled=is_cancelled,
-                run_id=run_id,
-                resume_seq=resume_seq,
-                generation=generation,
-            )
-            if self._redis is not None
-            else None
+        publisher = RunEventPublisher(
+            redis=self._redis,
+            dao=self._dao,
+            run_id=run_id,
+            resume_seq=resume_seq,
+            generation=generation,
+            attempt=attempt,
+            stop=stop if stop is not None else asyncio.Event(),
+            lease_valid=lease_valid,
         )
         token = write_guard.set(lambda: self._dao.guard_graph_write(run_id, resume_seq, generation))
         try:
@@ -164,14 +158,14 @@ class GraphSessionAdapter:
                     files_are_snapshot=input_files is not None,
                     action=action,
                     resume_seq=resume_seq,
-                    check_cancel=check_cancel,
-                    on_event=publisher.emit if publisher is not None else None,
+                    check_cancel=publisher.check_cancel,
+                    on_event=publisher.emit,
                 )
+                await publisher.flush()
                 file_specs = await self._build_output_specs(session_id, turn.files)
         finally:
-            if publisher is not None:
-                await publisher.aclose()
             write_guard.reset(token)
+            await publisher.aclose()
 
         logger.info(
             "Шаг графа завершён: session_id=%s, run_id=%s, has_question=%s, output_files=%d",
@@ -189,9 +183,17 @@ class GraphSessionAdapter:
                 options=tuple(q.get("options") or ()),
                 change_id=q.get("change_id"),
             )
-            return replace(waiting_for_input(pending, file_specs), graph_thread_id=thread_id)
+            return replace(
+                waiting_for_input(pending, file_specs),
+                graph_thread_id=thread_id,
+                stream_message_id=publisher.message_id,
+            )
 
-        return replace(completed(turn.reply, file_specs), graph_thread_id=thread_id)
+        return replace(
+            completed(turn.reply, file_specs),
+            graph_thread_id=thread_id,
+            stream_message_id=publisher.message_id,
+        )
 
     async def _build_output_specs(
         self,

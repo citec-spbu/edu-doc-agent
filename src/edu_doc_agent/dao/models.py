@@ -72,6 +72,7 @@ class Run(Base):
             name="ck_runs_status",
         ),
         CheckConstraint("reconcile_attempts >= 0", name="ck_runs_reconcile_attempts_nonnegative"),
+        CheckConstraint("stream_attempt >= 0", name="ck_runs_stream_attempt_nonnegative"),
         CheckConstraint("resume_seq >= 0", name="ck_runs_resume_seq_nonnegative"),
         CheckConstraint(
             "action IS NULL OR action IN ('check', 'generate', 'qa')",
@@ -106,6 +107,9 @@ class Run(Base):
         DateTime(timezone=True)
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stream_attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     resume_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

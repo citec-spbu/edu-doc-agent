@@ -35,7 +35,7 @@ from edu_doc_agent.orchestration.checker import check_rule
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.program import load_program, session_id_of
 from edu_doc_agent.orchestration.state import CheckSummary, Scope, empty_scope
-from edu_doc_agent.orchestration.streaming import check_progress, emit_stage
+from edu_doc_agent.orchestration.streaming import check_progress, current_stream, emit_stage
 from edu_doc_agent.orchestration.structured import user_error
 from edu_doc_agent.validation.catalog import Rule, load_rules
 from edu_doc_agent.validation.checks import not_checked
@@ -48,6 +48,14 @@ logger = logging.getLogger(__name__)
 # предел времени на одну пару «правило, единица» для method: llm: зависший вызов провайдера
 # (таймаут клиента × повторы — до 15 минут) иначе держит всю проверку
 LLM_RULE_TIMEOUT = 300.0
+
+_WORKLOAD = {
+    "semesters_sum_to_total",
+    "credits_match_workload_table",
+    "credits_match_plan",
+    "workload_matches_plan",
+    "hours_match_credits",
+}
 
 _PROGRAM_DOCUMENTS = {
     "plan": "Учебный план",
@@ -166,7 +174,11 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         program, _ = await load_program(deps, session_id)
         if not program.texts and not program.courses:
             return {"work": [], "results": []}  # документов нет: проверять нечего
+        if _fgos_wanted(scope) and state["direction_code"]:
+            await emit_stage("check_select", label="Подбираю применимые требования ФГОС…")
         rules = select_rules(deps.rules_dir, state["direction_code"], scope)
+        if program.plan and program.courses and any(r.applies_to == "documents" for r in rules):
+            await emit_stage("check_select", label="Изучаю учебный план…")
         work: list[dict[str, Any]] = []
         for rule_set in dict.fromkeys(r.rule_set for r in rules if r.method == "code"):
             work.append({"node": "code_rules", "rule_set": rule_set})
@@ -186,8 +198,9 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 {"id": fgos.id, "finding": fgos.model_dump(mode="json") if unknown else None}
             )
         llm_total = sum(1 for w in work if w["node"] == "checker")
-        if (progress := check_progress.get()) is not None:
-            progress.reset(llm_total)
+        if stream := current_stream.get():
+            stream.totals = {"check_llm": llm_total, "check_code": len(work) - llm_total}
+            stream.completed.clear()
         return {"work": work, "results": results}
 
     def fan_out(state: CheckState) -> list[Send] | str:
@@ -201,12 +214,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
         return [Send(w["node"], common | w) for w in state["work"]]
 
     async def code_rules(branch: dict, config: RunnableConfig) -> dict:
-        _RULE_SET_LABELS = {
-            "fgos": "Проверяю формальные требования ФГОС…",
-            "spbu": "Проверяю формальные нормы СПбГУ…",
-            "cross_check": "Сверяю документы между собой…",
-        }
-        await emit_stage("check_code", label=_RULE_SET_LABELS.get(branch["rule_set"]))
+        await check_progress("check_code", "Проверяю наборы формальных правил")
         session_id = session_id_of(config)
         scope = branch["scope"] or empty_scope()
         program, _ = await load_program(deps, session_id)
@@ -223,6 +231,11 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 if _title_matches(c.data.title, scope["courses"])
             }
             rules = [r for r in rules if r.applies_to != "program"]
+        if any(
+            r.method == "code" and r.check in _WORKLOAD and scoped_units(r, program, scope)
+            for r in rules
+        ):
+            await emit_stage("check_code", label="Сверяю трудоёмкость дисциплин…")
         checked = await run_in_thread(
             check_with_code,
             rules,
@@ -231,6 +244,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             run_id=branch["run_id"],
             document_ids=document_ids,
         )
+        await check_progress("check_code", "Проверяю наборы формальных правил", done=True)
         return {"results": [_result(r.unit_id, r.finding) for r in checked.results]}
 
     async def checker(branch: dict, config: RunnableConfig) -> dict:
@@ -247,6 +261,10 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             for u in units(rule.applies_to, rule.doc_kinds, program)
             if u.document_id == branch["unit_id"]
         )
+        label = (
+            "Проверяю содержание РПД и РПП" if unit.document_id else "Проверяю документы программы"
+        )
+        await check_progress("check_llm", label)
         try:
             verdict = await asyncio.wait_for(
                 check_rule(
@@ -273,15 +291,7 @@ def build_check_subgraph(deps: GraphDeps) -> CompiledStateGraph:
             evidence=evidence,
             **extra,
         )
-        progress = check_progress.get()
-        if progress is not None and progress.total > 0:
-            current, total = progress.increment()
-            await emit_stage(
-                "check_llm",
-                label="Проверяю содержание документов",
-                current=current,
-                total=total,
-            )
+        await check_progress("check_llm", label, done=True)
         return {"results": [_result(result.unit_id, result.finding)]}
 
     async def assemble(state: CheckState, config: RunnableConfig) -> dict:

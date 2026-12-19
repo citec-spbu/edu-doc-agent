@@ -1,14 +1,14 @@
-"""Контекст потоковой передачи прогресса и токенов внутри графа."""
+"""События одного шага диалога. Задачи LangGraph наследуют общий объект шага."""
 
-import re
-from collections.abc import Awaitable, Callable, Sequence
+import asyncio
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
-
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage
+from dataclasses import dataclass, field
+from uuid import uuid4
 
 from edu_doc_agent.events import (
+    MessageKind,
+    MessageStartEvent,
     RunEvent,
     StageCode,
     TokenEvent,
@@ -18,100 +18,35 @@ from edu_doc_agent.events import (
 EventCallback = Callable[[RunEvent], Awaitable[None]]
 CancelCheck = Callable[[], Awaitable[None]]
 
-_ESCAPES = {
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-}
-
-
-class JsonStringFieldStreamer:
-    """Инкрементально извлекает дельты строкового поля из JSON-аргументов tool_call_chunks."""
-
-    def __init__(self, field_name: str) -> None:
-        self._pattern = re.compile(rf'"{re.escape(field_name)}"\s*:\s*"')
-        self._buf = ""
-        self._pos = 0
-        self._started = False
-        self._done = False
-        self.emitted = False
-
-    def feed(self, chunk: str) -> str:
-        if self._done or not chunk:
-            return ""
-        self._buf += chunk
-        if not self._started:
-            match = self._pattern.search(self._buf)
-            if match is None:
-                return ""
-            self._started = True
-            self._pos = match.end()
-
-        out: list[str] = []
-        n = len(self._buf)
-        while self._pos < n:
-            ch = self._buf[self._pos]
-            if ch == '"':
-                self._done = True
-                self._pos += 1
-                break
-            if ch == "\\":
-                if self._pos + 1 >= n:
-                    break  # ждём следующий чанк
-                nxt = self._buf[self._pos + 1]
-                if nxt == "u":
-                    if self._pos + 6 > n:
-                        break  # ждём оставшиеся hex-цифры
-                    hex_part = self._buf[self._pos + 2 : self._pos + 6]
-                    try:
-                        out.append(chr(int(hex_part, 16)))
-                    except ValueError:
-                        out.append(self._buf[self._pos : self._pos + 6])
-                    self._pos += 6
-                else:
-                    out.append(_ESCAPES.get(nxt, nxt))
-                    self._pos += 2
-            else:
-                out.append(ch)
-                self._pos += 1
-
-        delta = "".join(out)
-        if delta:
-            self.emitted = True
-        return delta
-
 
 @dataclass
-class CheckProgress:
-    """Счётчик прогресса для параллельных веток подграфа проверки."""
+class TurnStream:
+    callback: EventCallback | None
+    check_cancel: CancelCheck | None
+    message: "Message | None" = None
+    # Одну группу параллельных проверок считает весь подграф.
+    totals: dict[StageCode, int] = field(default_factory=dict)
+    completed: dict[StageCode, int] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    total: int = 0
-    completed: int = 0
-
-    def reset(self, total: int) -> None:
-        self.total = total
-        self.completed = 0
-
-    def increment(self) -> tuple[int, int]:
-        self.completed += 1
-        return self.completed, self.total
-
-
-event_callback: ContextVar[EventCallback | None] = ContextVar("graph_event_callback", default=None)
-cancel_check: ContextVar[CancelCheck | None] = ContextVar("graph_cancel_check", default=None)
-check_progress: ContextVar[CheckProgress | None] = ContextVar("graph_check_progress", default=None)
+    async def send(self, event: RunEvent) -> None:
+        await check_cancelled()
+        if self.callback is not None:
+            await self.callback(event)
 
 
-async def emit_event(event: RunEvent) -> None:
-    """Отправляет событие, если в текущем контексте задан callback."""
-    cb = event_callback.get()
-    if cb is not None:
-        await cb(event)
+current_stream: ContextVar[TurnStream | None] = ContextVar("turn_stream", default=None)
+
+
+def streaming() -> bool:
+    stream = current_stream.get()
+    return stream is not None and stream.callback is not None
+
+
+async def check_cancelled() -> None:
+    stream = current_stream.get()
+    if stream and stream.check_cancel is not None:
+        await stream.check_cancel()
 
 
 async def emit_stage(
@@ -121,44 +56,69 @@ async def emit_stage(
     current: int | None = None,
     total: int | None = None,
 ) -> None:
-    """Отправляет событие смены этапа."""
-    await emit_event(make_stage_event(stage, label=label, current=current, total=total))
+    stream = current_stream.get()
+    if stream:
+        async with stream.lock:
+            await stream.send(make_stage_event(stage, label=label, current=current, total=total))
 
 
-async def emit_token(delta: str) -> None:
-    """Отправляет потоковый фрагмент итогового ответа."""
-    if delta:
-        await emit_event(TokenEvent(delta=delta))
+async def check_progress(stage: StageCode, label: str, *, done: bool = False) -> None:
+    """Начало и до 25 обновлений группы. После восстановления без select итог неизвестен."""
+    stream = current_stream.get()
+    if not stream:
+        return
+    async with stream.lock:
+        total = stream.totals.get(stage)
+        if done:
+            if not total:
+                return
+            count = stream.completed[stage] + 1
+            stream.completed[stage] = count
+            if count != total and count % ((total + 24) // 25):
+                return
+        elif stage in stream.completed:
+            return
+        else:
+            stream.completed[stage] = count = 0
+        await stream.send(
+            make_stage_event(stage, label=label, current=count if total else None, total=total)
+        )
 
 
-async def check_cancelled() -> None:
-    """Проверяет отмену запуска, если в контексте передан check_cancel."""
-    checker = cancel_check.get()
-    if checker is not None:
-        await checker()
+def clean(text: str) -> str:
+    return text.replace("\x00", "").strip()
 
 
-def _chunk_text(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                parts.append(item["text"])
-        return "".join(parts)
-    return ""
+class Message:
+    """Одна попытка. Старт отложен до первого непустого фрагмента."""
+
+    def __init__(self, kind: MessageKind) -> None:
+        self.kind = kind
+        self.id = str(uuid4())
+        self.parts: list[str] = []
+        self.space = ""
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+    async def append(self, delta: str) -> None:
+        delta = self.space + delta.replace("\x00", "")
+        if not self.parts:
+            delta = delta.lstrip()
+        visible = delta.rstrip()
+        self.space = delta[len(visible) :]
+        if not visible:
+            return
+        if stream := current_stream.get():
+            if not self.parts:
+                await stream.send(MessageStartEvent(message_id=self.id, kind=self.kind))
+                stream.message = self
+            await stream.send(TokenEvent(message_id=self.id, delta=visible))
+        self.parts.append(visible)
 
 
-async def stream_text(model: BaseChatModel, messages: Sequence[BaseMessage]) -> str:
-    """Стримит текстовый ответ модели по токенам с проверкой отмены на каждом чанке."""
-    parts: list[str] = []
-    async for chunk in model.astream(messages):
-        await check_cancelled()
-        delta = _chunk_text(chunk.content)
-        if delta:
-            parts.append(delta)
-            await emit_token(delta)
-    return "".join(parts)
+async def ready(kind: MessageKind, text: str) -> str:
+    message = Message(kind)
+    await message.append(text)
+    return message.text

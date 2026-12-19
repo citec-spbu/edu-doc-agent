@@ -14,16 +14,17 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
 
+from edu_doc_agent.events import MessageKind
 from edu_doc_agent.orchestration.agent import AgentLimitError, run_agent
 from edu_doc_agent.orchestration.check import select_rules
+from edu_doc_agent.orchestration.composition import ProseGuard, call_ids
 from edu_doc_agent.orchestration.deps import GraphDeps
-from edu_doc_agent.orchestration.draft import internal_names
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import direction_codes, session_id_of
 from edu_doc_agent.orchestration.state import empty_scope
 from edu_doc_agent.orchestration.stores import DOC_TYPE_TITLES, StoredDocument
-from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage
-from edu_doc_agent.orchestration.structured import user_error
+from edu_doc_agent.orchestration.streaming import clean, emit_stage, ready
+from edu_doc_agent.orchestration.structured import ProviderFinishError, user_error
 from edu_doc_agent.orchestration.tools import (
     SessionTools,
     data_fields,
@@ -107,6 +108,7 @@ class QAInput(TypedDict):
 
 
 class QAOutput(TypedDict):
+    reply_kind: MessageKind
     reply: str | None
 
 
@@ -131,7 +133,7 @@ def _session_documents(documents: list[StoredDocument]) -> str:
 
 def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
     async def answer(state: QAState, config: RunnableConfig) -> dict:
-        await emit_stage("qa")
+        await emit_stage("qa", label="Готовлю ответ на вопрос…")
         session_id = session_id_of(config)
         documents = await deps.stores.list_documents(session_id)
         code = state["direction_code"]
@@ -155,7 +157,15 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
 
         async def validate(name: str, result: BaseModel, history: list[BaseMessage]) -> list[str]:
             assert isinstance(result, QAAnswer)
-            if leaked := internal_names([result.answer], rules, documents):
+            # Числа встречаются в пунктах нормативов, датах и объёмах дисциплин.
+            ids = [
+                "call_id",
+                "tool_call_id",
+                *(i for i in call_ids(history) if not i.isdecimal()),
+            ]
+            if not clean(result.answer):
+                return ["Дай непустой ответ."]
+            if leaked := ProseGuard(rules, documents, ids).problems([result.answer]):
                 return [
                     "в ответе служебные имена: " + ", ".join(leaked) + ". Пиши без них: "
                     "правило и замечание — по сути, значение — по разделу документа, "
@@ -174,14 +184,12 @@ def build_qa_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 max_steps=12,
                 last_step_hint=f"Ответь на вопрос пользователя «{state['message']}» по уже "
                 "найденным данным.",
-                stream_field=("QAAnswer", "answer"),
             )
-        except (AgentLimitError, openai.APIError) as error:  # LLM недоступна после повторов
-            return {
-                "reply": f"Не удалось подготовить ответ: {user_error(error)}. Повторите запрос."
-            }
-        await check_cancelled()
-        return {"reply": result.answer}
+        except (AgentLimitError, openai.APIError, ProviderFinishError) as error:
+            text = f"Не удалось подготовить ответ: {user_error(error)}. Повторите запрос."
+            return {"reply": await ready("error", text), "reply_kind": "error"}
+        reply = await ready("qa", result.answer)
+        return {"reply": reply, "reply_kind": "qa"}
 
     graph = StateGraph(QAState, input_schema=QAInput, output_schema=QAOutput)
     graph.add_node("answer", answer)

@@ -7,6 +7,7 @@
 `max_steps` вызовов модели — `AgentLimitError` (ADR-0003, «Повторы и восстановление»).
 """
 
+import asyncio
 import functools
 import json
 import logging
@@ -16,7 +17,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -27,14 +27,11 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
-from edu_doc_agent.orchestration.streaming import (
-    JsonStringFieldStreamer,
-    check_cancelled,
-    emit_token,
-    event_callback,
-)
+from edu_doc_agent.events import StageCode
+from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
+    ModelProse,
     call_provider,
     decode_json_strings,
 )
@@ -79,41 +76,6 @@ async def _invoke(bound: Any, history: list[BaseMessage]) -> BaseMessage:
     )
 
 
-async def _invoke_streaming(
-    bound: Any,
-    history: list[BaseMessage],
-    *,
-    tool_name: str,
-    field_name: str,
-) -> BaseMessage:
-    """Стримит ответ модели и на лету эмитит дельты поля `field_name` вызова `tool_name`."""
-
-    async def _run() -> BaseMessage:
-        await check_cancelled()
-        acc: Any = None
-        target_index: int | None = None
-        streamer = JsonStringFieldStreamer(field_name)
-
-        async for chunk in bound.astream(history):
-            await check_cancelled()
-            acc = chunk if acc is None else acc + chunk
-            for tc in getattr(chunk, "tool_call_chunks", None) or ():
-                idx = tc.get("index")
-                if tc.get("name") == tool_name:
-                    target_index = idx
-                if target_index is not None and idx == target_index:
-                    delta = streamer.feed(tc.get("args") or "")
-                    if delta:
-                        await emit_token(delta)
-
-        return AIMessage(content="") if acc is None else acc
-
-    return await call_provider(
-        _run,
-        lambda ai: ai.response_metadata.get("finish_reason") == "error",
-    )
-
-
 # итоговый инструмент: схема и проверка кодом; непустой список ошибок возвращается модели.
 # `history` — работа агента до этого шага (без системного промпта): по ней код проверяет,
 # например, что текст правки взят из ответа пользователя
@@ -151,7 +113,7 @@ class AskUser(Question):
     текст для документа. Работа приостанавливается до ответа; ответ придёт результатом этого
     вызова (с его answer_id), и работа продолжится."""
 
-    draft: str | None = Field(
+    draft: ModelProse | None = Field(
         None,
         description="текст для документа, который ты предлагаешь (цели, миссия, аннотация, "
         "результат обучения), целиком; пользователь примет его кнопкой «Принять текст» или "
@@ -234,7 +196,9 @@ def _seen_calls(history: Sequence[BaseMessage], skip: set[str]) -> set[str]:
     }
 
 
-async def _tool_reply(call: dict[str, Any], tools: dict[str, BaseTool], seen: set[str]) -> str:
+async def _tool_reply(
+    call: dict[str, Any], tools: dict[str, BaseTool], seen: set[str], stage: StageCode
+) -> str:
     """Результат инструмента; повтор вызова с теми же аргументами не выполняется."""
     tool = tools.get(call["name"])
     if tool is None:
@@ -246,11 +210,28 @@ async def _tool_reply(call: dict[str, Any], tools: dict[str, BaseTool], seen: se
             "его: используй результат, вызови другой инструмент или дай итог."
         )
     seen.add(key)
+    if tool.name in {"search_all_regulations", "get_fgos_clause", "get_spbu_clause"}:
+        await emit_stage("qa", label="Ищу информацию в нормативных документах…")
+    elif tool.name in {"get_plan_entries", "get_plan_summary"}:
+        await emit_stage(stage, label="Изучаю учебный план…")
+    elif tool.name in {"get_document_outline", "read_section", "search_document"}:
+        await emit_stage(stage, label="Изучаю разделы документа…")
+    elif tool.name == "get_matrix_rows":
+        await emit_stage(stage, label="Изучаю матрицу компетенций…")
     try:
         return to_json(await tool.ainvoke(call["args"]))
-    except Exception as error:  # ошибку инструмента видит модель и исправляет вызов
-        logger.info("инструмент %s: %s", call["name"], error)
-        return f"Ошибка инструмента: {error}"
+    except asyncio.CancelledError:
+        raise
+    except ValueError as error:  # ошибка аргументов: сообщение нужно модели для исправления
+        logger.info("инструмент %s: ошибка вызова (%s)", call["name"], type(error).__name__)
+        return f"Ошибка вызова инструмента {call['name']}: {error}. Исправь аргументы вызова."
+    except Exception as error:  # неожиданный сбой: модели — безопасный ответ, в лог — тип
+        logger.warning("инструмент %s: сбой (%s)", call["name"], type(error).__name__)
+        return (
+            f"Не удалось выполнить инструмент {call['name']} из-за внутренней ошибки. "
+            "Проверь аргументы вызова; если они корректны, не повторяй тот же вызов: "
+            "выбери другой инструмент или сообщи пользователю, что данные временно недоступны."
+        )
 
 
 def _log_step(finals: dict[str, type[BaseModel]], step: int, started: float, ai: Any) -> None:
@@ -274,7 +255,6 @@ async def run_agent_turn(
     max_steps: int = MAX_STEPS,
     ask: type[Question] | None = None,
     last_step_hint: str = "",
-    stream_field: tuple[str, str] | None = None,
 ) -> AgentTurn:
     """Работа агента до итога или (`ask`) до вопроса пользователю.
 
@@ -302,23 +282,7 @@ async def run_agent_turn(
         if step == max_steps - 1:
             hint = f" {last_step_hint}" if last_step_hint else ""
             history.append(HumanMessage(f"Шаги закончились: дай итог ({ending}).{hint}"))
-        if stream_field is not None and event_callback.get() is not None:
-            if isinstance(model, GenericFakeChatModel):
-                ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
-                for tc in getattr(ai, "tool_calls", None) or ():
-                    if tc.get("name") == stream_field[0]:
-                        val = (tc.get("args") or {}).get(stream_field[1])
-                        if isinstance(val, str) and val:
-                            await emit_token(val)
-            else:
-                ai = await _invoke_streaming(
-                    last if final_only else bound,
-                    [SystemMessage(system), *history],
-                    tool_name=stream_field[0],
-                    field_name=stream_field[1],
-                )
-        else:
-            ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
+        ai = await _invoke(last if final_only else bound, [SystemMessage(system), *history])
         _log_step(finals, step + 1, started, ai)
         if not isinstance(ai, AIMessage) or not ai.tool_calls:
             logger.info(
@@ -368,7 +332,7 @@ async def run_agent_turn(
                 else:
                     content = "Итог уже принят, этот вызов лишний."
             else:
-                content = await _tool_reply(call, by_name, seen)
+                content = await _tool_reply(call, by_name, seen, "generate" if ask else "qa")
             replies.append(ToolMessage(content, tool_call_id=call["id"], name=name))
         if asked is not None:
             try:
@@ -408,7 +372,6 @@ async def run_agent[T: BaseModel](
     validate: Validate | None = None,
     max_steps: int = MAX_STEPS,
     last_step_hint: str = "",
-    stream_field: tuple[str, str] | None = None,
 ) -> T:
     """Итог агента по схеме `final` без вопросов пользователю."""
     turn = await run_agent_turn(
@@ -420,7 +383,6 @@ async def run_agent[T: BaseModel](
         validate=validate,
         max_steps=max_steps,
         last_step_hint=last_step_hint,
-        stream_field=stream_field,
     )
     assert isinstance(turn.result, final)
     return turn.result
