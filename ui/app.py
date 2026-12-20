@@ -14,6 +14,7 @@ if __package__:
     from .chat_attachments import render_attachment_chips
     from .chat_menu import chat_menu
     from .models import Document, Message, Project, Question, RunStatus, reconcile_projects
+    from .progress import follow
     from .upload_notices import emit_upload_notice, render_upload_notices
     from .workspace import (
         add_files_to_message,
@@ -24,6 +25,7 @@ if __package__:
         check_message_uploads,
         delete_document,
         delete_documents,
+        load_conversation,
         refresh_documents,
         replace_rejected_zip,
         retry_message_upload,
@@ -37,6 +39,7 @@ else:
     from chat_attachments import render_attachment_chips
     from chat_menu import chat_menu
     from models import Document, Message, Project, Question, RunStatus, reconcile_projects
+    from progress import follow
     from upload_notices import emit_upload_notice, render_upload_notices
     from workspace import (
         add_files_to_message,
@@ -47,6 +50,7 @@ else:
         check_message_uploads,
         delete_document,
         delete_documents,
+        load_conversation,
         refresh_documents,
         replace_rejected_zip,
         retry_message_upload,
@@ -69,6 +73,7 @@ STATUS_LABELS = {
     RunStatus.CANCELLED: "Отменён",
 }
 
+BUSY = {RunStatus.QUEUED, RunStatus.RUNNING}
 WORKSPACE_REFRESH_MS = 2000
 WORKSPACE_REFRESH = st.components.v2.component(
     "workspace_refresh",
@@ -652,6 +657,22 @@ if project is not None and not project.documents_loaded:
             apply_snapshot(project, snapshot)
 if project is not None and project_error is None:
     sync_url(project)
+
+progress_key = None
+progress_version = None
+if project and not project_error and project.run and project.run.status in BUSY:
+    progress_key = (project.session_id, project.run.run_id)
+    progress_version = (project.run.status, project.run.updated_at)
+if st.session_state.get("finished_progress") == (progress_key, progress_version):
+    # A failed or stale terminal snapshot leaves the old busy run visible until polling catches up.
+    progress_key = None
+else:
+    st.session_state.pop("finished_progress", None)
+subscription = follow(st.session_state.get("run_progress"), api, progress_key, progress_version)
+# Session state writes can interrupt this run. Never start an unowned reader.
+st.session_state.run_progress = subscription
+if subscription is not None:
+    subscription.start()
 
 
 def toggle_document_selection() -> None:
@@ -1353,7 +1374,6 @@ QUICK_REQUESTS = [
     ("Что умеет система", "Что ты умеешь и какие документы можно проверить?", False),
 ]
 ASSISTANT_AVATAR = ":material/auto_awesome:"
-BUSY = {RunStatus.QUEUED, RunStatus.RUNNING}
 
 
 def render_files(documents: list[Document]) -> None:
@@ -1418,6 +1438,39 @@ def render_cancel_button(run_id: str) -> None:
         st.rerun()
 
 
+@st.fragment(run_every=0.4, key="run_progress")
+def render_progress() -> None:
+    run = project.run
+    if (
+        st.session_state.selected_session != project.session_id
+        or run is None
+        or run.status not in BUSY
+    ):
+        return
+    stage = None
+    reader = st.session_state.run_progress
+    if reader is not None:
+        if reader.key != (project.session_id, run.run_id):
+            return
+        if reader.closed:
+            st.rerun()  # Returning to a tab after the reader's idle timeout.
+        stage, terminal = reader.poll()
+        if terminal:
+            reader.close()
+            # The workspace may already show a later resume of the same run.
+            st.session_state.finished_progress = (reader.key, reader.version)
+            load_conversation(project, api)
+            st.rerun()
+    if run.cancel_requested_at is not None:
+        st.caption("Отменяем…")
+    elif stage is None or (run.status == RunStatus.QUEUED and stage.stage == "queued"):
+        st.caption(f"{STATUS_LABELS[run.status]}…")
+    else:
+        st.caption(stage.label)
+        if stage.current is not None and stage.total and stage.current <= stage.total:
+            st.progress(stage.current / stage.total, width=240)
+
+
 def render_active_run(last_visible_date: date | None) -> None:
     run = project.run
     if run is None:
@@ -1439,7 +1492,10 @@ def render_active_run(last_visible_date: date | None) -> None:
                     '<div class="thinking"><span></span><span></span><span></span></div>',
                     unsafe_allow_html=True,
                 )
-                st.caption("Отменяем…" if cancelling else f"{STATUS_LABELS[run.status]}…")
+                if run.status in BUSY:
+                    render_progress()
+                else:
+                    st.caption(f"{STATUS_LABELS[run.status]}…")
             if not cancelling:
                 render_cancel_button(run.run_id)
     elif run.status == RunStatus.FAILED:
