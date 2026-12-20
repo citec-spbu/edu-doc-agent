@@ -14,6 +14,8 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from edu_doc_agent.events import MessageKind
+
 # вид запроса: что запускать
 RequestKind = Literal["question", "check", "change", "check_and_fix"]
 # маршрут, заданный интерфейсом без LLM
@@ -124,6 +126,7 @@ class GraphState(GraphInput):
     check_summary: CheckSummary | None
     change_id: str | None  # изменение этого запуска
     change_explanation: str | None  # пояснение генератора к черновику по вопросу пользователя
+    reply_kind: NotRequired[MessageKind | None]
     reply: str | None
     files: list[OutputFile]  # файлы ответа этого запуска
     run_change_ids: list[str]  # изменения запуска; при «проверке с исправлением» — по документу

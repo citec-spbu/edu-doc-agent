@@ -18,7 +18,7 @@ from hashlib import sha256
 from typing import Annotated, Any, Literal, TypedDict
 
 import openai
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -34,9 +34,10 @@ from edu_doc_agent.orchestration.agent import (
     to_json,
 )
 from edu_doc_agent.orchestration.check import select_rules
+from edu_doc_agent.orchestration.composition import ProseGuard, call_ids
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.draft import (
-    internal_names,
+    internal_identifiers,
     normal_path,
     review_draft,
     unsupported_edits,
@@ -54,7 +55,8 @@ from edu_doc_agent.orchestration.state import (
     question,
 )
 from edu_doc_agent.orchestration.stores import Change, ChangeEdit, StoredDocument
-from edu_doc_agent.orchestration.structured import user_error
+from edu_doc_agent.orchestration.streaming import clean, emit_stage, ready
+from edu_doc_agent.orchestration.structured import ProviderFinishError, user_error
 from edu_doc_agent.orchestration.tools import SessionTools
 from edu_doc_agent.reporting.protocol import PROGRAM, by_document
 from edu_doc_agent.validation.catalog import Rule
@@ -270,6 +272,7 @@ def build_generation_subgraph(deps: GraphDeps) -> CompiledStateGraph:
     async def generator(state: GenState, config: RunnableConfig) -> dict:
         if state["goal"] is None:
             return {**_unchanged(state), "work": [], "work_agent": None}
+        await emit_stage("generate")
         session_id = session_id_of(config)
         documents = await deps.stores.list_documents(session_id)
         rules = select_rules(deps.rules_dir, state["direction_code"], empty_scope())
@@ -311,7 +314,7 @@ def build_generation_subgraph(deps: GraphDeps) -> CompiledStateGraph:
                 max_steps=16,
                 ask=AskUser,
             )
-        except (AgentLimitError, openai.APIError) as error:  # LLM недоступна после повторов
+        except (AgentLimitError, openai.APIError, ProviderFinishError) as error:
             return await _failed(deps, session_id, state, change_id, draft, error)
         return await _outcome(deps, session_id, state, turn, draft, change_id, prepared)
 
@@ -327,7 +330,8 @@ def build_generation_subgraph(deps: GraphDeps) -> CompiledStateGraph:
 def _user_texts(result: BaseModel) -> list[str]:
     """Тексты итога генератора, которые увидит пользователь (кроме текста для документа)."""
     if isinstance(result, AskUser):
-        return [result.question, result.comment or "", *result.options]
+        # Проверяем и границу фрагментов до публикации, в том числе без callback.
+        return [f"{result.comment or ''}\n\n{result.question}", *result.options]
     if isinstance(result, ExplainDraft):
         return [result.answer]
     if isinstance(result, ProposeChange):
@@ -393,13 +397,20 @@ async def _prepare(
     history: list[BaseMessage],
 ) -> tuple[list[str], dict[str, Any]]:
     """Проверка итога генератора кодом: проблемы для агента или поля нового черновика."""
-    ids = [c["id"] for m in history if isinstance(m, AIMessage) for c in m.tool_calls]
-    if leaked := internal_names(_user_texts(result), rules, documents, ids):
+    guard = ProseGuard(rules, documents, call_ids(history))
+    leaked = guard.problems(_user_texts(result))
+    if isinstance(result, AskUser) and result.draft:
+        leaked += internal_identifiers(
+            [result.draft, clean(result.draft)], rules, documents, call_ids(history)
+        )
+    if leaked:
         return [
             "в тексте для пользователя служебные имена: " + ", ".join(leaked) + ". Пиши без "
             "них: правило — по сути, значение — по разделу документа и названию по-русски"
         ], {}
     if isinstance(result, AskUser):
+        if not clean(result.question):
+            return ["Задай непустой вопрос."], {}
         return [], {}
     if not isinstance(result, ProposeChange) and draft is None:
         return [
@@ -426,6 +437,7 @@ async def _prepare(
     paths = user_paths(edits, answer_ids, history)
     targets = list(dict.fromkeys([*state["target_ids"], *result.finding_ids]))
     skipped = result.skipped_finding_ids
+    await emit_stage("generate", label="Проверяю предложенные правки…")
     review = await review_draft(
         deps,
         session_id,
@@ -468,6 +480,7 @@ async def _drop(
         return ["убраны все правки — это отказ от черновика: reject_draft"], {}
     kept = {e.path for e in edits}
     paths = [p for p in draft.user_paths if p in kept]
+    await emit_stage("generate", label="Проверяю предложенные правки…")
     review = await review_draft(
         deps,
         session_id,
@@ -596,7 +609,7 @@ async def _outcome(
     if turn.ask is not None:
         pending = question(
             "missing_data",
-            turn.ask.text(),
+            await ready("missing_data", turn.ask.text()),
             "generate",
             options=turn.ask.choices(),
             call_id=turn.call_id,

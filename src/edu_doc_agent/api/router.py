@@ -10,13 +10,16 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, status
+from fastapi.responses import StreamingResponse
+from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from edu_doc_agent.api.dependencies import (
     get_arq_pool,
     get_document_dao,
     get_message_dao,
+    get_pubsub_redis,
     get_session_run_dao,
 )
 from edu_doc_agent.api.schemas import (
@@ -36,6 +39,7 @@ from edu_doc_agent.api.schemas import (
     SessionSummaryResponse,
     UpdateSessionRequest,
 )
+from edu_doc_agent.api.sse import RunStreamResponse, open_run_stream, stream_run_events
 from edu_doc_agent.api.validation import validate_session_id
 from edu_doc_agent.dao import (
     ActiveRunConflictError,
@@ -57,6 +61,7 @@ from edu_doc_agent.dao.chat_state import (
     SubmissionNotFoundError,
 )
 from edu_doc_agent.job_ids import process_session_job_id
+from edu_doc_agent.worker.events import publish_committed_runs, publish_terminal_event
 
 logger = logging.getLogger(__name__)
 
@@ -212,13 +217,15 @@ async def _compensate_failed_enqueue(
     dao: SessionRunDAO,
     session_id: str,
     run_id: UUID,
+    redis: Redis,
 ) -> None:
     """Переводит Run в 'failed' после неподтверждённой постановки в Redis, если он ещё 'queued'."""
     try:
-        await dao.mark_failed_if_queued(
+        if await dao.mark_failed_if_queued(
             run_id,
             error_message="Не удалось поставить задачу в очередь. Повторите попытку позже.",
-        )
+        ):
+            await publish_committed_runs(redis, dao, [run_id], step=(0, 0))
     except Exception:
         logger.exception(
             "Failed to compensate queued run after enqueue error. session_id=%s, run_id=%s",
@@ -235,15 +242,19 @@ async def _compensate_failed_resume(
     expected_resume_seq: int,
     expected_reconcile_attempts: int,
     pending_question: dict[str, Any],
+    redis: Redis,
 ) -> None:
     """Возвращает Run в 'waiting_for_input' после сбоя постановки resume-job в Redis."""
     try:
-        await dao.compensate_failed_resume(
+        if await dao.compensate_failed_resume(
             run_id,
             expected_resume_seq=expected_resume_seq,
             expected_reconcile_attempts=expected_reconcile_attempts,
             pending_question=pending_question,
-        )
+        ):
+            await publish_committed_runs(
+                redis, dao, [run_id], step=(expected_resume_seq, expected_reconcile_attempts)
+            )
     except Exception:
         logger.exception(
             "Failed to compensate resumed run after enqueue error. session_id=%s, run_id=%s",
@@ -316,11 +327,11 @@ async def process_session(
         )
 
     except asyncio.CancelledError:
-        await asyncio.shield(_compensate_failed_enqueue(dao, session_id, run_id))
+        await asyncio.shield(_compensate_failed_enqueue(dao, session_id, run_id, redis_pool))
         raise
 
     except TimeoutError as e:
-        await _compensate_failed_enqueue(dao, session_id, run_id)
+        await _compensate_failed_enqueue(dao, session_id, run_id, redis_pool)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Очередь задач временно недоступна. Повторите попытку позже.",
@@ -328,7 +339,7 @@ async def process_session(
 
     except RedisError as e:
         logger.error("Redis connection error for session %s: %s", session_id, e)
-        await _compensate_failed_enqueue(dao, session_id, run_id)
+        await _compensate_failed_enqueue(dao, session_id, run_id, redis_pool)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Сервис очередей недоступен. Повторите попытку позже.",
@@ -336,7 +347,7 @@ async def process_session(
 
     except Exception as e:
         logger.error("Failed to enqueue job for session %s: %s", session_id, e)
-        await _compensate_failed_enqueue(dao, session_id, run_id)
+        await _compensate_failed_enqueue(dao, session_id, run_id, redis_pool)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Внутренняя ошибка при постановке задачи в очередь.",
@@ -345,7 +356,7 @@ async def process_session(
     if job is None:
         # ARQ возвращает None и при WatchError после обрыва соединения.
         # Подтверждения нет; переводим только ещё не взятый воркером run ('queued') в 'failed'.
-        await _compensate_failed_enqueue(dao, session_id, run_id)
+        await _compensate_failed_enqueue(dao, session_id, run_id, redis_pool)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Постановка задания не подтверждена. Результат записи неизвестен.",
@@ -391,6 +402,42 @@ async def get_run_status(
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
     return _build_run_status_response(run, reply=reply, output_docs=output_docs)
+
+
+@router.get(
+    "/{session_id}/runs/{run_id}/events",
+    status_code=status.HTTP_200_OK,
+    response_class=StreamingResponse,
+)
+async def stream_run_progress(
+    request: Request,
+    session_id: Annotated[str, Path(..., description="ID сессии пользователя")],
+    run_id: Annotated[UUID, Path(..., description="ID запуска (run_id)")],
+    dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
+    message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
+) -> StreamingResponse:
+    """
+    SSE-поток прогресса выполнения и генерации итогового ответа запуска.
+    Сначала подписывается на Redis-канал и читает буфер, затем проверяет статус в PostgreSQL.
+    """
+    validate_session_id(session_id)
+
+    stream = await open_run_stream(pubsub_redis, run_id)
+    try:
+        run = await dao.get_run(session_id=session_id, run_id=run_id)
+    except BaseException:
+        await stream.aclose()
+        raise
+
+    if run is None:
+        await stream.aclose()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Запуск не найден в рамках указанной сессии.",
+        )
+
+    return RunStreamResponse(stream, stream_run_events(request, run, stream, dao, message_dao))
 
 
 @router.post(
@@ -477,6 +524,7 @@ async def reply_to_run(
             expected_resume_seq=run.resume_seq,
             expected_reconcile_attempts=run.reconcile_attempts,
             pending_question=resumed.previous_pending_question,
+            redis=redis_pool,
         )
 
     try:
@@ -538,6 +586,7 @@ async def cancel_run(
     dao: Annotated[SessionRunDAO, Depends(get_session_run_dao)],
     message_dao: Annotated[MessageDAO, Depends(get_message_dao)],
     document_dao: Annotated[DocumentDAO, Depends(get_document_dao)],
+    pubsub_redis: Annotated[Redis | None, Depends(get_pubsub_redis)],
 ) -> RunStatusResponse:
     """Запрашивает отмену running или сразу отменяет queued / waiting_for_input."""
     validate_session_id(session_id)
@@ -552,6 +601,9 @@ async def cancel_run(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Запуск не найден в рамках указанной сессии.",
         )
+
+    if run.status == "cancelled":
+        await publish_terminal_event(pubsub_redis, run)
 
     output_docs = await document_dao.list_by_run(session_id=session_id, run_id=run_id)
     reply = None

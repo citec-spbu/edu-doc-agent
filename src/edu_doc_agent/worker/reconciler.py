@@ -11,6 +11,7 @@ from redis.exceptions import RedisError
 from edu_doc_agent.dao import ReconciledRun, SessionRunDAO
 from edu_doc_agent.dao.storage import LocalFileStorage
 from edu_doc_agent.job_ids import process_session_job_id
+from edu_doc_agent.worker.events import publish_committed_runs
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ class RunReconciler:
             limit=self._batch_limit,
             storage=self._workspace_storage,
         )
+        await publish_committed_runs(self._redis, self._dao, cancelled_ids)
         try:
             async with asyncio.timeout(REDIS_OP_TIMEOUT_SECONDS):
                 await self._redis.ping()
@@ -80,6 +82,7 @@ class RunReconciler:
             max_reconcile_attempts=self._max_reconcile_attempts,
             limit=self._batch_limit,
         )
+        await publish_committed_runs(self._redis, self._dao, failed_ids)
         for run_id in failed_ids:
             logger.error(
                 "Run переведён в 'failed' (превышен лимит восстановлений %d): run_id=%s",
@@ -155,6 +158,7 @@ class RunReconciler:
                     expected_last_checked_at=candidate.last_checked_at,
                 ):
                     failed_ids.append(candidate.run_id)
+                    await publish_committed_runs(self._redis, self._dao, [candidate.run_id])
                     logger.error(
                         "Потерянный queued run переведён в 'failed' (лимит %d): run_id=%s",
                         self._max_reconcile_attempts,

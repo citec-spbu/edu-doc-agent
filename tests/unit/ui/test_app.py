@@ -5,6 +5,7 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import unquote
@@ -19,11 +20,13 @@ from streamlit.runtime.media_file_manager import MediaFileManager
 from streamlit.runtime.memory_media_file_storage import MemoryMediaFileStorage
 from streamlit.runtime.scriptrunner_utils.script_requests import ScriptRequests
 from streamlit.runtime.scriptrunner_utils.script_run_context import ThreadState, get_script_run_ctx
+from streamlit.runtime.state.safe_session_state import SafeSessionState
 from streamlit.testing.v1 import AppTest
 from streamlit.testing.v1 import app_test as streamlit_app_test
 from streamlit.testing.v1.local_script_runner import LocalScriptRunner
 from streamlit.web.server.starlette.starlette_routes import create_media_routes
 
+from edu_doc_agent.events import make_stage_event, make_terminal_event
 from ui.models import Message, Run
 
 from .test_api_client import DOC, MESSAGE, QUESTION, RUN, SNAPSHOT
@@ -68,11 +71,11 @@ def refresh_workspace(app, monkeypatch):
     assert triggered
 
 
-def refresh_workspace_fragment(app, monkeypatch):
-    """Run the registered workspace fragment with a fragment-scoped rerun request."""
+def refresh_fragment(app, monkeypatch, target):
+    """Run a registered fragment with a fragment-scoped rerun request."""
     original_init = LocalScriptRunner.__init__
     original_request = LocalScriptRunner.request_rerun
-    fragment_ids = app._fragment_storage.resolve_target("synchronize_workspace")
+    fragment_ids = app._fragment_storage.resolve_target(target)
     stored_fragment = app._fragment_storage.lookup(fragment_ids[0])
     fragment_function = inspect.getclosurevars(stored_fragment).nonlocals["non_optional_func"]
     mount_component = fragment_function.__globals__["WORKSPACE_REFRESH"]
@@ -109,7 +112,42 @@ def refresh_workspace_fragment(app, monkeypatch):
         patch.setattr(LocalScriptRunner, "__init__", initialize)
         patch.setattr(LocalScriptRunner, "request_rerun", request_rerun)
         app.run()
-    assert triggered and scoped
+    assert scoped
+    assert triggered == (target == "synchronize_workspace")
+
+
+def refresh_workspace_fragment(app, monkeypatch):
+    refresh_fragment(app, monkeypatch, "synchronize_workspace")
+
+
+@pytest.fixture(autouse=True)
+def unavailable_stream(monkeypatch, streamlit_import_path):
+    """Exercise normal polling when the API has no events endpoint."""
+    import api_client
+
+    async def missing(self, session_id, run_id):
+        raise api_client.APIError("stream unavailable", 404)
+        yield
+
+    monkeypatch.setattr(api_client.APIClient, "run_events", missing)
+
+
+@pytest.fixture
+def readers(monkeypatch, streamlit_import_path):
+    """AppTest controls progress independently of the synchronous HTTP fixture."""
+    import progress
+
+    created = []
+
+    def subscribe(api, key, version):
+        reader = Mock(key=key, version=version, closed=False)
+        reader.close.side_effect = lambda: setattr(reader, "closed", True)
+        reader.poll.return_value = None, False
+        created.append(reader)
+        return reader
+
+    monkeypatch.setattr(progress, "Subscription", subscribe)
+    return created
 
 
 @pytest.fixture
@@ -1816,7 +1854,7 @@ def test_zip_chat_upload_reopens_with_skipped_files_and_never_reposts(http):
     assert not any(request.url.path.endswith("/process") for request in requests)
 
 
-def test_cancel_pending_is_shown_until_terminal_poll(http, monkeypatch):
+def test_cancel_pending_is_shown_until_terminal_poll(http, monkeypatch, readers):
     handler, _ = http
     pending = {
         **RUN,
@@ -1836,10 +1874,17 @@ def test_cancel_pending_is_shown_until_terminal_poll(http, monkeypatch):
     project.run = Run(**{**RUN, "session_id": sid, "status": "running"})
     project.run_id = "run-1"
     app.run()
+    readers[0].poll.return_value = make_stage_event("check_llm", current=1, total=2), False
     app.button(key="cancel_run-1").click().run()
     assert not app.exception
+    assert not app.get("progress")
     assert any(item.value == "Отменяем…" for item in app.caption)
     assert not any(item.key == "cancel_run-1" for item in app.button)
+
+    readers[0].poll.return_value = make_stage_event("report", current=24, total=24), False
+    refresh_fragment(app, monkeypatch, "run_progress")
+    assert not app.get("progress")
+    assert any(item.value == "Отменяем…" for item in app.caption)
 
     handler.snapshot = {"last_run": {**RUN, "status": "cancelled"}}
     refresh_workspace(app, monkeypatch)
@@ -2399,3 +2444,237 @@ def test_open_versions_from_panel(http):
     assert [s.value for s in app.selectbox] == ["doc-1", "doc-2"]
     assert any("before" in item.proto.body for item in app.get("html"))
     assert all(request.method == "GET" for request in requests)
+
+
+def test_progress_fragment_tracks_stage_without_workspace_requests(http, readers, monkeypatch):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {"active_run": RUN, "messages": [MESSAGE]}
+    app = app_with_project()
+    (reader,) = readers
+    reader.poll.return_value = make_stage_event("queued"), False
+    app.run()
+    assert any(item.value == "В очереди…" for item in app.caption)
+
+    handler.snapshot["active_run"] = {**RUN, "status": "running"}
+    refresh_workspace_fragment(app, monkeypatch)
+    handler.session_requests.clear()
+    for current in (0, 7):
+        stage = make_stage_event("check_llm", current=current, total=24)
+        reader.poll.return_value = stage, False
+        refresh_fragment(app, monkeypatch, "run_progress")
+        assert not app.exception
+        assert [item.value for item in app.caption] == [stage.label]
+        assert app.get("progress")[0].proto.value == int(100 * current / 24)
+
+    reader.poll.return_value = make_stage_event("review"), False
+    refresh_fragment(app, monkeypatch, "run_progress")
+    assert not app.get("progress")
+    assert app.caption[0].value == "Перепроверяю найденные нарушения…"
+    assert not handler.session_requests and not requests
+    assert readers == [reader]
+    app.run()
+    assert [message.content for message in app.session_state["projects"]["session"].messages] == [
+        MESSAGE["content"]
+    ]
+    assert app.button(key="cancel_run-1")
+
+
+def test_progress_project_switch_replacement_and_browser_isolation(http, readers, monkeypatch):
+    handler, _ = http
+    handler.sessions.update(session={"session_id": "session"}, other={"session_id": "other"})
+    handler.snapshot = {"active_run": {**RUN, "status": "running"}}
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "session"
+    app.run()
+    first = readers[0]
+    other_browser = AppTest.from_file(APP_FILE)
+    other_browser.query_params["session_id"] = "session"
+    other_browser.run()
+    assert readers[1] is not first and readers[1].key == first.key
+    first.poll.return_value = make_stage_event("report"), False
+    app.button(key="select_other").click().run()
+    first.close.assert_called_once()
+    assert readers[-1].key == ("other", "run-1")
+    assert not any(item.value == "Формирую итоговый протокол…" for item in app.caption)
+    app.button(key="select_session").click().run()
+    readers[2].close.assert_called_once()
+    assert readers[3].key == first.key
+    handler.snapshot["active_run"] = {**RUN, "run_id": "next"}
+    refresh_workspace_fragment(app, monkeypatch)
+    readers[3].close.assert_called_once()
+    assert readers[4].key == ("session", "next")
+    readers[1].close.assert_not_called()
+
+
+def test_progress_waiting_loads_question_then_resubscribes_on_reply(http, readers, monkeypatch):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {"active_run": {**RUN, "status": "running"}}
+    app = app_with_project()
+    first = readers[0]
+    handler.snapshot = SNAPSHOT
+    first.poll.return_value = None, True
+    refresh_fragment(app, monkeypatch, "run_progress")
+    first.close.assert_called_once()
+    assert app.session_state["run_progress"] is None
+    handler.snapshot = {"active_run": RUN}
+    handler.return_value = httpx.Response(202, json=RUN)
+    app.button(key="option_q-1_0").click().run()
+    assert not app.exception
+    assert requests[-1].url.path.endswith("/reply")
+    assert len(readers) == 2 and readers[1].key == first.key
+    assert any(item.value == "В очереди…" for item in app.caption)
+
+
+def test_progress_question_already_answered_in_another_tab(http, readers, monkeypatch):
+    handler, _ = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {"active_run": {**RUN, "status": "running"}}
+    app = app_with_project()
+    readers[0].poll.return_value = None, True
+    handler.snapshot = {"active_run": RUN}
+    refresh_fragment(app, monkeypatch, "run_progress")
+    assert not app.exception
+    assert len(readers) == 2 and readers[1].key == readers[0].key
+    assert app.session_state["run_progress"] is readers[1]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_progress_terminal_uses_saved_conversation(http, readers, monkeypatch, status):
+    handler, _ = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {"active_run": {**RUN, "status": "running"}}
+    app = app_with_project()
+    handler.session_requests.clear()
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": None,
+        "last_run": {**RUN, "status": status, "error_message": "Ошибка проверки"},
+        "documents": [{**DOC, "run_id": RUN["run_id"], "kind": "check_protocol"}],
+    }
+    readers[0].poll.return_value = None, True
+    refresh_fragment(app, monkeypatch, "run_progress")
+    assert not app.exception
+    assert len(handler.session_requests) == 1
+    readers[0].close.assert_called_once()
+    assert app.session_state["run_progress"] is None
+    assert app.chat_message[-1].markdown[0].value == SNAPSHOT["messages"][-1]["content"]
+    assert app.get("download_button")[0].proto.label == f"Протокол: {DOC['filename']}"
+    if status == "failed":
+        assert app.error[0].value == "Ошибка проверки"
+    elif status == "cancelled":
+        assert any(item.value == "Запрос остановлен." for item in app.caption)
+
+
+@pytest.fixture
+def controlled_stream(monkeypatch, unavailable_stream):
+    """Drive the real Subscription from a synthetic, cancellable event source."""
+    import api_client
+
+    connections = []
+    started = Event()
+    resumed = Event()
+    finish = asyncio.Event()
+
+    async def events(self, session_id, run_id):
+        connections.append(asyncio.get_running_loop())
+        if len(connections) == 1:
+            yield make_stage_event("ingest")
+            started.set()
+            await finish.wait()
+            yield make_terminal_event("waiting_for_input")
+        else:
+            yield make_stage_event("report")
+            resumed.set()
+            await asyncio.Event().wait()
+
+    def end_first(reader):
+        connections[0].call_soon_threadsafe(finish.set)
+        reader._thread.join(3)
+        assert not reader._thread.is_alive()
+
+    monkeypatch.setattr(api_client.APIClient, "run_events", events)
+    return SimpleNamespace(
+        connections=connections, started=started, resumed=resumed, end_first=end_first
+    )
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_rerun_interrupting_progress_storage_starts_one_reader(
+    http, controlled_stream, monkeypatch, stored
+):
+    handler, _ = http
+    handler.sessions["session"] = {"session_id": "session"}
+    handler.snapshot = {"active_run": RUN}
+    original = SafeSessionState.__setitem__
+    interrupted = []
+
+    def interrupt(state, key, value):
+        if key == "run_progress" and value is not None and not interrupted:
+            interrupted.append(value)
+            if stored:
+                original(state, key, value)
+            assert value._thread.ident is None
+            st.rerun()
+        original(state, key, value)
+
+    monkeypatch.setattr(SafeSessionState, "__setitem__", interrupt)
+    app = app_with_project()
+    assert not app.exception
+    reader = app.session_state["run_progress"]
+    try:
+        assert controlled_stream.started.wait(3)
+        assert (reader is interrupted[0]) == stored
+        app.run()
+        assert not app.exception
+        assert app.session_state["run_progress"] is reader
+        assert len(controlled_stream.connections) == 1
+    finally:
+        reader.close()
+        reader._thread.join(3)
+    assert not reader._thread.is_alive()
+
+
+@pytest.mark.parametrize("snapshot", ["already_resumed", "stale", "failed"])
+def test_same_run_resume_after_reader_exit(http, controlled_stream, monkeypatch, snapshot):
+    handler, _ = http
+    handler.sessions["session"] = {"session_id": "session"}
+    initial = {**RUN, "status": "running", "updated_at": "2026-12-01T10:00:00Z"}
+    resumed = {**initial, "updated_at": "2026-12-01T10:01:00Z"}
+    handler.snapshot = {"active_run": initial}
+    app = app_with_project()
+    first = app.session_state["run_progress"]
+    try:
+        assert controlled_stream.started.wait(3)
+        controlled_stream.end_first(first)
+        if snapshot == "already_resumed":
+            # Workspace applies the new run before the progress fragment consumes the terminal.
+            handler.snapshot = {"active_run": resumed}
+            refresh_workspace_fragment(app, monkeypatch)
+        else:
+            if snapshot == "failed":
+                handler.session_error["GET", f"{SESSIONS}/session"] = httpx.Response(503)
+            refresh_fragment(app, monkeypatch, "run_progress")
+            assert not app.exception and first.closed
+            assert app.session_state["run_progress"] is None
+            app.run()
+            refresh_workspace_fragment(app, monkeypatch)
+            assert not app.exception and len(controlled_stream.connections) == 1
+            handler.session_error.clear()
+            handler.snapshot = {"active_run": resumed}
+            refresh_workspace_fragment(app, monkeypatch)
+
+        assert not app.exception and first.closed
+        second = app.session_state["run_progress"]
+        assert second is not first and second.key == first.key
+        assert controlled_stream.resumed.wait(3)
+        refresh_fragment(app, monkeypatch, "run_progress")
+        assert app.caption[0].value == make_stage_event("report").label
+        assert len(controlled_stream.connections) == 2
+    finally:
+        reader = app.session_state["run_progress"]
+        if reader is not None:
+            reader.close()
+            reader._thread.join(3)
+            assert not reader._thread.is_alive()

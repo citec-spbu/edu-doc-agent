@@ -490,6 +490,36 @@ def _model_fields(model: type[BaseModel], seen: set[type]) -> set[str]:
 _STATUS_NAMES = {"violation", "not_checked", "passed", "fixable", "needs_human", "answer_id"}
 
 
+def internal_name_set(
+    rules: list[Rule], documents: list[StoredDocument], ids: Sequence[str] = ()
+) -> set[str]:
+    seen: set[type] = set()
+    names = {r.id for r in rules} | {d.document_id for d in documents} | set(ids) | _STATUS_NAMES
+    for d in documents:
+        names |= _model_fields(type(d.data), seen)
+    return names
+
+
+def _contains_name(text: str, name: str) -> bool:
+    return bool(name) and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text) is not None
+
+
+def internal_identifiers(
+    texts: list[str],
+    rules: list[Rule],
+    documents: list[StoredDocument],
+    ids: Sequence[str] = (),
+) -> list[str]:
+    """ID документов, правил и различимые ID вызовов в текстах для пользователя.
+
+    Поля данных и служебные слова не проверяются: в тексте документа это обычные слова.
+    Числовые ID вызовов неотличимы от дат, объёмов и номеров разделов."""
+    names = {r.id for r in rules} | {d.document_id for d in documents}
+    names |= {i for i in ids if i and not i.isdecimal()}
+    text = "\n".join(texts)
+    return sorted(n for n in names if _contains_name(text, n))
+
+
 def internal_names(
     texts: list[str],
     rules: list[Rule],
@@ -498,9 +528,6 @@ def internal_names(
 ) -> list[str]:
     """Служебные имена в текстах для пользователя: ID правил, документов и вызовов (`ids`),
     поля данных, служебные слова итогов проверки."""
-    seen: set[type] = set()
-    names = {r.id for r in rules} | {d.document_id for d in documents} | set(ids) | _STATUS_NAMES
-    for d in documents:
-        names |= _model_fields(type(d.data), seen)
+    names = internal_name_set(rules, documents, ids)
     text = "\n".join(texts)
-    return sorted(n for n in names if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text))
+    return sorted(n for n in names if _contains_name(text, n))

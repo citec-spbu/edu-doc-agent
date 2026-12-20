@@ -1,5 +1,6 @@
 """Exercise the UI client against actual FastAPI routes with existing DAO doubles."""
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -174,3 +175,26 @@ show_versions(APIClient("http://testserver"), "{sid}", "{ids[1]}")
     second.registration_derived_from = None
     viewer.run()
     assert "нет предыдущих" in viewer.info[0].value
+
+
+def test_ui_stream_consumer_reads_real_fastapi_sse_route(dao, monkeypatch):
+    async def scenario():
+        run = await dao.create_queued_run("synthetic-sse")
+        await dao.claim_run_for_execution(run.id)
+        await dao.mark_run_failed(run.id, error_message="Синтетическая ошибка")
+        original = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: original(transport=httpx.ASGITransport(app=app), **kwargs),
+        )
+        api = APIClient("http://testserver")
+        events = [event async for event in api.run_events("synthetic-sse", str(run.id))]
+        with pytest.raises(APIError) as error:
+            [event async for event in api.run_events("other", str(run.id))]
+        return events, error.value
+
+    events, error = asyncio.run(scenario())
+    assert len(events) == 1 and events[0].type == "failed"
+    assert events[0].error_message == "Синтетическая ошибка"
+    assert error.status == 404

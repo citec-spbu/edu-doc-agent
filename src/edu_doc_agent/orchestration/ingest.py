@@ -41,6 +41,19 @@ class UnknownDocumentError(ValueError):
     """Тип документа не удалось определить или он не поддерживается."""
 
 
+def ingest_error(filename: str, error: Exception) -> str:
+    """В протоколе показываем лишь известные причины, без путей и ошибок библиотек."""
+    reasons = (
+        "нет хранилища файлов",
+        "файл повреждён или не читается",
+        "из XLSX поддерживаются матрица компетенций и учебный план",
+        "не удалось определить тип документа по титулу",
+    )
+    if str(error) in {f"{filename}: {reason}" for reason in reasons}:
+        return str(error)
+    return f"{filename}: не удалось прочитать файл"
+
+
 class DocumentIngestor(Protocol):
     async def ingest(self, session_id: str, file: InputFile) -> StoredDocument: ...
 

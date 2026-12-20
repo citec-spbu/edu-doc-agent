@@ -28,6 +28,7 @@ async def process_session_task(
         heartbeat_interval=ctx.get("heartbeat_interval", 30.0),
         lease_timeout=ctx.get("stale_running_seconds", 120.0),
         workspace_storage=ctx.get("graph_workspace_storage"),
+        redis=ctx.get("redis"),
     )
     logic = GraphSessionAdapter(
         graph=ctx["graph"],
@@ -35,6 +36,7 @@ async def process_session_task(
         document_dao=ctx["document_dao"],
         message_dao=ctx["message_dao"],
         storage=ctx["storage"],
+        redis=ctx.get("redis"),
     )
     return await runner.execute(
         session_id=session_id,

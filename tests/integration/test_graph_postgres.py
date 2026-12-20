@@ -54,11 +54,23 @@ def test_paused_run_resumes_from_postgres(database: Database, tmp_path: Path) ->
         return GraphDeps(models=models, store=store, ingestor=ingestor, rules_dir=RULES_DIR)
 
     async def scenario():
+        events = []
+
+        async def collect(event):
+            events.append(event)
+
         async with connection_pool(conn) as pool:
             async with postgres_graph(pool, deps=deps) as graph:
                 paused = await run_turn(graph, "s1", "r1", "проверь", files=inputs("a.md"))
             # новый граф на том же пуле — как другой процесс воркера после паузы
             async with postgres_graph(pool, deps=deps) as graph:
+                replay = await run_turn(graph, "s1", "r1", "проверь", on_event=collect)
+                assert replay == paused and replay.question
+                start, block = events
+                assert start.type == "message_start" and start.kind == "clarification"
+                assert block.type == "token" and block.message_id == start.message_id
+                assert block.delta == replay.question["question"]
+                assert len(models.calls("orchestrator")) == 1
                 done = await run_turn(graph, "s1", "r1", "Все", resume_seq=1)
         return paused, done
 

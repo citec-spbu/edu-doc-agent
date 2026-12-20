@@ -720,6 +720,87 @@ def test_draft_text_is_accepted_by_the_code_button() -> None:
     assert confirm.interrupts[0].value["type"] == "confirmation"
 
 
+@pytest.mark.parametrize(
+    ("leak", "call_id"),
+    [
+        ("doc:a.md", None),
+        ("cross-check-rpd-credits-vs-workload-table", None),
+        ("call_7", "call_7"),
+    ],
+)
+def test_ask_user_draft_rejects_internal_identifiers(leak: str, call_id: str | None) -> None:
+    rejected = ask("Предлагаю следующую цель. Подходит ли она?", draft=f"Цель для {leak}")
+    if call_id is not None:
+        rejected.tool_calls[0]["id"] = call_id
+    accepted = ask("Предлагаю следующую цель. Подходит ли она?", draft="Цель — изучить физику.")
+    models = Models(
+        orchestrator=[decision(kind="change", scope={"change_goal": "заменить цели физики"})],
+        generator=[rejected, accepted],
+    )
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", goals="Борщ."))})
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
+
+    paused, _ = run(graph, make_input("r2", "предложи цели физики"))
+
+    feedback = models.calls("generator")[1][-1]
+    assert isinstance(feedback, ToolMessage)
+    assert "Вопрос не задан" in feedback.content
+    assert f"служебные имена: {leak}" in feedback.content
+    pending = paused.interrupts[0].value
+    assert paused.values["pending"]["draft"] == "Цель — изучить физику."
+    assert leak not in pending["question"]
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        (
+            "Цель — сформировать умение применять методы анализа (credits, goals, title, code "
+            "— термины предметной области)."
+        ),
+        (
+            "Цель — изучить требования ФГОС ВО 02.03.02 (приказ № 808 от 23.08.2017, п. 2.1) "
+            "и УК-1: не менее 6 з.е., 30 часов, 01.09.2026."
+        ),
+        "Цель — научить вычислять f(x) = x^2 + 2x + 1, a/b и предел x_1 → 0.",
+    ],
+)
+def test_ask_user_draft_allows_legitimate_prose(draft: str) -> None:
+    asking = ask("Предлагаю следующую цель. Подходит ли она?", options=["Изменить"], draft=draft)
+    models = Models(
+        orchestrator=[decision(kind="change", scope={"change_goal": "заменить цели физики"})],
+        generator=[asking],
+    )
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", goals="Борщ."))})
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
+
+    paused, _ = run(graph, make_input("r2", "предложи цели физики"))
+
+    pending = paused.interrupts[0].value
+    assert pending["question"] == f"Предлагаю следующую цель. Подходит ли она?\n\n«{draft}»"
+    assert paused.values["pending"]["draft"] == draft
+    assert pending["options"] == ["Принять текст", "Изменить"]
+
+
+@pytest.mark.parametrize("call_id", ["2", "2026"])
+def test_ask_user_draft_ignores_numeric_tool_call_id(call_id: str) -> None:
+    draft = "Цель — изучить раздел 2, 2026 год, 2 з.е. и п. 2.1."
+    asking = ask("Предлагаю следующую цель. Подходит ли она?", draft=draft)
+    asking.tool_calls[0]["id"] = call_id
+    models = Models(
+        orchestrator=[decision(kind="change", scope={"change_goal": "заменить цели физики"})],
+        generator=[asking],
+    )
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd(title="Физика", goals="Борщ."))})
+    run(graph, make_input("r1", "проверь", action="check", files=inputs("a.md")))
+
+    paused, _ = run(graph, make_input("r2", "предложи цели физики"))
+
+    pending = paused.interrupts[0].value
+    assert paused.values["pending"]["draft"] == draft
+    assert pending["options"] == ["Принять текст"]
+
+
 def test_plan_is_not_changed_without_user() -> None:
     from graph_helpers import entry, plan
 

@@ -45,6 +45,7 @@ class InMemorySessionRunDAO:
             pending_question=None,
             error_message=None,
             resume_seq=0,
+            stream_attempt=0,
             reconcile_attempts=0,
             reconcile_pending=False,
             last_queue_check_at=None,
@@ -129,6 +130,7 @@ class InMemorySessionRunDAO:
             expected_resume_seq=expected_resume_seq,
         ):
             return None
+        self.runs[run_id].stream_attempt += 1
         self.runs[run_id].reconcile_pending = False
         return self.runs[run_id].reconcile_attempts
 
@@ -233,6 +235,13 @@ class InMemorySessionRunDAO:
             expected_reconcile_attempts=expected_reconcile_attempts,
             expected_resume_seq=expected_resume_seq,
         )
+
+    async def get_terminal_runs(self, run_ids: Sequence[UUID]) -> list[Run]:
+        return [
+            self.runs[run_id]
+            for run_id in run_ids
+            if self.runs[run_id].status not in ("queued", "running")
+        ]
 
     async def get_run(self, session_id: str, run_id: UUID) -> Run | None:
         run = self.runs.get(run_id)

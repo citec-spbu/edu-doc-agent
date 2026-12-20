@@ -63,6 +63,7 @@ class CompletedOutcome:
     files: tuple[OutputFileSpec, ...] = field(default_factory=tuple)
     kind: Literal["completed"] = "completed"
     graph_thread_id: str | None = None
+    stream_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class WaitingForInputOutcome:
     files: tuple[OutputFileSpec, ...] = field(default_factory=tuple)
     kind: Literal["waiting_for_input"] = "waiting_for_input"
     graph_thread_id: str | None = None
+    stream_message_id: str | None = None
 
 
 RunOutcome = CompletedOutcome | WaitingForInputOutcome
