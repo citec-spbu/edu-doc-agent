@@ -182,6 +182,7 @@ class GraphSessionAdapter:
                 question=q["question"].replace("\x00", ""),
                 options=tuple(q.get("options") or ()),
                 change_id=q.get("change_id"),
+                edits=tuple(edit.replace("\x00", "") for edit in q.get("edits", ())),
             )
             return replace(
                 waiting_for_input(pending, file_specs),

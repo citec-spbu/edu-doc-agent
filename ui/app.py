@@ -1433,12 +1433,41 @@ def render_empty_state() -> None:
 
 
 def render_question(question: Question) -> None:
-    st.markdown(question.question)
-    if question.options:
+    edits = question.edits or []
+    can_select = question.type == "confirmation" and len(edits) > 1
+    selected: list[str] = []
+    if can_select:
+        explanation, separator, _ = question.question.partition("\n\nПредлагаемое изменение:\n")
+        if separator:
+            st.markdown(explanation)
+        with st.expander("Полный черновик правок"):
+            st.markdown(question.question)
+        st.markdown("Отметьте правки, которые нужно применить.")
+        for number, edit in enumerate(edits, start=1):
+            if st.checkbox(f"{number}\\. {edit}", key=f"edit_{question.question_id}_{number}"):
+                selected.append(str(number))
+        st.caption(f"Выбрано {len(selected)} из {len(edits)}")
+    else:
+        st.markdown(question.question)
+
+    if can_select or question.options:
         with st.container(horizontal=True, key=f"options_{question.question_id}", wrap=True):
+            if can_select and st.button(
+                "Применить выбранные",
+                key=f"apply_selected_{question.question_id}",
+                type="primary",
+                disabled=not selected,
+            ):
+                answer_question(project, api, f"Применить выбранные: {', '.join(selected)}")
+                st.rerun()
             for index, option in enumerate(question.options):
-                kind = "primary" if index == 0 and question.type == "confirmation" else "secondary"
-                if st.button(option, key=f"option_{question.question_id}_{index}", type=kind):
+                label = "Применить все" if can_select and option == "Применить" else option
+                kind = (
+                    "primary"
+                    if not can_select and index == 0 and question.type == "confirmation"
+                    else "secondary"
+                )
+                if st.button(label, key=f"option_{question.question_id}_{index}", type=kind):
                     answer_question(project, api, option)
                     st.rerun()
         st.caption("Или напишите свой ответ в поле ввода.")

@@ -39,6 +39,7 @@ class PendingQuestion:
     question: str
     options: tuple[str, ...] = ()
     change_id: str | None = None
+    edits: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.type not in _VALID_QUESTION_TYPES:
@@ -47,12 +48,15 @@ class PendingQuestion:
             raise ValueError("PendingQuestion.question must be a non-empty string without NUL")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "type": self.type,
             "question": self.question,
             "options": list(self.options),
             "change_id": self.change_id,
         }
+        if self.edits:
+            payload["edits"] = list(self.edits)
+        return payload
 
 
 @dataclass(frozen=True)
