@@ -27,8 +27,8 @@ from edu_doc_agent.orchestration.composition import (
     visible_text,
 )
 from edu_doc_agent.orchestration.deps import GraphDeps
-from edu_doc_agent.orchestration.draft import RESOLVES, internal_name_set
-from edu_doc_agent.orchestration.edits import edit_text
+from edu_doc_agent.orchestration.draft import REMAINS, RESOLVES, internal_name_set
+from edu_doc_agent.orchestration.edits import edit_groups, edit_text
 from edu_doc_agent.orchestration.output import save_output
 from edu_doc_agent.orchestration.program import load_program
 from edu_doc_agent.orchestration.state import CheckSummary, OutputFile
@@ -379,10 +379,17 @@ def change_report(change: Change, titles: dict[str, str], *, after_check: bool =
     """Изменение в отчёте. Снятые нарушения применённого изменения после проверки показывает
     отчёт проверки («Исправлено», `after_check`); без проверки — здесь."""
     lines = [f"Изменение: {_CHANGE_STATUS[change.status]}."]
-    for i, e in enumerate(change.edits, start=1):
-        lines.append(f"{i}. {edit_text(e, titles)}")
+    for n, group in enumerate(edit_groups(change.edits), start=1):  # номера как в черновике
+        head, *rest = (edit_text(change.edits[i], titles) for i in group)
+        lines.append(f"{n}. {head}")
+        lines += [f"   - {text}" for text in rest]
     if change.status == "applied":
-        lines += [f"- {c}" for c in change.consequences if not c.startswith(RESOLVES)]
+        # что осталось неисправленным, после проверки — в «Не исправлено» отчёта проверки
+        lines += [
+            f"- {c.replace(REMAINS, 'осталось замечание', 1)}"
+            for c in change.consequences
+            if not c.startswith(RESOLVES) and not (after_check and c.startswith(REMAINS))
+        ]
         lines += [
             f"- снято замечание {rule_name(f['rule_title'])} ({f.get('course') or 'программа'})"
             for f in change.resolved_findings

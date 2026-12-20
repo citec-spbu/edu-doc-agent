@@ -42,6 +42,7 @@ from edu_doc_agent.validation.units import plan_entries_for, units
 
 # поля, текст которых пишет автор документа
 RESOLVES = "будет снято замечание"  # последствие черновика: правило станет выполнено
+REMAINS = "останется замечание"  # последствие черновика без части правок
 _AUTHORED = re.compile(r"^(goals|mission|annotation|learning_outcomes(/\d+(/text)?)?)$")
 _CODE_PATH = re.compile(r"^competences/\d+/code$")
 # ссылки на компетенцию: код должен быть у одной из компетенций дисциплины или иметь опору

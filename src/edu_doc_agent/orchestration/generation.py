@@ -37,13 +37,19 @@ from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.composition import ProseGuard, call_ids
 from edu_doc_agent.orchestration.deps import GraphDeps
 from edu_doc_agent.orchestration.draft import (
+    REMAINS,
     internal_identifiers,
     normal_path,
     review_draft,
     unsupported_edits,
     user_paths,
 )
-from edu_doc_agent.orchestration.edits import get_value, path_parts, section_value
+from edu_doc_agent.orchestration.edits import (
+    edit_groups,
+    get_value,
+    renamed_code,
+    section_value,
+)
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.program import session_id_of
 from edu_doc_agent.orchestration.state import (
@@ -164,7 +170,9 @@ class DropEdits(BaseModel):
     """Убрать из черновика правки, которые пользователь просит не вносить; остальные правки
     остаются. Замечания, которые после этого не исправляются, остаются открытыми."""
 
-    numbers: list[int] = Field(min_length=1, description="номера правок в черновике, с 1")
+    numbers: list[int] = Field(
+        min_length=1, description="номера правок как в тексте черновика, с 1"
+    )
     reason: str = Field(description="почему, коротко, по-русски")
 
 
@@ -471,13 +479,74 @@ async def _drop(
     draft: Change,
     result: DropEdits,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Черновик без правок, которые пользователь просит не вносить."""
+    """Черновик без правок, которые пользователь просит не вносить; номера — как в тексте
+    черновика, по группам правок (`edit_groups`)."""
+    groups = edit_groups(draft.edits)
     numbers = set(result.numbers)
-    if not numbers <= set(range(1, len(draft.edits) + 1)):
-        return [f"в черновике правки с номерами 1–{len(draft.edits)}"], {}
-    edits = [e for i, e in enumerate(draft.edits, start=1) if i not in numbers]
-    if not edits:
+    if not numbers <= set(range(1, len(groups) + 1)):
+        return [f"в черновике правки с номерами 1–{len(groups)}"], {}
+    if len(numbers) == len(groups):
         return ["убраны все правки — это отказ от черновика: reject_draft"], {}
+    dropped = {i for n in numbers for i in groups[n - 1]}
+    reason = f"Без правок {', '.join(map(str, sorted(numbers)))}: {result.reason}"
+    return await drop_edits(deps, session_id, run_id, rules, documents, draft, dropped, reason)
+
+
+async def keep_groups(
+    deps: GraphDeps,
+    session_id: str,
+    run_id: str,
+    direction_code: str | None,
+    draft: Change,
+    keep: set[int],
+) -> tuple[Change | None, list[str]]:
+    """Выбор пользователя (галочки): новый черновик только с группами правок `keep` (номера
+    с 1, как в тексте черновика) вместо прежнего или проблемы, из-за которых выбранные правки
+    нельзя внести без остальных. Выбор обрабатывает код, без генератора."""
+    key = f"{draft.id}\0выбор\0{sorted(keep)}"
+    change_id = sha256(key.encode()).hexdigest()[:12]
+    # повтор шага после сбоя: черновик из этого выбора уже есть, возможно уже применён —
+    # повторная проверка по изменённым документам и перезапись сбросили бы его статус
+    if (made := await deps.stores.get_change(session_id, change_id)) is not None:
+        await _supersede(deps, draft)
+        return made, []
+    groups = edit_groups(draft.edits)
+    skipped = [n for n in range(1, len(groups) + 1) if n not in keep]
+    dropped = {i for n in skipped for i in groups[n - 1]}
+    documents = await deps.stores.list_documents(session_id)
+    rules = select_rules(deps.rules_dir, direction_code, empty_scope())
+    reason = f"Без правок {', '.join(map(str, skipped))}: выбор пользователя"
+    problems, fields = await drop_edits(
+        deps, session_id, run_id, rules, documents, draft, dropped, reason
+    )
+    if problems:
+        return None, problems
+    change = Change(
+        id=change_id,
+        session_id=session_id,
+        run_id=run_id,
+        goal=draft.goal,
+        **fields,
+    )
+    await deps.stores.save_change(change)
+    await _supersede(deps, draft)
+    return change, []
+
+
+async def drop_edits(
+    deps: GraphDeps,
+    session_id: str,
+    run_id: str,
+    rules: list[Rule],
+    documents: list[StoredDocument],
+    draft: Change,
+    dropped: set[int],
+    reason: str,
+) -> tuple[list[str], dict[str, Any]]:
+    """Поля нового черновика без правок `dropped` (номера с 0), перепроверенного правилами, или
+    проблемы, из-за которых оставшиеся правки нельзя внести отдельно. Замечания, которые
+    убранные правки исправляли, остаются открытыми."""
+    edits = [e for i, e in enumerate(draft.edits) if i not in dropped]
     kept = {e.path for e in edits}
     paths = [p for p in draft.user_paths if p in kept]
     await emit_stage("generate", label="Проверяю предложенные правки…")
@@ -495,14 +564,13 @@ async def _drop(
     if review.problems:
         return review.problems, {}
     left = await deps.stores.get_findings(session_id, review.remaining)
-    dropped = ", ".join(map(str, sorted(numbers)))
     return [], {
         "edits": edits,
-        "rationale": f"{draft.rationale.rstrip('. ')}. Без правок {dropped}: {result.reason}",
+        "rationale": f"{draft.rationale.rstrip('. ')}. {reason}",
         "finding_ids": [i for i in draft.finding_ids if i not in review.remaining],
         "skipped_finding_ids": [*draft.skipped_finding_ids, *review.remaining],
         "consequences": review.consequences
-        + [f"останется замечание «{f.rule_title}» ({f.course or 'программа'})" for f in left],
+        + [f"{REMAINS} «{f.rule_title}» ({f.course or 'программа'})" for f in left],
         "user_paths": paths,
         "verified_finding_ids": review.passed,
     }
@@ -544,22 +612,6 @@ def _change_edits(raw: list[Edit], documents: dict[str, StoredDocument]) -> list
     return edits + _code_references(edits, documents)
 
 
-def _renamed_code(edit: ChangeEdit) -> tuple[str, str] | None:
-    """Прежний и новый код компетенции, если правка меняет код элемента `competences`."""
-    parts = path_parts(edit.path)
-    if edit.op != "set" or len(parts) not in (2, 3) or parts[0] != "competences":
-        return None
-    if len(parts) == 3 and parts[2] != "code":
-        return None
-    old, new = edit.old, edit.new
-    if len(parts) == 2:
-        old = old.get("code") if isinstance(old, dict) else None
-        new = new.get("code") if isinstance(new, dict) else None
-    if isinstance(old, str) and isinstance(new, str) and old != new:
-        return old, new
-    return None
-
-
 def _code_references(
     edits: list[ChangeEdit], documents: dict[str, StoredDocument]
 ) -> list[ChangeEdit]:
@@ -569,7 +621,7 @@ def _code_references(
     edited = {(e.document_id, e.path) for e in edits}
     out: list[ChangeEdit] = []
     for edit in edits:
-        renamed = _renamed_code(edit)
+        renamed = renamed_code(edit)
         if renamed is None:
             continue
         old, new = renamed

@@ -42,6 +42,7 @@ class PendingQuestion(TypedDict):
     call_id: str | None  # вызов ask_user агента: ответ — его результат в `work`
     draft: str | None  # текст для документа, предложенный агентом в вопросе
     change_id: str | None
+    edits: NotRequired[list[str]]  # при подтверждении: группы правок для выбора, по номерам
 
 
 class QuestionPayload(TypedDict):
@@ -51,6 +52,9 @@ class QuestionPayload(TypedDict):
     question: str
     options: list[str]
     change_id: str | None  # при подтверждении — изменение, которое применяется или отклоняется
+    # при подтверждении — группы правок черновика по номерам (с 1) для галочек в интерфейсе;
+    # ответ с выбором: «Применить выбранные: 1, 3» (`SELECTED`)
+    edits: NotRequired[list[str]]
 
 
 class ResumeAnswer(TypedDict):
@@ -174,8 +178,9 @@ def question(
     call_id: str | None = None,
     draft: str | None = None,
     change_id: str | None = None,
+    edits: list[str] | None = None,
 ) -> PendingQuestion:
-    return {
+    pending: PendingQuestion = {
         "type": type,
         "question": text,
         "options": options or [],
@@ -184,3 +189,6 @@ def question(
         "draft": draft,
         "change_id": change_id,
     }
+    if edits:
+        pending["edits"] = edits
+    return pending

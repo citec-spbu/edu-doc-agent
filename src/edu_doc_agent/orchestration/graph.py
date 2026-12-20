@@ -31,8 +31,15 @@ from edu_doc_agent.orchestration.check import build_check_subgraph, fgos_codes, 
 from edu_doc_agent.orchestration.composition import ProseGuard
 from edu_doc_agent.orchestration.corrected import apply_draft
 from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
-from edu_doc_agent.orchestration.edits import change_text, edit_text
-from edu_doc_agent.orchestration.generation import build_generation_subgraph
+from edu_doc_agent.orchestration.edits import (
+    SELECTED,
+    change_text,
+    edit_groups,
+    edit_text,
+    group_texts,
+    selected_groups,
+)
+from edu_doc_agent.orchestration.generation import build_generation_subgraph, keep_groups
 from edu_doc_agent.orchestration.history import question_turn, remember
 from edu_doc_agent.orchestration.ingest import UnknownDocumentError, ingest_error
 from edu_doc_agent.orchestration.orchestrator import decide
@@ -82,6 +89,8 @@ async def _ask_user(state: GraphState) -> Command:
         "options": pending["options"],
         "change_id": pending["change_id"],
     }
+    if pending.get("edits"):
+        payload["edits"] = pending["edits"]
     if _can_stop(state, pending["resume_to"]):  # вопрос генератора в проверке с исправлением
         payload["options"] = [*pending["options"], _STOP]
     response = interrupt(payload)
@@ -112,6 +121,11 @@ async def _ask_user(state: GraphState) -> Command:
 def _can_stop(state: GraphState, resume_to: str) -> bool:
     """На вопрос генератора в проверке с исправлением можно ответить «Завершить исправления»."""
     return resume_to == "generate" and state["kind"] == "check_and_fix"
+
+
+def _choose_again(reason: str) -> Command:
+    """Выбор правок не принят: тот же черновик снова, с причиной."""
+    return Command(goto="confirm", update={"change_explanation": reason})
 
 
 def _next_document(state: GraphState, *, stop: bool = False, update: dict | None = None) -> Command:
@@ -290,20 +304,29 @@ def build_graph(
         if state["kind"] == "check_and_fix" and state["fix_queue"]:
             options.append(_STOP)
             progress = f"\nПосле этого документа к исправлению ещё: {len(state['fix_queue'])}."
+        groups = group_texts(change, titles)
+        choose = (
+            f" Чтобы внести только часть правок, ответьте «{SELECTED}: 1, {len(groups)}»."
+            if len(groups) > 1
+            else ""
+        )
         text = (
             (f"{explanation}\n\n" if explanation else "")
             + change_text(change, titles)
             + progress
             + "\n\nПрименить изменение? Выберите вариант или напишите свой ответ: вопрос "
-            "или что доработать."
+            f"или что доработать.{choose}"
         )
         text = await ready("confirmation", text)
-        return {
-            "pending": question(
-                "confirmation", text, "apply_change", options=options, change_id=change.id
-            ),
-            "change_explanation": None,
-        }
+        pending = question(
+            "confirmation",
+            text,
+            "apply_change",
+            options=options,
+            change_id=change.id,
+            edits=groups if len(groups) > 1 else None,
+        )
+        return {"pending": pending, "change_explanation": None}
 
     async def apply(state: GraphState, config: RunnableConfig) -> Command:
         session_id = session_id_of(config)
@@ -314,19 +337,52 @@ def build_graph(
             return _next_document(state, stop=True)
         change = await deps.stores.get_change(session_id, state["change_id"])
         assert change is not None
+        selected = selected_groups(answer)
+        if selected is not None:  # галочки: выбор обрабатывает код, без генератора
+            total = len(edit_groups(change.edits))
+            if not set(selected) <= set(range(1, total + 1)):
+                return _choose_again(f"В черновике правки с номерами 1–{total}.")
+            if not selected:  # отказ — кнопкой «Отклонить», а не пустым выбором
+                return _choose_again(
+                    f"Отметьте номера правок, которые нужно внести, или нажмите «{_REJECT}»."
+                )
+            if len(selected) == total:
+                answer = _APPLY
+            else:
+                kept, problems = await keep_groups(
+                    deps,
+                    session_id,
+                    state["run_id"],
+                    state["direction_code"],
+                    change,
+                    set(selected),
+                )
+                if kept is None:
+                    return _choose_again(
+                        "Выбранные правки нельзя внести без остальных: " + "; ".join(problems)
+                    )
+                change = kept
         if answer in (_REJECT, _STOP):
             await deps.stores.save_change(change.model_copy(update={"status": "rejected"}))
             return _next_document(state, stop=answer == _STOP)
-        if answer != _APPLY:  # свой текст: решает генератор, который подготовил черновик
-            note = HumanMessage(f"Ответ пользователя на черновик (не кнопка): {answer}")
+        if answer != _APPLY and selected is None:  # свой текст: решает генератор черновика
+            # номера правок — как их видит пользователь: по группам, со связанными правками кода
+            documents = await deps.stores.list_documents(session_id)
+            shown = change_text(change, {d.document_id: document_title(d) for d in documents})
+            note = HumanMessage(
+                f"Черновик, который видит пользователь:\n{shown}\n\n"
+                f"Ответ пользователя на черновик (не кнопка): {answer}"
+            )
             return Command(goto="generate", update={"work": [*state["work"], note]})
         await emit_stage("apply_change")
         finding_ids, files = await apply_draft(
             deps, session_id, state["run_id"], change, state["direction_code"], state["finding_ids"]
         )
-        return _next_document(
-            state, update={"finding_ids": finding_ids, "files": [*state["files"], *files]}
-        )
+        update = {"finding_ids": finding_ids, "files": [*state["files"], *files]}
+        if change.id != state["change_id"]:  # применён черновик из выбранных правок
+            update["change_ids"] = [*state["change_ids"], change.id]
+            update["run_change_ids"] = [*state["run_change_ids"], change.id]
+        return _next_document(state, update=update)
 
     async def reporter(state: GraphState, config: RunnableConfig) -> dict:
         await emit_stage("report")
@@ -415,7 +471,7 @@ def build_graph(
     graph.add_node("check", build_check_subgraph(deps))
     graph.add_node("generate", build_generation_subgraph(deps))
     graph.add_node("confirm", confirm)
-    graph.add_node("apply_change", apply, destinations=("generate", "reporter"))
+    graph.add_node("apply_change", apply, destinations=("generate", "confirm", "reporter"))
     graph.add_node("qa", build_qa_subgraph(deps))
     graph.add_node("reporter", reporter, retry_policy=llm_retry)
 

@@ -32,7 +32,13 @@ from edu_doc_agent.orchestration.agent import answer_message
 from edu_doc_agent.orchestration.check import select_rules
 from edu_doc_agent.orchestration.corrected import _document_patches, _patches
 from edu_doc_agent.orchestration.draft import new_places, review_draft, unsupported_edits
-from edu_doc_agent.orchestration.edits import apply_edits, edit_text, get_value
+from edu_doc_agent.orchestration.edits import (
+    apply_edits,
+    edit_groups,
+    edit_text,
+    get_value,
+    selected_groups,
+)
 from edu_doc_agent.orchestration.generation import (
     _change_edits,
     _checked_documents,
@@ -135,7 +141,10 @@ def test_free_text_at_confirmation_goes_to_the_generator() -> None:
     # тот же генератор продолжает работу: прежний черновик и ответ пользователя — в ней
     work = models.calls("generator")[1]
     assert any(getattr(m, "tool_calls", None) for m in work)
-    assert work[-1].content == (
+    # ответ — вместе с черновиком, как его видит пользователь: номера правок те же
+    note = work[-1].content
+    assert note.startswith("Черновик, который видит пользователь:\nПредлагаемое изменение:\n1. ")
+    assert note.endswith(
         "Ответ пользователя на черновик (не кнопка): добавь обоснование со ссылкой на таблицу"
     )
     assert again.interrupts[0].value["type"] == "confirmation"
@@ -1309,3 +1318,200 @@ def test_goals_section_under_another_title_is_not_added() -> None:
         and "измени поле goals (set)" in p
         for p in problems
     )
+
+
+# --- выбор правок черновика (галочки) ---------------------------------------------------------
+
+
+def test_dependent_edits_are_one_group() -> None:
+    """Переименование кода со ссылками и правки одного элемента — одна группа; остальное —
+    по одной правке; новые элементы — каждый свой."""
+    edit = lambda path, old, new, op="set": ChangeEdit(  # noqa: E731
+        document_id="d1", path=path, old=old, new=new, op=op
+    )
+    edits = [
+        edit("credits", 8, 6),
+        edit("competences/0/code", "УК-12", "УК-1"),
+        edit("competences/0/name", "старое", "новое"),
+        edit("indicators/2/competence_code", "УК-12", "УК-1"),
+        edit("learning_outcomes/1/competence_codes", ["УК-12", "ОПК-1"], ["УК-1", "ОПК-1"]),
+        edit("indicators/3/competence_code", "ОПК-2", "ОПК-1"),  # не ссылка на переименование
+        edit("competences", None, {"code": "ОПК-3"}, op="append"),
+        edit("competences", None, {"code": "ОПК-4"}, op="append"),
+    ]
+
+    assert edit_groups(edits) == [[0], [1, 2, 3, 4], [5], [6], [7]]
+
+
+@pytest.mark.parametrize(
+    ("answer", "groups"),
+    [
+        ("Применить выбранные: 1, 3", [1, 3]),
+        ("применить выбранные 3 и 1", [1, 3]),
+        ("Применить выбранные:", []),
+        ("Применить выбранные: 1, но без обоснования", None),  # свой текст — генератору
+        ("Применить", None),
+    ],
+)
+def test_selected_groups_from_the_answer(answer: str, groups: list[int] | None) -> None:
+    assert selected_groups(answer) == groups
+
+
+def selection_draft():
+    """Черновик из двух независимых правок (трудоёмкость, название) ждёт подтверждения."""
+    graph, deps, models = setup(two_edit_draft())
+    paused, _ = run(graph, make_input("r2", "исправь"))
+    return graph, deps, models, paused
+
+
+def test_confirmation_lists_edit_groups_for_selection() -> None:
+    _, _, _, paused = selection_draft()
+
+    pending = paused.interrupts[0].value
+    assert pending["edits"] == [
+        "Физика, трудоёмкость, з.е.: было «6», стало «4»",
+        "Физика, название: было «Физика», стало «Физика (общая)»",
+    ]
+    assert "ответьте «Применить выбранные: 1, 2»" in pending["question"]
+    # одна правка — выбирать нечего
+    graph, _, _ = setup(propose(4))
+    single, _ = run(graph, make_input("r2", "исправь"))
+    assert "edits" not in single.interrupts[0].value
+
+
+def test_selected_edits_are_applied_by_code() -> None:
+    graph, deps, models, _ = selection_draft()
+    calls = len(models.calls("generator"))
+
+    done, nodes = run(graph, Command(resume="Применить выбранные: 1"))
+
+    assert nodes == ["ask_user", "apply_change", "reporter", "remember"]
+    assert len(models.calls("generator")) == calls  # выбор обработал код, без генератора
+    assert (document(deps).data.credits, document(deps).data.title) == (4, "Физика")
+    statuses = sorted(c.status for c in changes(graph, deps))
+    assert statuses == ["applied", "superseded"]
+    reply = done.values["reply"]
+    applied = reply.split("Изменение: внесено в данные.\n")[1]
+    assert applied.startswith("1. Физика, трудоёмкость, з.е.: было «6», стало «4»")
+    assert "название" not in applied
+
+
+def test_all_selected_is_apply_and_none_asks_again() -> None:
+    graph, deps, _, _ = selection_draft()
+    run(graph, Command(resume="Применить выбранные: 1, 2"))
+    assert [c.status for c in changes(graph, deps)] == ["applied"]
+
+    # без номеров — не отказ: пользователь мог иметь в виду «внести»; отказ — кнопкой
+    for answer in ("Применить выбранные:", "применить выбранные"):
+        graph, deps, _, _ = selection_draft()
+        again, _ = run(graph, Command(resume=answer))
+        assert again.interrupts[0].value["question"].startswith("Отметьте номера правок")
+        assert [c.status for c in changes(graph, deps)] == ["draft"]
+
+
+def test_wrong_selection_shows_the_draft_again() -> None:
+    graph, deps, _, _ = selection_draft()
+
+    again, nodes = run(graph, Command(resume="Применить выбранные: 1, 5"))
+
+    assert nodes == ["ask_user", "apply_change", "confirm"]
+    pending = again.interrupts[0].value
+    assert pending["question"].startswith("В черновике правки с номерами 1–2.")
+    assert [c.status for c in changes(graph, deps)] == ["draft"]
+
+
+def test_selection_that_breaks_a_rule_is_explained(monkeypatch) -> None:
+    """Выбранные правки без остальных дают новое нарушение: причина и тот же черновик."""
+    from edu_doc_agent.orchestration import generation
+    from edu_doc_agent.orchestration.draft import DraftReview
+
+    graph, deps, _, _ = selection_draft()
+
+    async def broken(*args, **kwargs) -> DraftReview:
+        return DraftReview([], ["появится нарушение «Итог таблицы» (Физика): 4 ≠ 5"], [])
+
+    monkeypatch.setattr(generation, "review_draft", broken)
+    again, nodes = run(graph, Command(resume="Применить выбранные: 2"))
+
+    assert nodes == ["ask_user", "apply_change", "confirm"]
+    assert (
+        again.interrupts[0]
+        .value["question"]
+        .startswith(
+            "Выбранные правки нельзя внести без остальных: появится нарушение «Итог таблицы»"
+        )
+    )
+    assert [c.status for c in changes(graph, deps)] == ["draft"]
+    assert document(deps).data.title == "Физика"
+
+
+def test_applied_change_reports_what_remains_once() -> None:
+    """Оставшееся замечание после проверки — в «Не исправлено»; без проверки — здесь."""
+    from edu_doc_agent.orchestration.report import change_report
+    from edu_doc_agent.orchestration.stores import Change
+
+    change = Change(
+        id="c1",
+        session_id="s1",
+        run_id="r1",
+        goal="",
+        edits=[ChangeEdit(document_id="d1", path="credits", old=8, new=6)],
+        consequences=["останется замечание «Компетенции совпадают» (Физика)"],
+        status="applied",
+    )
+
+    assert "Компетенции совпадают" not in change_report(change, {}, after_check=True)
+    assert "- осталось замечание «Компетенции совпадают» (Физика)" in change_report(change, {})
+
+
+def test_selection_is_applied_once_when_the_step_is_repeated() -> None:
+    """Повтор шага после сбоя: черновик из того же выбора уже применён — он и возвращается,
+    без новой проверки и перезаписи статуса (иначе правки внеслись бы второй раз)."""
+    from edu_doc_agent.orchestration.generation import keep_groups
+
+    graph, deps, _, _ = selection_draft()
+    draft = next(c for c in changes(graph, deps) if c.status == "draft")
+    run(graph, Command(resume="Применить выбранные: 1"))
+    applied = next(c for c in changes(graph, deps) if c.status == "applied")
+
+    again, problems = asyncio.run(keep_groups(deps, "s1", "r2", "02.03.02", draft, {1}))
+
+    assert problems == [] and again is not None
+    assert (again.id, again.status) == (applied.id, "applied")
+    assert document(deps).data.credits == 4
+
+
+def test_drop_edits_numbers_are_groups(monkeypatch) -> None:
+    """Генератор убирает правку по номеру из текста черновика: группа — со связанными."""
+    from edu_doc_agent.orchestration import generation
+    from edu_doc_agent.orchestration.generation import DropEdits, _drop
+    from edu_doc_agent.orchestration.stores import Change
+
+    edit = lambda path, old, new: ChangeEdit(  # noqa: E731
+        document_id="d1", path=path, old=old, new=new
+    )
+    draft = Change(
+        id="c1",
+        session_id="s1",
+        run_id="r1",
+        goal="",
+        edits=[
+            edit("credits", 8, 6),
+            edit("competences/0/code", "УК-12", "УК-1"),
+            edit("indicators/0/competence_code", "УК-12", "УК-1"),
+        ],
+    )
+    seen = {}
+
+    async def fake(deps, session_id, run_id, rules, documents, draft, dropped, reason):
+        seen.update(dropped=dropped, reason=reason)
+        return [], {}
+
+    monkeypatch.setattr(generation, "drop_edits", fake)
+    asyncio.run(_drop(None, "s1", "r1", [], [], draft, DropEdits(numbers=[2], reason="код")))
+
+    assert seen == {"dropped": {1, 2}, "reason": "Без правок 2: код"}
+    problems, _ = asyncio.run(
+        _drop(None, "s1", "r1", [], [], draft, DropEdits(numbers=[3], reason="код"))
+    )
+    assert problems == ["в черновике правки с номерами 1–2"]
