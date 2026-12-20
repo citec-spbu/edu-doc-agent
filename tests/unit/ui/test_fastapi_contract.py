@@ -131,6 +131,8 @@ def test_version_viewer(ui_api):
         doc = Document()
         doc.add_paragraph("<script>test</script>")
         doc.add_table(rows=1, cols=1).cell(0, 0).text = value
+        for i in range(6):
+            doc.add_paragraph(f"Контекст {i}")
         doc.save(file)
         item = api.upload(sid, "same.docx", file.getvalue(), "application/octet-stream", "rpd")
         record = next(d for d in state.rows.values() if str(d.id) == item.id)
@@ -161,9 +163,16 @@ from ui.api_client import APIClient
 show_versions(APIClient("http://testserver"), "{sid}", "{ids[1]}")
 """).run()
     assert not viewer.exception
+    dialog = viewer.get("dialog")[0].proto.dialog
+    # Streamlit registers a dialog ID only when dismissal triggers a rerun.
+    assert dialog.id and dialog.title == "Сравнение версий"
     assert [s.value for s in viewer.selectbox] == ids[1:]
     html = viewer.get("html")[0].proto.body
     assert "| two |" in html and "| three |" in html and "&lt;script&gt;" in html
+    assert viewer.checkbox[0].value
+    assert "Контекст 5" not in html and "…" in html
+    viewer.checkbox[0].uncheck().run()
+    assert "Контекст 5" in viewer.get("html")[0].proto.body
     viewer.selectbox[0].select(ids[0]).run()
     assert "| one |" in viewer.get("html")[0].proto.body
     viewer.selectbox[1].select(ids[0]).run()
@@ -174,7 +183,12 @@ show_versions(APIClient("http://testserver"), "{sid}", "{ids[1]}")
     second.derived_from = last.derived_from = None
     second.registration_derived_from = None
     viewer.run()
-    assert "нет предыдущих" in viewer.info[0].value
+    assert not viewer.exception and not viewer.selectbox and not viewer.checkbox
+    dialog = viewer.get("dialog")[0].proto.dialog
+    assert dialog.id and dialog.title == "same.docx"
+    preview = viewer.get("html")[0].proto.body
+    assert preview.count("| two |") == 1
+    assert "&lt;script&gt;" in preview and "Контекст 5" in preview
 
 
 def test_ui_stream_consumer_reads_real_fastapi_sse_route(dao, monkeypatch):
