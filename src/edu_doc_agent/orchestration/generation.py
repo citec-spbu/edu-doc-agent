@@ -526,6 +526,7 @@ async def keep_groups(
         session_id=session_id,
         run_id=run_id,
         goal=draft.goal,
+        group_numbers=sorted(keep),
         **fields,
     )
     await deps.stores.save_change(change)

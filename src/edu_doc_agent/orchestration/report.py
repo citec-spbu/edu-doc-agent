@@ -379,9 +379,13 @@ def change_report(change: Change, titles: dict[str, str], *, after_check: bool =
     """Изменение в отчёте. Снятые нарушения применённого изменения после проверки показывает
     отчёт проверки («Исправлено», `after_check`); без проверки — здесь."""
     lines = [f"Изменение: {_CHANGE_STATUS[change.status]}."]
-    for n, group in enumerate(edit_groups(change.edits), start=1):  # номера как в черновике
+    numbers = change.group_numbers
+    # Markdown перенумерует список с пропусками (например, 1 и 3) подряд.
+    sparse = bool(numbers) and numbers[-1] != len(numbers)
+    for n, group in enumerate(edit_groups(change.edits), start=1):
         head, *rest = (edit_text(change.edits[i], titles) for i in group)
-        lines.append(f"{n}. {head}")
+        label = f"- Правка №{numbers[n - 1]}." if sparse else f"{n}."
+        lines.append(f"{label} {head}")
         lines += [f"   - {text}" for text in rest]
     if change.status == "applied":
         # что осталось неисправленным, после проверки — в «Не исправлено» отчёта проверки

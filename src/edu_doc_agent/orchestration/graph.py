@@ -305,8 +305,9 @@ def build_graph(
             options.append(_STOP)
             progress = f"\nПосле этого документа к исправлению ещё: {len(state['fix_queue'])}."
         groups = group_texts(change, titles)
+        example = "1" if len(groups) == 2 else f"1, {len(groups)}"
         choose = (
-            f" Чтобы внести только часть правок, ответьте «{SELECTED}: 1, {len(groups)}»."
+            f" Чтобы внести только часть правок, ответьте «{SELECTED}: {example}»."
             if len(groups) > 1
             else ""
         )

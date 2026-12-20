@@ -69,6 +69,7 @@ class Change(BaseModel):
     run_id: str
     goal: str
     edits: list[ChangeEdit]
+    group_numbers: list[int] = []  # при частичном выборе — номера групп в исходном черновике
     rationale: str = ""
     finding_ids: list[str] = []
     skipped_finding_ids: list[str] = []  # замечания цели, которые пользователь просил оставить

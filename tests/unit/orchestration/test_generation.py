@@ -958,6 +958,19 @@ def test_whole_list_edit_is_checked_per_element() -> None:
     assert _problems("learning_outcomes", answered, old=outcomes, answer="q3") == []
 
 
+def test_whole_list_code_rename_requires_a_targeted_edit() -> None:
+    documents, _, _, _ = _support_case()
+    old = documents["d1"].data.model_dump(mode="json")["competences"]
+    renamed = {**old[0], "code": "УК-1"}
+
+    # Код подтверждён ФГОС, но замена всего списка не обновляет ссылки на него.
+    (problem,) = _problems("competences", [renamed], old=old)
+    assert "competences/0/code (set)" in problem
+    assert _problems("competences/0", renamed, old=old[0]) == []
+    assert _problems("competences/0/code", "УК-1") == []
+    assert _problems("competences", [{**old[0], "name": "Уточнение"}], old=old) == []
+
+
 def test_same_quote_in_two_profiles_edits_only_its_row() -> None:
     from edu_doc_agent.orchestration.corrected import _synced
 
@@ -1372,7 +1385,8 @@ def test_confirmation_lists_edit_groups_for_selection() -> None:
         "Физика, трудоёмкость, з.е.: было «6», стало «4»",
         "Физика, название: было «Физика», стало «Физика (общая)»",
     ]
-    assert "ответьте «Применить выбранные: 1, 2»" in pending["question"]
+    assert "ответьте «Применить выбранные: 1»" in pending["question"]
+    assert "\n\nОбоснование: как в таблице\n\nПоследствия:" in pending["question"]
     # одна правка — выбирать нечего
     graph, _, _ = setup(propose(4))
     single, _ = run(graph, make_input("r2", "исправь"))
@@ -1394,6 +1408,46 @@ def test_selected_edits_are_applied_by_code() -> None:
     applied = reply.split("Изменение: внесено в данные.\n")[1]
     assert applied.startswith("1. Физика, трудоёмкость, з.е.: было «6», стало «4»")
     assert "название" not in applied
+
+
+def test_second_group_keeps_its_number_in_the_report() -> None:
+    graph, deps, _, _ = selection_draft()
+
+    done, _ = run(graph, Command(resume="Применить выбранные: 2"))
+
+    assert (document(deps).data.credits, document(deps).data.title) == (6, "Физика (общая)")
+    applied = done.values["reply"].split("Изменение: внесено в данные.\n")[1]
+    assert applied.startswith("- Правка №2. Физика (общая), название")
+
+
+def test_nonconsecutive_group_numbers_survive_markdown_lists() -> None:
+    draft = two_edit_draft()
+    draft.tool_calls[0]["args"]["edits"].append(
+        {"course_id": "doc:a.md", "path": "discipline_code", "value": "001863"}
+    )
+    graph, _, _ = setup(draft)
+    paused, _ = run(graph, make_input("r2", "исправь"))
+    assert "ответьте «Применить выбранные: 1, 3»" in paused.interrupts[0].value["question"]
+
+    done, _ = run(graph, Command(resume="Применить выбранные: 1, 3"))
+
+    applied = done.values["reply"].split("Изменение: внесено в данные.\n")[1]
+    assert "- Правка №1. Физика, трудоёмкость" in applied
+    assert "- Правка №3. Физика" in applied
+    assert "название" not in applied
+
+
+def test_oversized_group_number_repeats_confirmation_without_applying_valid_numbers() -> None:
+    graph, deps, models, paused = selection_draft()
+    calls = len(models.calls("generator"))
+
+    again, _ = run(graph, Command(resume="Применить выбранные: 1, " + "9" * 5000))
+
+    pending = again.interrupts[0].value
+    assert pending["question"].startswith("В черновике правки с номерами 1–2.")
+    assert pending["change_id"] == paused.interrupts[0].value["change_id"]
+    assert len(models.calls("generator")) == calls
+    assert document(deps).data.credits == 6
 
 
 def test_all_selected_is_apply_and_none_asks_again() -> None:

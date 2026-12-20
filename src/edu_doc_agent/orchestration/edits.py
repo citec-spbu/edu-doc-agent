@@ -312,7 +312,10 @@ def selected_groups(answer: str) -> list[int] | None:
     rest = m.group(1)
     if re.sub(r"[\d\s,;и]", "", rest):  # кроме номеров что-то ещё: свой текст пользователя
         return None
-    return sorted({int(n) for n in re.findall(r"\d+", rest)})
+    try:
+        return sorted({int(n) for n in re.findall(r"\d+", rest)})
+    except ValueError:  # превышен лимит цифр int — весь выбор вне диапазона
+        return [0]
 
 
 def group_texts(change: Change, titles: dict[str, str]) -> list[str]:
@@ -335,8 +338,8 @@ def change_text(change: Change, titles: dict[str, str]) -> str:
         lines.append(f"{n}. {head}")
         lines += [f"   - {text}" for text in rest]
     if change.rationale:
-        lines.append(f"Обоснование: {change.rationale}")
+        lines += ["", f"Обоснование: {change.rationale}"]
     if change.consequences:
-        lines.append("Последствия:")
+        lines += ["", "Последствия:"]
         lines += [f"- {c}" for c in change.consequences]
     return "\n".join(lines)

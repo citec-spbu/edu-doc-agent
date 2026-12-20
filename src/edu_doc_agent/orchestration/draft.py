@@ -27,6 +27,7 @@ from edu_doc_agent.orchestration.edits import (
     apply_edits,
     get_value,
     path_parts,
+    renamed_code,
     rules_using,
     section_value,
     top_field,
@@ -223,7 +224,13 @@ def unsupported_edits(
         problems += _existing_section_problem(whole, documents[whole.document_id])
         for e in _elements(whole):
             problems += _edit_problems(e, whole is not e, given, answer is not None, answer_id)
-            problems += _grounding_problems(e, documents, plan, wordings, given)
+            grounding = _grounding_problems(e, documents, plan, wordings, given)
+            problems += grounding
+            if not grounding and whole.path == "competences" and renamed_code(e):
+                problems.append(
+                    f"Измени код по пути {e.path}/code (set) вместо замены всего списка "
+                    "competences, чтобы вместе с кодом обновились ссылки на него"
+                )
             problems += _total_row_problem(e, documents[e.document_id])
     return problems
 
