@@ -12,9 +12,9 @@ from pydantic import TypeAdapter, ValidationError
 from edu_doc_agent.events import RunEvent, StageEvent, TerminalEvent
 
 if __package__:
-    from .models import Document, Message, Run, SessionList, SessionMetadata, Snapshot
+    from .models import DiffRow, Document, Message, Run, SessionList, SessionMetadata, Snapshot
 else:
-    from models import Document, Message, Run, SessionList, SessionMetadata, Snapshot
+    from models import DiffRow, Document, Message, Run, SessionList, SessionMetadata, Snapshot
 
 
 SESSIONS_PATH = "/api/v1/sessions"
@@ -268,9 +268,17 @@ class APIClient:
         return self._decode(response, Document)
 
     def documents(self, session_id: str) -> list[Document]:
-        result = self._decode(
-            self._request("GET", self._path(session_id, "documents")), dict[str, list[Document]]
-        )
+        return self._documents(self._path(session_id, "documents"))
+
+    def versions(self, session_id: str, doc_id: str) -> list[Document]:
+        return self._documents(self._path(session_id, "documents", doc_id, "versions"))
+
+    def diff(self, session_id: str, left: str, right: str) -> list[DiffRow]:
+        path = self._path(session_id, "documents", left, "diff", right)
+        return self._decode(self._request("GET", path), list[DiffRow])
+
+    def _documents(self, path: str) -> list[Document]:
+        result = self._decode(self._request("GET", path), dict[str, list[Document]])
         if "items" not in result:
             raise APIError("API вернул ответ неизвестного формата.")
         return result["items"]

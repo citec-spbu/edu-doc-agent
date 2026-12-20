@@ -2422,6 +2422,30 @@ def test_chat_timestamps_follow_daylight_saving_transition(http, monkeypatch):
     assert sum("08.03.2026" in item.value for item in app.markdown) == 1
 
 
+def test_open_versions_from_panel(http):
+    handler, requests = http
+    docs = [DOC, {**DOC, "id": "doc-2", "kind": "corrected_document", "derived_from": DOC["id"]}]
+
+    def respond(request):
+        if request.url.path.endswith(("/documents", "/versions")):
+            return httpx.Response(200, json={"items": docs})
+        if "/diff/" in request.url.path:
+            return httpx.Response(
+                200,
+                json=[{"left_number": 1, "left": "before", "right_number": 1, "right": "after"}],
+            )
+        return httpx.Response(200, content=b"pdf")
+
+    handler.side_effect = respond
+    app = app_with_project()
+    document_button(app).click().run()
+    app.button(key="versions_doc-2").click().run()
+    assert not app.exception
+    assert [s.value for s in app.selectbox] == ["doc-1", "doc-2"]
+    assert any("before" in item.proto.body for item in app.get("html"))
+    assert all(request.method == "GET" for request in requests)
+
+
 def test_progress_fragment_tracks_stage_without_workspace_requests(http, readers, monkeypatch):
     handler, requests = http
     handler.sessions["session"] = {"session_id": "session"}

@@ -16,6 +16,7 @@ if __package__:
     from .models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from .progress import follow
     from .upload_notices import emit_upload_notice, render_upload_notices
+    from .version_diff import show_versions
     from .workspace import (
         add_files_to_message,
         answer_question,
@@ -41,6 +42,7 @@ else:
     from models import Document, Message, Project, Question, RunStatus, reconcile_projects
     from progress import follow
     from upload_notices import emit_upload_notice, render_upload_notices
+    from version_diff import show_versions
     from workspace import (
         add_files_to_message,
         answer_question,
@@ -841,7 +843,11 @@ def render_documents() -> None:
                     args=(project.session_id, document.id, key),
                 )
             elif selectable:
-                name, download, delete = st.columns(
+                name, compare, download, delete = st.columns(
+                    [6, 1, 1, 1], vertical_alignment="center", gap="small"
+                )
+            elif document.kind == "corrected_document":
+                name, compare, download = st.columns(
                     [6, 1, 1], vertical_alignment="center", gap="small"
                 )
             else:
@@ -868,6 +874,14 @@ def render_documents() -> None:
                 uploaded_at = _local_time(document.created_at).strftime("%d.%m.%Y %H:%M")
                 st.caption(f"{size} · {uploaded_at}")
             if not project.selection_mode:
+                if document.kind in ("input", "corrected_document") and compare.button(
+                    "Сравнить версии",
+                    key=f"versions_{document.id}",
+                    help="Сравнить версии",
+                    icon=":material/difference:",
+                    type="tertiary",
+                ):
+                    show_versions(api, project.session_id, document.id)
                 with download:
                     st.download_button(
                         "Скачать",

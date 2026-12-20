@@ -59,7 +59,12 @@ def documents_api(monkeypatch):
     async def create(**values):
         values["id"] = values.pop("doc_id")
         doc = SimpleNamespace(
-            **values, derived_from=None, created_at=datetime.now(UTC), deletion_pending=False
+            **values,
+            kind="input",
+            derived_from=None,
+            registration_derived_from=None,
+            created_at=datetime.now(UTC),
+            deletion_pending=False,
         )
         state.rows[doc.id] = doc
         state.events.append(("metadata", doc.storage_key))

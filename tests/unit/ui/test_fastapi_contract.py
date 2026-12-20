@@ -114,6 +114,83 @@ def test_zip_member_uses_saved_message_and_upload_id_routes(ui_api, monkeypatch)
     assert state.dao.create_document.await_count == 1
 
 
+def test_version_viewer(ui_api):
+    from io import BytesIO
+
+    from docx import Document
+    from streamlit.testing.v1 import AppTest
+
+    from edu_doc_agent.api import documents_router
+
+    documents_router.get_settings().max_upload_file_bytes = 100_000
+    api, state = ui_api
+    sid = "synthetic-session"
+
+    def upload(value, parent=None):
+        file = BytesIO()
+        doc = Document()
+        doc.add_paragraph("<script>test</script>")
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = value
+        for i in range(6):
+            doc.add_paragraph(f"Контекст {i}")
+        doc.save(file)
+        item = api.upload(sid, "same.docx", file.getvalue(), "application/octet-stream", "rpd")
+        record = next(d for d in state.rows.values() if str(d.id) == item.id)
+        record.kind = "corrected_document" if parent else "input"
+        record.derived_from = parent.id if parent else None
+        record.registration_derived_from = record.derived_from
+        return record
+
+    first = upload("one")
+    second = upload("two", first)
+    last = upload("three", first)
+    other = upload("four")
+    ids = [str(d.id) for d in (first, second, last)]
+    assert [d.id for d in api.versions(sid, ids[1])] == ids
+    for a, b in [(0, 2), (2, 0), (1, 1)]:
+        rows = api.diff(sid, ids[a], ids[b])
+        values = ["one", "two", "three"]
+        assert rows[2].left == f"| {values[a]} |"
+        assert rows[2].right == f"| {values[b]} |"
+    with pytest.raises(APIError, match="не найдены"):
+        api.diff(sid, ids[0], str(other.id))
+    with pytest.raises(APIError):
+        api.versions("other", ids[0])
+
+    viewer = AppTest.from_string(f"""
+from ui.version_diff import show_versions
+from ui.api_client import APIClient
+show_versions(APIClient("http://testserver"), "{sid}", "{ids[1]}")
+""").run()
+    assert not viewer.exception
+    dialog = viewer.get("dialog")[0].proto.dialog
+    # Streamlit registers a dialog ID only when dismissal triggers a rerun.
+    assert dialog.id and dialog.title == "Сравнение версий"
+    assert [s.value for s in viewer.selectbox] == ids[1:]
+    html = viewer.get("html")[0].proto.body
+    assert "| two |" in html and "| three |" in html and "&lt;script&gt;" in html
+    assert viewer.checkbox[0].value
+    assert "Контекст 5" not in html and "…" in html
+    viewer.checkbox[0].uncheck().run()
+    assert "Контекст 5" in viewer.get("html")[0].proto.body
+    viewer.selectbox[0].select(ids[0]).run()
+    assert "| one |" in viewer.get("html")[0].proto.body
+    viewer.selectbox[1].select(ids[0]).run()
+    assert "нет изменений" in viewer.info[0].value
+    del state.files[first.storage_key]
+    viewer.run()
+    assert "недоступен" in viewer.warning[0].value
+    second.derived_from = last.derived_from = None
+    second.registration_derived_from = None
+    viewer.run()
+    assert not viewer.exception and not viewer.selectbox and not viewer.checkbox
+    dialog = viewer.get("dialog")[0].proto.dialog
+    assert dialog.id and dialog.title == "same.docx"
+    preview = viewer.get("html")[0].proto.body
+    assert preview.count("| two |") == 1
+    assert "&lt;script&gt;" in preview and "Контекст 5" in preview
+
+
 def test_ui_stream_consumer_reads_real_fastapi_sse_route(dao, monkeypatch):
     async def scenario():
         run = await dao.create_queued_run("synthetic-sse")
