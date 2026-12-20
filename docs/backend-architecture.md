@@ -391,6 +391,12 @@ flowchart TB
 Возобновление после паузы: `POST /api/v1/sessions/{session_id}/runs/{run_id}/reply`.
 
 - Тело `ReplyRequest` содержит `question_id` из опубликованного вопроса и непустую строку `answer` без NUL-символов. Краевые пробелы ответа удаляются. Невалидное тело получает `422 Unprocessable Entity`.
+- Для `type=confirmation` клиент может передать `"answer": "Применить выбранные: 2"`.
+  При нескольких группах поле `question.edits` содержит список кратких описаний в порядке
+  нумерации с 1. Поле необязательно и в старых вопросах отсутствует. Клиент отправляет
+  номера из текущего вопроса в строке `answer` вместе с его `question_id`.
+  Если граф [повторяет вопрос](adr/0003-agent-orchestration.md#подтверждение-правок), для следующего
+  ответа нужен новый `question_id` из статуса того же запуска.
 - В одной транзакции с блокировками в порядке `Session → Run` API проверяет статус и идентификатор вопроса, увеличивает `resume_seq` и сохраняет `Message(role='user', sequence=resume_seq)`. У запуска очищаются `pending_question`, `last_heartbeat_at` и `last_queue_check_at`. Статус становится `queued`, `reconcile_pending` сбрасывается в `false`, а `updated_at` обновляется.
 - После commit API ставит ARQ job `process_session_task` с `expected_reconcile_attempts`, `is_resume=True` и `resume_seq`. Идентификатор job содержит номер шага и, если оно больше нуля, поколение восстановления.
 - **`202 Accepted`** — тело `RunStatusResponse` со статусом `queued`.

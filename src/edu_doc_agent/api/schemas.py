@@ -97,6 +97,11 @@ class PendingQuestionResponse(BaseModel):
         default=None,
         description="ID предлагаемого изменения (для confirmation)",
     )
+    edits: list[str] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Группы правок в порядке нумерации (для confirmation)",
+    )
 
 
 class DocumentResponse(BaseModel):

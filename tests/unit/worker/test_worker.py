@@ -7,12 +7,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from arq.worker import create_worker
 
 from edu_doc_agent.api import dependencies
 from edu_doc_agent.config import Settings
+from edu_doc_agent.orchestration.session import Turn
+from edu_doc_agent.worker import graph_adapter
+from edu_doc_agent.worker.outcomes import WaitingForInputOutcome
 from tests.fakes import InMemorySessionRunDAO
 
 
@@ -41,6 +45,48 @@ def _worker_ctx(dao: InMemorySessionRunDAO, **extra: object) -> dict[str, object
 @asynccontextmanager
 async def _fake_postgres_graph(*args, **kwargs):
     yield object()
+
+
+def test_graph_adapter_serializes_edit_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    question = {
+        "type": "confirmation",
+        "question": "Применить изменение?",
+        "options": ["Применить", "Отклонить"],
+        "change_id": "change",
+    }
+    monkeypatch.setattr(
+        graph_adapter,
+        "run_turn",
+        AsyncMock(
+            return_value=Turn(
+                reply=None, question={**question, "edits": ["Правка\x00 1", "Правка 2"]}
+            )
+        ),
+    )
+    run = Mock(
+        status="running",
+        resume_seq=0,
+        reconcile_attempts=0,
+        cancel_requested_at=None,
+        stream_attempt=0,
+        input_message="Исправь документ",
+        action=None,
+    )
+    dao = Mock(
+        get_run=AsyncMock(return_value=run),
+        prepare_graph_step=AsyncMock(return_value="thread"),
+    )
+    adapter = graph_adapter.GraphSessionAdapter(
+        graph=Mock(),
+        dao=dao,
+        document_dao=Mock(list_by_session=AsyncMock(return_value=[])),
+        message_dao=Mock(),
+        storage=Mock(),
+    )
+
+    outcome = asyncio.run(adapter("session", run_id=uuid4()))
+    assert isinstance(outcome, WaitingForInputOutcome)
+    assert outcome.question.to_dict() == {**question, "edits": ["Правка 1", "Правка 2"]}
 
 
 def test_task_waits_and_returns_identifiers(

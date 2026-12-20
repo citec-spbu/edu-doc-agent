@@ -1,6 +1,7 @@
 """Правки данных документов: применение к данным извлечения и текст для пользователя."""
 
 import copy
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -233,13 +234,112 @@ def edit_text(e: ChangeEdit, titles: dict[str, str]) -> str:
     return f"{where}: было «{_fmt(e.old)}», стало «{_fmt(e.new)}»"
 
 
+def renamed_code(edit: ChangeEdit) -> tuple[str, str] | None:
+    """Прежний и новый код компетенции, если правка меняет код элемента `competences`."""
+    parts = path_parts(edit.path)
+    if edit.op != "set" or len(parts) not in (2, 3) or parts[0] != "competences":
+        return None
+    if len(parts) == 3 and parts[2] != "code":
+        return None
+    old, new = edit.old, edit.new
+    if len(parts) == 2:
+        old = old.get("code") if isinstance(old, dict) else None
+        new = new.get("code") if isinstance(new, dict) else None
+    if isinstance(old, str) and isinstance(new, str) and old != new:
+        return old, new
+    return None
+
+
+def _element(edit: ChangeEdit, i: int) -> tuple[str, str]:
+    """Элемент данных, который меняет правка: элемент списка («competences/0») или поле.
+    Новый элемент и новый раздел — каждый свой."""
+    if edit.op in ("append", "add_section"):
+        return edit.document_id, f"#{i}"
+    parts = edit.path.split("/")
+    cut = next((n for n, part in enumerate(parts) if part.isdigit()), len(parts) - 1)
+    return edit.document_id, "/".join(parts[: cut + 1])
+
+
+def _refers(edit: ChangeEdit, old: str, new: str) -> bool:
+    """Правка ссылки на код компетенции (индикатор, оценочное средство, результат обучения)
+    вслед за переименованием `old` → `new`."""
+    field = edit.path.split("/", 1)[0]
+    if edit.op != "set" or field not in ("indicators", "assessments", "learning_outcomes"):
+        return False
+    if isinstance(edit.old, list) and isinstance(edit.new, list):
+        return old in edit.old and new in edit.new and old not in edit.new
+    return edit.old == old and edit.new == new
+
+
+def edit_groups(edits: list[ChangeEdit]) -> list[list[int]]:
+    """Группы правок (номера с 0), которые принимаются или отклоняются только вместе: правки
+    одного элемента и переименование кода компетенции со ссылками на него в том же документе
+    — иначе документ остался бы исправленным наполовину. Порядок — по первой правке группы."""
+    parent = list(range(len(edits)))
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first: dict[tuple[str, str], int] = {}
+    for i, e in enumerate(edits):
+        key = _element(e, i)
+        parent[root(i)] = root(first.setdefault(key, i))
+    for i, e in enumerate(edits):
+        if (renamed := renamed_code(e)) is None:
+            continue
+        for j, other in enumerate(edits):
+            if other.document_id == e.document_id and _refers(other, *renamed):
+                parent[root(j)] = root(i)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(edits)):
+        groups.setdefault(root(i), []).append(i)
+    return sorted(groups.values(), key=lambda g: g[0])
+
+
+SELECTED = "Применить выбранные"  # ответ на подтверждение: «Применить выбранные: 1, 3»
+_SELECTED = re.compile(rf"^\s*{SELECTED}\s*:?(.*)$", re.IGNORECASE | re.DOTALL)
+
+
+def selected_groups(answer: str) -> list[int] | None:
+    """Номера групп правок из ответа «Применить выбранные: 1, 3»; None — ответ не выбор.
+    «Применить выбранные:» без номеров — ни одной группы."""
+    m = _SELECTED.match(answer)
+    if m is None:
+        return None
+    rest = m.group(1)
+    if re.sub(r"[\d\s,;и]", "", rest):  # кроме номеров что-то ещё: свой текст пользователя
+        return None
+    try:
+        return sorted({int(n) for n in re.findall(r"\d+", rest)})
+    except ValueError:  # превышен лимит цифр int — весь выбор вне диапазона
+        return [0]
+
+
+def group_texts(change: Change, titles: dict[str, str]) -> list[str]:
+    """Группы правок для выбора в интерфейсе: первая правка группы и число связанных."""
+    out = []
+    for group in edit_groups(change.edits):
+        text = edit_text(change.edits[group[0]], titles)
+        if len(group) > 1:
+            text += f" (и связанные правки: {len(group) - 1})"
+        out.append(text)
+    return out
+
+
 def change_text(change: Change, titles: dict[str, str]) -> str:
+    """Черновик для пользователя: правки пронумерованы по группам (`edit_groups`), зависимые
+    правки — под номером первой."""
     lines = ["Предлагаемое изменение:"]
-    for i, e in enumerate(change.edits, start=1):
-        lines.append(f"{i}. {edit_text(e, titles)}")
+    for n, group in enumerate(edit_groups(change.edits), start=1):
+        head, *rest = (edit_text(change.edits[i], titles) for i in group)
+        lines.append(f"{n}. {head}")
+        lines += [f"   - {text}" for text in rest]
     if change.rationale:
-        lines.append(f"Обоснование: {change.rationale}")
+        lines += ["", f"Обоснование: {change.rationale}"]
     if change.consequences:
-        lines.append("Последствия:")
+        lines += ["", "Последствия:"]
         lines += [f"- {c}" for c in change.consequences]
     return "\n".join(lines)

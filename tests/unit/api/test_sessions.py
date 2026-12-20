@@ -37,6 +37,25 @@ def test_reply_requires_question_id(client, redis_pool, question_fields) -> None
     redis_pool.enqueue_job.assert_not_awaited()
 
 
+@pytest.mark.parametrize("selection", [{}, {"edits": ["Правка 1", "Правка 2"]}])
+def test_get_run_preserves_optional_edit_groups(client, dao, selection) -> None:
+    run = asyncio.run(dao.create_queued_run("unit-edit-groups"))
+    run.status = "waiting_for_input"
+    run.pending_question = {
+        "question_id": str(uuid4()),
+        "type": "confirmation",
+        "question": "Применить изменение?",
+        "options": ["Применить", "Отклонить"],
+        "change_id": "change",
+        **selection,
+    }
+
+    response = client.get(f"/api/v1/sessions/{run.session_id}/runs/{run.id}")
+
+    assert response.status_code == 200
+    assert response.json()["question"] == run.pending_question
+
+
 @pytest.mark.parametrize("status", ["queued", "failed", "cancelled"])
 def test_get_reads_run_documents_without_redis(
     client, dao, run_document_dao, redis_pool, status

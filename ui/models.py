@@ -41,6 +41,7 @@ class Question(BaseModel):
     question: str
     options: list[str] = []
     change_id: str | None = None
+    edits: list[str] | None = None
 
 
 class Run(BaseModel):

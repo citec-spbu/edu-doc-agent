@@ -1575,6 +1575,74 @@ def test_server_dialog_question_buttons_and_isolation_by_project(http):
     assert any("Чем помочь" in item.value for item in app.markdown)
 
 
+@pytest.mark.parametrize(
+    ("action", "expected_answer"),
+    [
+        ("Применить выбранные", "Применить выбранные: 1, 3"),
+        ("Применить все", "Применить"),
+    ],
+)
+def test_confirmation_edit_groups_submit_through_reply(http, monkeypatch, action, expected_answer):
+    handler, requests = http
+    handler.sessions["session"] = {"session_id": "session"}
+    explanation = "Связанные правки нужно применить вместе."
+    preview = f"{explanation}\n\nПредлагаемое изменение:\n1. Первая\n2. Вторая\n3. Третья"
+    question = {
+        **QUESTION,
+        "question": preview,
+        "options": [*QUESTION["options"], "Завершить исправления"],
+        "edits": ["Первая", "Вторая", "Третья"],
+    }
+    handler.snapshot = {
+        **SNAPSHOT,
+        "active_run": {**RUN, "status": "waiting_for_input", "question": question},
+        "messages": [
+            MESSAGE,
+            {**MESSAGE, "id": "m-2", "role": "assistant", "content": preview},
+        ],
+    }
+    handler.side_effect = lambda request: (
+        httpx.Response(202, json=RUN)
+        if request.url.path.endswith("/reply")
+        else httpx.Response(200, json={"items": []})
+    )
+    app = AppTest.from_file(APP_FILE)
+    app.query_params["session_id"] = "session"
+    app.run()
+    assert not app.exception
+    assert explanation in [item.value for item in app.markdown]
+    assert any(item.value == preview for item in app.expander[0].markdown)
+    assert [item.label for item in app.checkbox] == [r"1\. Первая", r"2\. Вторая", r"3\. Третья"]
+    assert not any(item.value for item in app.checkbox)
+    assert button(app, "Применить выбранные").disabled
+    assert button(app, "Отклонить")
+    assert button(app, "Завершить исправления")
+    assert composer_text(app).proto.placeholder.startswith("Ответьте на вопрос")
+
+    if action == "Применить выбранные":
+        app.checkbox(key="edit_q-1_2").check().run()
+        refresh_workspace(app, monkeypatch)
+        assert app.checkbox(key="edit_q-1_2").value
+
+        question["question_id"] = "q-2"
+        refresh_workspace(app, monkeypatch)
+        assert not any(item.value for item in app.checkbox)
+        assert button(app, "Применить выбранные").disabled
+        app.checkbox(key="edit_q-2_1").check()
+        app.checkbox(key="edit_q-2_3").check().run()
+        assert not button(app, "Применить выбранные").disabled
+        assert any(item.value == "Выбрано 2 из 3" for item in app.caption)
+
+    button(app, action).click().run()
+
+    assert not app.exception
+    reply = next(request for request in requests if request.url.path.endswith("/reply"))
+    assert json.loads(reply.content) == {
+        "question_id": question["question_id"],
+        "answer": expected_answer,
+    }
+
+
 def test_history_files_download_on_demand_under_the_final_reply(http, monkeypatch):
     handler, requests = http
     monkeypatch.setenv("API_URL", "http://api:8000")
