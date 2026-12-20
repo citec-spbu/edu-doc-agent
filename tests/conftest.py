@@ -90,6 +90,7 @@ def redis_pool() -> AsyncMock:
     pool.close = AsyncMock()
     # Redis возвращает awaitable; autospec для exists создаёт обычный Mock.
     pool.exists = AsyncMock(return_value=0)
+    pool.eval = AsyncMock(return_value=1)
     pool.enqueue_job.return_value = Mock(spec=Job)
     return pool
 

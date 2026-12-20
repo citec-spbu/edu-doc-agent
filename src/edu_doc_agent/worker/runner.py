@@ -10,6 +10,7 @@ from uuid import UUID
 
 from edu_doc_agent.dao import SessionRunDAO
 from edu_doc_agent.dao.storage import LocalFileStorage
+from edu_doc_agent.worker.events import publish_committed_runs
 from edu_doc_agent.worker.outcomes import (
     CompletedOutcome,
     RunOutcome,
@@ -85,6 +86,7 @@ class SessionRunner:
         *,
         lease_timeout: float = 120.0,
         workspace_storage: LocalFileStorage | None = None,
+        redis: Any | None = None,
     ) -> None:
         if lease_timeout <= 0:
             raise ValueError("lease_timeout must be positive")
@@ -92,6 +94,7 @@ class SessionRunner:
         self._heartbeat_interval = heartbeat_interval
         self._lease_timeout = lease_timeout
         self._workspace_storage = workspace_storage
+        self._redis = redis
 
     async def _heartbeat_loop(
         self,
@@ -170,6 +173,7 @@ class SessionRunner:
 
         lease_token: int | None = None
         lease_lost = False
+        stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         lease_deadline = loop.time()
         heartbeat_enabled = self._heartbeat_interval is not None and self._heartbeat_interval > 0
@@ -187,12 +191,29 @@ class SessionRunner:
         async def finish_cancellation() -> bool:
             if lease_token is None or lease_lost:
                 return False
-            return await self._dao.finish_requested_cancellation(
-                run_uuid, resume_seq, lease_token, storage=self._workspace_storage
+            return await commit_terminal(
+                self._dao.finish_requested_cancellation(
+                    run_uuid, resume_seq, lease_token, storage=self._workspace_storage
+                )
             )
 
         def cancelled_result() -> dict[str, str]:
             return {"status": "cancelled", "session_id": session_id, "run_id": str(run_uuid)}
+
+        async def commit_terminal(
+            operation: Coroutine[Any, Any, bool], *, final_message_id: str | None = None
+        ) -> bool:
+            # Внутри _finish_status_update: отмена job не теряет уже записанный исход.
+            changed = await operation
+            if changed and lease_token is not None:
+                await publish_committed_runs(
+                    self._redis,
+                    self._dao,
+                    [run_uuid],
+                    step=(resume_seq, lease_token),
+                    final_message_id=final_message_id,
+                )
+            return changed
 
         try:
             await _finish_status_update(claim_run())
@@ -248,6 +269,13 @@ class SessionRunner:
                 if "generation" in accepted_keywords:
                     kwargs["generation"] = lease_token
 
+                if "stop" in accepted_keywords:
+                    kwargs["stop"] = stop
+                if "lease_valid" in accepted_keywords:
+                    kwargs["lease_valid"] = lambda: (
+                        not heartbeat_enabled or loop.time() < lease_deadline
+                    )
+
                 outcome = await logic_callable(session_id, **kwargs)
                 if outcome is None:
                     return CompletedOutcome()
@@ -270,6 +298,7 @@ class SessionRunner:
                         )
                         continue
                     if pending:
+                        stop.set()
                         logic_task.cancel()
                         return
 
@@ -283,6 +312,7 @@ class SessionRunner:
                 if lease_lost or transitioned:
                     return
                 lease_lost = True
+                stop.set()
                 if not logic_task.done():
                     logic_task.cancel()
 
@@ -323,6 +353,8 @@ class SessionRunner:
                     current = asyncio.current_task()
                     if current is not None and current.cancelling():
                         raise asyncio.CancelledError
+                    if stop.is_set():
+                        raise asyncio.CancelledError
                     if heartbeat_enabled and loop.time() >= lease_deadline:
                         _handle_lease_lost()
                     if lease_lost:
@@ -340,32 +372,39 @@ class SessionRunner:
                     if isinstance(outcome, WaitingForInputOutcome):
                         final_status = "waiting_for_input"
                         transitioned = await _finish_status_update(
-                            self._dao.mark_run_waiting_for_input(
-                                run_uuid,
-                                pending_question=outcome.question.to_dict(),
-                                expected_reconcile_attempts=lease_token,
-                                expected_resume_seq=resume_seq,
-                                files=outcome.files,
-                                **checkpoint,
+                            commit_terminal(
+                                self._dao.mark_run_waiting_for_input(
+                                    run_uuid,
+                                    pending_question=outcome.question.to_dict(),
+                                    expected_reconcile_attempts=lease_token,
+                                    expected_resume_seq=resume_seq,
+                                    files=outcome.files,
+                                    **checkpoint,
+                                ),
+                                final_message_id=outcome.stream_message_id,
                             )
                         )
                     else:
                         final_status = "completed"
                         transitioned = await _finish_status_update(
-                            self._dao.mark_run_completed(
-                                run_uuid,
-                                expected_reconcile_attempts=lease_token,
-                                expected_resume_seq=resume_seq,
-                                reply=outcome.reply,
-                                files=outcome.files,
-                                **checkpoint,
+                            commit_terminal(
+                                self._dao.mark_run_completed(
+                                    run_uuid,
+                                    expected_reconcile_attempts=lease_token,
+                                    expected_resume_seq=resume_seq,
+                                    reply=outcome.reply,
+                                    files=outcome.files,
+                                    **checkpoint,
+                                ),
+                                final_message_id=outcome.stream_message_id,
                             )
                         )
                     if not transitioned and await _finish_status_update(finish_cancellation()):
                         final_status = "cancelled"
                         transitioned = True
-                    if transitioned and lease_timer is not None:
-                        lease_timer.cancel()
+                    if transitioned:
+                        if lease_timer is not None:
+                            lease_timer.cancel()
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
                     if (current is None or not current.cancelling()) and (
@@ -373,7 +412,7 @@ class SessionRunner:
                     ):
                         transitioned = True
                         return cancelled_result()
-                    if lease_lost and (current is None or not current.cancelling()):
+                    if stop.is_set() and (current is None or not current.cancelling()):
                         logger.warning(
                             "Выполнение прервано из-за потери lease: session_id=%s, run_id=%s",
                             session_id,
@@ -386,6 +425,7 @@ class SessionRunner:
                         }
                     raise
                 finally:
+                    stop.set()
                     try:
                         if not logic_task.done():
                             logic_task.cancel()
@@ -413,11 +453,13 @@ class SessionRunner:
                     raise
                 try:
                     failed = await _finish_status_update(
-                        self._dao.mark_run_failed(
-                            run_uuid,
-                            expected_reconcile_attempts=lease_token,
-                            expected_resume_seq=resume_seq,
-                            error_message=_ERROR_INTERNAL,
+                        commit_terminal(
+                            self._dao.mark_run_failed(
+                                run_uuid,
+                                expected_reconcile_attempts=lease_token,
+                                expected_resume_seq=resume_seq,
+                                error_message=_ERROR_INTERNAL,
+                            )
                         )
                     )
                     if not failed and await _finish_status_update(finish_cancellation()):
@@ -469,11 +511,13 @@ class SessionRunner:
                         _ERROR_TIMEOUT if deadline_expired else _ERROR_CANCELLED_LAST_TRY
                     )
                     transitioned = await _finish_status_update(
-                        self._dao.mark_run_failed(
-                            run_uuid,
-                            expected_reconcile_attempts=lease_token,
-                            expected_resume_seq=resume_seq,
-                            error_message=error_message,
+                        commit_terminal(
+                            self._dao.mark_run_failed(
+                                run_uuid,
+                                expected_reconcile_attempts=lease_token,
+                                expected_resume_seq=resume_seq,
+                                error_message=error_message,
+                            )
                         )
                     )
                 else:

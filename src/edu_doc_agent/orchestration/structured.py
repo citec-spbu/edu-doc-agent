@@ -12,13 +12,14 @@ import asyncio
 import functools
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from typing import Annotated, Any
 
 import openai
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage
-from pydantic import BaseModel, ValidationError
+from pydantic import AfterValidator, BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,78 @@ RETRY_DELAY = 1.0  # секунд перед первым повтором, да
 BUSY_FACTOR = (
     5  # «модель занята» (429): ждать в 5 раз дольше — короткие повторы клиента не помогают
 )
+
+# Служебный фрагмент может идти после обычного ответа. У JSON ищем начало поля
+# объекта, в том числе внутри массива. Сами скобки встречаются в формулах и ссылках.
+_SERVICE_FORMAT = re.compile(
+    r"</?(?:think|thinking|reasoning|reasoning_content|analysis|tool_calls?|tool_response|"
+    r"function_call|tool_result)(?:\s[^<>]*)?/?>"
+    r"|<\|(?:im_start|im_end|start|end|channel|message|analysis|assistant|system|tool|"
+    r"tool_call|start_header_id|end_header_id)\|>"
+    r"|\b(?:AIMessage|ToolMessage)\s*\(\s*(?:content|tool_calls)\s*="
+    r"|(?:```|~~~)[ \t]*json\b"
+    r'|\{\s*"(?:[^"\\\r\n]|\\.)*"\s*:',
+    re.IGNORECASE,
+)
+
+_SERVICE_ARRAY_MARKERS = frozenset(
+    {
+        "assistant",
+        "tool_call",
+        "tool_calls",
+        "tool_call_id",
+        "tool_response",
+        "tool_result",
+        "function_call",
+        "aimessage",
+        "toolmessage",
+    }
+)
+
+
+def _array_has_service_marker(value: list[Any]) -> bool:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str) and item.casefold() in _SERVICE_ARRAY_MARKERS:
+            return True
+        if isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def _has_service_json_array(text: str) -> bool:
+    decoder = json.JSONDecoder()
+    position = 0
+    while (start := text.find("[", position)) != -1:
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            position = start + 1
+            continue
+        if isinstance(value, list) and _array_has_service_marker(value):
+            return True
+        position = end
+    return False
+
+
+def has_service_format(text: str) -> bool:
+    cleaned = text.replace("\x00", "")
+    return _SERVICE_FORMAT.search(cleaned) is not None or _has_service_json_array(cleaned)
+
+
+def _validate_prose(text: str) -> str:
+    if has_service_format(text):
+        raise ValueError("служебный формат в тексте для пользователя")
+    return text
+
+
+# Текст модели, который код вставляет в сообщение напрямую, без этапа композиции.
+ModelProse = Annotated[str, AfterValidator(_validate_prose)]
+
+
+class ProviderFinishError(RuntimeError):
+    """Провайдер завершил ответ с ошибкой даже на последней попытке."""
 
 
 async def call_provider[T](call: Callable[[], Awaitable[T]], failed: Callable[[T], bool]) -> T:
@@ -48,8 +121,10 @@ async def call_provider[T](call: Callable[[], Awaitable[T]], failed: Callable[[T
                 "сбой провайдера LLM (%s), повтор через %.0f с", error.status_code, delay
             )
         else:
-            if last or not failed(result):
+            if not failed(result):
                 return result
+            if last:
+                raise ProviderFinishError("finish_reason=error")
             logger.warning("сбой провайдера LLM в ответе, повтор")
         await asyncio.sleep(delay)
     raise AssertionError("недостижимо")
@@ -81,7 +156,7 @@ def user_error(error: BaseException) -> str:
         return "модель не ответила вовремя"
     if isinstance(error, openai.RateLimitError):
         return "превышен лимит запросов к модели"
-    if isinstance(error, openai.APIError):
+    if isinstance(error, openai.APIError | ProviderFinishError):
         return "модель временно недоступна"
     if isinstance(error, StructuredOutputError):
         return "модель отвечала не по формату"

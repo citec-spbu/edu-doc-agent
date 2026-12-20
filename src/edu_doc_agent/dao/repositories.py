@@ -300,6 +300,7 @@ class SessionRunDAO:
                 )
                 .values(
                     status="running",
+                    stream_attempt=Run.stream_attempt + 1,
                     # Старт job сам подтверждает доставку, даже если cron отменён
                     # между enqueue и записью подтверждения в PostgreSQL.
                     reconcile_pending=False,
@@ -734,16 +735,18 @@ class SessionRunDAO:
 
     @asynccontextmanager
     async def guard_graph_write(
-        self, run_id: UUID, resume_seq: int, generation: int
+        self, run_id: UUID, resume_seq: int, generation: int, *, attempt: int | None = None
     ) -> AsyncIterator[bool]:
         """Удерживает блокировку до окончания записи, чтобы очистка её не обогнала."""
         async with self._session_factory() as db:
+            conditions = () if attempt is None else (Run.stream_attempt == attempt,)
             authorized = await db.scalar(
                 select(Run.id)
                 .where(
                     *_running_step(run_id, resume_seq, generation),
                     Run.cancel_requested_at.is_(None),
                     Run.active_graph_thread_id == graph_thread_id(run_id, resume_seq, generation),
+                    *conditions,
                 )
                 .with_for_update(read=True)
             )
@@ -1198,6 +1201,17 @@ class SessionRunDAO:
             )
             await db.commit()
             return result.scalar_one_or_none() is not None
+
+    async def get_terminal_runs(self, run_ids: Sequence[UUID]) -> list[Run]:
+        """Читает зафиксированные исходы для публикации после завершения транзакции."""
+        async with self._session_factory() as db:
+            result = await db.scalars(
+                select(Run).where(
+                    Run.id.in_(run_ids),
+                    Run.status.in_(("completed", "waiting_for_input", "failed", "cancelled")),
+                )
+            )
+            return list(result)
 
     async def get_run(self, session_id: str, run_id: UUID) -> Run | None:
         """Читает Run строго по паре (session_id, run_id)."""

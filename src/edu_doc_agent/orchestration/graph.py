@@ -28,20 +28,22 @@ from langgraph.types import Command, RetryPolicy, interrupt
 from edu_doc_agent.dao.storage import FileStorageError
 from edu_doc_agent.orchestration.agent import answer_message
 from edu_doc_agent.orchestration.check import build_check_subgraph, fgos_codes, select_rules
+from edu_doc_agent.orchestration.composition import ProseGuard
 from edu_doc_agent.orchestration.corrected import apply_draft
 from edu_doc_agent.orchestration.deps import GraphDeps, default_deps
 from edu_doc_agent.orchestration.edits import change_text, edit_text
 from edu_doc_agent.orchestration.generation import build_generation_subgraph
 from edu_doc_agent.orchestration.history import question_turn, remember
-from edu_doc_agent.orchestration.ingest import UnknownDocumentError
+from edu_doc_agent.orchestration.ingest import UnknownDocumentError, ingest_error
 from edu_doc_agent.orchestration.orchestrator import decide
 from edu_doc_agent.orchestration.program import direction_codes, invalidate, session_id_of
 from edu_doc_agent.orchestration.qa import build_qa_subgraph
 from edu_doc_agent.orchestration.report import (
     attach_regulation_sources,
     change_report,
+    check_facts,
     check_report,
-    reporter_message,
+    report_reply,
     save_protocol,
 )
 from edu_doc_agent.orchestration.state import (
@@ -53,6 +55,8 @@ from edu_doc_agent.orchestration.state import (
     empty_scope,
     question,
 )
+from edu_doc_agent.orchestration.streaming import emit_stage, ready
+from edu_doc_agent.orchestration.structured import ProviderFinishError
 from edu_doc_agent.orchestration.tools import SessionTools, document_title
 from edu_doc_agent.validation.findings import Finding
 
@@ -155,6 +159,7 @@ def build_graph(
             "change_id": None,
             "change_explanation": None,
             "reply": None,
+            "reply_kind": None,
             "files": [],
             "run_change_ids": [],
             "fix_queue": None,
@@ -164,6 +169,7 @@ def build_graph(
     async def ingest(state: GraphState, config: RunnableConfig) -> dict:
         """Новые документы сессии. Документ с именем уже загруженного файла — его новая
         версия: прежний документ и его замечания убираются."""
+        await emit_stage("ingest", label="Уточняю состав загруженных документов…")
         assert deps.ingestor is not None
         session_id = session_id_of(config)
         document_ids = list(state["document_ids"])
@@ -195,13 +201,19 @@ def build_graph(
                 }
                 ingested = [key for key in ingested if key not in restore]
             ingested = [key for key in ingested if key in keys]
+        new_keys = {f["storage_key"] for f in files or []} - set(ingested)
+        total = len(new_keys)
         for file in files or []:
-            if file["storage_key"] in ingested:
+            if file["storage_key"] not in new_keys:
                 continue
+            new_keys.remove(file["storage_key"])
+            await emit_stage(
+                "ingest", label="Разбираю документы", current=total - len(new_keys), total=total
+            )
             try:
                 document = await deps.ingestor.ingest(session_id, file)
             except (UnknownDocumentError, ValueError, OSError, FileStorageError) as error:
-                errors.append(str(error) or file["filename"])
+                errors.append(ingest_error(file["filename"], error))
                 ingested.append(file["storage_key"])  # сообщается один раз, не на каждом запуске
                 continue
             for old in await deps.stores.list_documents(session_id):
@@ -244,6 +256,8 @@ def build_graph(
         )
 
     async def orchestrator(state: GraphState, config: RunnableConfig) -> dict:
+        if state["document_ids"]:
+            await emit_stage("orchestrator", label="Определяю состав образовательной программы…")
         tools = await session_tools(state, config)
         documents = await deps.stores.list_documents(session_id_of(config))
         titles = [
@@ -251,16 +265,20 @@ def build_graph(
             for d in documents
             if d.doc_type == "rpd" and getattr(d.data, "title", None)
         ]
+        codes = direction_codes(documents)
+        await emit_stage("orchestrator")
         return await decide(
             deps.models("orchestrator"),
             state,
             tools,
             titles,
-            direction_codes(documents),
+            codes,
             fgos_codes(deps.rules_dir),
+            documents,
         )
 
     async def confirm(state: GraphState, config: RunnableConfig) -> dict:
+        await emit_stage("confirm")
         session_id = session_id_of(config)
         change = await deps.stores.get_change(session_id, state["change_id"])
         assert change is not None
@@ -279,6 +297,7 @@ def build_graph(
             + "\n\nПрименить изменение? Выберите вариант или напишите свой ответ: вопрос "
             "или что доработать."
         )
+        text = await ready("confirmation", text)
         return {
             "pending": question(
                 "confirmation", text, "apply_change", options=options, change_id=change.id
@@ -301,6 +320,7 @@ def build_graph(
         if answer != _APPLY:  # свой текст: решает генератор, который подготовил черновик
             note = HumanMessage(f"Ответ пользователя на черновик (не кнопка): {answer}")
             return Command(goto="generate", update={"work": [*state["work"], note]})
+        await emit_stage("apply_change")
         finding_ids, files = await apply_draft(
             deps, session_id, state["run_id"], change, state["direction_code"], state["finding_ids"]
         )
@@ -309,8 +329,10 @@ def build_graph(
         )
 
     async def reporter(state: GraphState, config: RunnableConfig) -> dict:
+        await emit_stage("report")
         session_id = session_id_of(config)
         parts = []
+        facts = []
         if state["ingest_errors"]:
             parts.append(
                 "Не удалось обработать файлы:\n"
@@ -323,10 +345,8 @@ def build_graph(
             if (c := await deps.stores.get_change(session_id, i)) and c.status != "superseded"
         ]
         applied = [c for c in changes if c.status == "applied"]
-        titles = {}
-        if changes:
-            documents = await deps.stores.list_documents(session_id)
-            titles = {d.document_id: document_title(d) for d in documents}
+        documents = await deps.stores.list_documents(session_id)
+        titles = {d.document_id: document_title(d) for d in documents}
         if (summary := state["check_summary"]) is not None:
             # проверка с исправлением: найденное проверкой = открытые + снятые правками
             resolved = [Finding.model_validate(f) for c in applied for f in c.resolved_findings]
@@ -342,15 +362,21 @@ def build_graph(
             files += [saved] if saved else []
             name = saved["filename"] if saved else None
             parts.append(check_report(summary, findings, name, resolved))
+            facts += check_facts(summary, findings, resolved)
         if state["kind"] in ("change", "check_and_fix"):
             if not changes:
                 parts.append("Изменений нет: нет исправимых нарушений или цели изменения.")
             else:
                 after_check = summary is not None
-                parts += [change_report(c, titles, after_check=after_check) for c in changes]
+                outcomes = [change_report(c, titles, after_check=after_check) for c in changes]
+                parts += outcomes
+                facts += outcomes
         protocol = "\n\n".join(parts)
-        message = await reporter_message(deps.models("reporter"), protocol) if protocol else None
-        return {"reply": "\n\n".join(p for p in (message, protocol) if p), "files": files}
+        guard = ProseGuard(
+            select_rules(deps.rules_dir, state["direction_code"], empty_scope()), documents
+        )
+        reply = await report_reply(deps.models("reporter"), protocol, facts, guard)
+        return {"reply": reply, "reply_kind": "report", "files": files}
 
     async def remember_turns(state: GraphState) -> dict:
         """Ответ запуска — в диалог сессии; ранние реплики сворачиваются в краткое содержание."""
@@ -383,7 +409,7 @@ def build_graph(
     graph.add_node("start", start)
     graph.add_node("ingest", ingest)
     # временная ошибка LLM, не снятая повторами клиента (ADR-0003): узел повторяется целиком
-    llm_retry = RetryPolicy(max_attempts=3, retry_on=openai.APIError)
+    llm_retry = RetryPolicy(max_attempts=3, retry_on=(openai.APIError, ProviderFinishError))
     graph.add_node("orchestrator", orchestrator, retry_policy=llm_retry)
     graph.add_node("ask_user", _ask_user, destinations=_ASK_TARGETS)
     graph.add_node("check", build_check_subgraph(deps))

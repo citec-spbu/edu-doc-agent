@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from edu_doc_agent.orchestration.agent import run_agent, to_json
 from edu_doc_agent.orchestration.check import course_matches, course_mentioned
+from edu_doc_agent.orchestration.composition import ProseGuard, call_ids
 from edu_doc_agent.orchestration.history import dialogue
 from edu_doc_agent.orchestration.state import (
     Action,
@@ -30,6 +31,8 @@ from edu_doc_agent.orchestration.state import (
     empty_scope,
     question,
 )
+from edu_doc_agent.orchestration.stores import StoredDocument
+from edu_doc_agent.orchestration.streaming import clean, ready
 from edu_doc_agent.orchestration.tools import SessionTools
 
 SKIP_FGOS = "Проверить без ФГОС"
@@ -223,6 +226,7 @@ async def decide(
     titles: list[str],
     codes: list[str],
     available: list[str],
+    documents: list[StoredDocument],
 ) -> dict:
     """Обновление состояния: вид и объём работы либо вопрос пользователю. `titles` —
     названия загруженных дисциплин, `codes` — коды направления из документов, `available` —
@@ -239,7 +243,12 @@ async def decide(
         if fixed is not None and result.kind not in (fixed, "unclear"):
             return [f"вид запроса задан интерфейсом: kind={fixed}"]
         if result.kind == "unclear":
-            return [] if result.question else ["при kind=unclear нужен question"]
+            if not clean(result.question or ""):
+                return ["при kind=unclear нужен question"]
+            guard = ProseGuard(tools.rules, documents, call_ids(history))
+            if leaked := guard.problems([result.question, *result.options]):
+                return ["Не называй служебные имена: " + ", ".join(leaked)]
+            return []
         problems = _code_problems(result, state, codes, available, history)
         if result.kind == "check_and_fix" and not _asks_to_fix(state["messages"]):
             problems.append(
@@ -276,7 +285,8 @@ async def decide(
         assert decision.question is not None
         # код направления пользователь пишет сам; кнопка — только отказ от ФГОС
         options = [SKIP_FGOS] if decision.about == "direction_code" else decision.options
-        pending = question("clarification", decision.question, "orchestrator", options=options)
+        text = await ready("clarification", decision.question)
+        pending = question("clarification", text, "orchestrator", options=options)
         return {"pending": pending}
     scope: Scope = {
         # недостающие дисциплины — в объёме: проверка сообщит, что их документов нет

@@ -218,6 +218,26 @@ def test_checker_quote_fixed_then_reviewer_confirms(llm_rules: Path) -> None:
     assert "Данные документов (JSON)" in review and GOALS in review  # те же данные, что у чекера
 
 
+def test_embedded_service_output_in_finding_and_summary_is_retried(llm_rules: Path) -> None:
+    bad = "Есть замечание. <think>черновик</think>"
+    quote = "научить готовить борщ"
+    models = Models(
+        checker=[answer(False, quote, bad), answer(False, quote, "Цели расходятся.")],
+        reviewer=[call("ReviewerVerdict", confirm=True, reason="Подтверждено.")],
+        reporter=[
+            call("ReporterAnswer", message=bad),
+            call("ReporterAnswer", message="Нужно уточнить цели."),
+        ],
+    )
+
+    found, reply = run_checker(llm_rules, models)
+
+    assert len(models.calls("checker")) == len(models.calls("reporter")) == 2
+    assert any(f.message == "Цели расходятся." for f in found)
+    assert reply.startswith("Нужно уточнить цели.\n\n")
+    assert "черновик" not in reply
+
+
 def test_checker_withdraws_after_review(llm_rules: Path) -> None:
     fake = [{"document": "a.md", "quote": "выдумка"}]
     models = Models(
@@ -862,3 +882,27 @@ def test_summary_that_repeats_the_protocol_is_dropped() -> None:
 
     assert asyncio.run(reporter_message(echo, protocol)) is None
     assert asyncio.run(reporter_message(short, protocol)) == "Цели заменены."
+
+
+def test_review_progress_has_no_private_text(llm_rules: Path) -> None:
+    from edu_doc_agent.orchestration.session import run_turn
+
+    models = Models(
+        checker=[answer(False, "научить готовить борщ")],
+        reviewer=[call("ReviewerVerdict", confirm=True, reason="приватное рассуждение")],
+    )
+    graph, _ = make_graph(models, {"a.md": ("rpd", rpd(goals=GOALS))}, rules_dir=llm_rules)
+    events = []
+
+    async def collect(event):
+        events.append(event)
+
+    turn = asyncio.run(
+        run_turn(
+            graph, "s1", "r", "проверь", files=inputs("a.md"), action="check", on_event=collect
+        )
+    )
+    codes = [e.stage for e in events if e.type == "stage"]
+    assert codes.index("check_llm") < codes.index("review") < codes.index("check_assemble")
+    assert "приватное рассуждение" not in str(events)
+    assert [e.delta for e in events if e.type == "token"] == [turn.reply]

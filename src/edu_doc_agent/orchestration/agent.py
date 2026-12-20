@@ -7,6 +7,7 @@
 `max_steps` вызовов модели — `AgentLimitError` (ADR-0003, «Повторы и восстановление»).
 """
 
+import asyncio
 import functools
 import json
 import logging
@@ -26,8 +27,11 @@ from langchain_core.messages import (
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field, ValidationError
 
+from edu_doc_agent.events import StageCode
+from edu_doc_agent.orchestration.streaming import check_cancelled, emit_stage
 from edu_doc_agent.orchestration.structured import (
     MAX_SCHEMA_RETRIES,
+    ModelProse,
     call_provider,
     decode_json_strings,
 )
@@ -65,6 +69,7 @@ def to_json(value: Any) -> str:
 
 async def _invoke(bound: Any, history: list[BaseMessage]) -> BaseMessage:
     """Вызов модели; временный сбой провайдера повторяется (`call_provider`)."""
+    await check_cancelled()
     return await call_provider(
         functools.partial(bound.ainvoke, history),
         lambda ai: ai.response_metadata.get("finish_reason") == "error",
@@ -108,7 +113,7 @@ class AskUser(Question):
     текст для документа. Работа приостанавливается до ответа; ответ придёт результатом этого
     вызова (с его answer_id), и работа продолжится."""
 
-    draft: str | None = Field(
+    draft: ModelProse | None = Field(
         None,
         description="текст для документа, который ты предлагаешь (цели, миссия, аннотация, "
         "результат обучения), целиком; пользователь примет его кнопкой «Принять текст» или "
@@ -191,7 +196,9 @@ def _seen_calls(history: Sequence[BaseMessage], skip: set[str]) -> set[str]:
     }
 
 
-async def _tool_reply(call: dict[str, Any], tools: dict[str, BaseTool], seen: set[str]) -> str:
+async def _tool_reply(
+    call: dict[str, Any], tools: dict[str, BaseTool], seen: set[str], stage: StageCode
+) -> str:
     """Результат инструмента; повтор вызова с теми же аргументами не выполняется."""
     tool = tools.get(call["name"])
     if tool is None:
@@ -203,11 +210,28 @@ async def _tool_reply(call: dict[str, Any], tools: dict[str, BaseTool], seen: se
             "его: используй результат, вызови другой инструмент или дай итог."
         )
     seen.add(key)
+    if tool.name in {"search_all_regulations", "get_fgos_clause", "get_spbu_clause"}:
+        await emit_stage("qa", label="Ищу информацию в нормативных документах…")
+    elif tool.name in {"get_plan_entries", "get_plan_summary"}:
+        await emit_stage(stage, label="Изучаю учебный план…")
+    elif tool.name in {"get_document_outline", "read_section", "search_document"}:
+        await emit_stage(stage, label="Изучаю разделы документа…")
+    elif tool.name == "get_matrix_rows":
+        await emit_stage(stage, label="Изучаю матрицу компетенций…")
     try:
         return to_json(await tool.ainvoke(call["args"]))
-    except Exception as error:  # ошибку инструмента видит модель и исправляет вызов
-        logger.info("инструмент %s: %s", call["name"], error)
-        return f"Ошибка инструмента: {error}"
+    except asyncio.CancelledError:
+        raise
+    except ValueError as error:  # ошибка аргументов: сообщение нужно модели для исправления
+        logger.info("инструмент %s: ошибка вызова (%s)", call["name"], type(error).__name__)
+        return f"Ошибка вызова инструмента {call['name']}: {error}. Исправь аргументы вызова."
+    except Exception as error:  # неожиданный сбой: модели — безопасный ответ, в лог — тип
+        logger.warning("инструмент %s: сбой (%s)", call["name"], type(error).__name__)
+        return (
+            f"Не удалось выполнить инструмент {call['name']} из-за внутренней ошибки. "
+            "Проверь аргументы вызова; если они корректны, не повторяй тот же вызов: "
+            "выбери другой инструмент или сообщи пользователю, что данные временно недоступны."
+        )
 
 
 def _log_step(finals: dict[str, type[BaseModel]], step: int, started: float, ai: Any) -> None:
@@ -308,7 +332,7 @@ async def run_agent_turn(
                 else:
                     content = "Итог уже принят, этот вызов лишний."
             else:
-                content = await _tool_reply(call, by_name, seen)
+                content = await _tool_reply(call, by_name, seen, "generate" if ask else "qa")
             replies.append(ToolMessage(content, tool_call_id=call["id"], name=name))
         if asked is not None:
             try:

@@ -1,12 +1,15 @@
-"""Finite, single-attempt HTTP operations. No backend internals or retries."""
+"""Single-attempt HTTP operations against the public API."""
 
 import os
-from collections.abc import Iterable
+import re
+from collections.abc import AsyncIterator, Iterable
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
+
+from edu_doc_agent.events import RunEvent, StageEvent, TerminalEvent
 
 if __package__:
     from .models import Document, Message, Run, SessionList, SessionMetadata, Snapshot
@@ -15,6 +18,86 @@ else:
 
 
 SESSIONS_PATH = "/api/v1/sessions"
+_EVENT = TypeAdapter(RunEvent)
+_MAX_FRAME = 64 * 1024
+
+
+async def _frames(response: httpx.Response) -> AsyncIterator[bytes]:
+    """Split UTF-8 SSE on blank lines, bounding even unterminated frames."""
+    frame = bytearray()
+    after_cr = False
+    in_line = False
+    async for chunk in response.aiter_bytes():
+        if after_cr:
+            chunk = chunk.removeprefix(b"\n")
+        after_cr = chunk.endswith(b"\r")
+        parts = re.split(rb"\r\n?|\n", chunk)
+        for index, part in enumerate(parts):
+            if part:
+                in_line = True
+            if len(frame) <= _MAX_FRAME:
+                frame.extend(part[: _MAX_FRAME + 1 - len(frame)])
+            if index == len(parts) - 1:
+                break
+            if not in_line:
+                if frame and len(frame) <= _MAX_FRAME:
+                    yield bytes(frame)
+                frame.clear()
+            elif len(frame) <= _MAX_FRAME:
+                frame.append(10)
+            in_line = False
+
+
+def _decode_frame(frame: bytes) -> tuple[tuple[int, ...] | None, RunEvent] | None:
+    name = event_id = ""
+    data = []
+    for line in frame.decode("utf-8-sig").split("\n"):
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if field == "event":
+            name = value
+        elif field == "data":
+            data.append(value)
+        elif field == "id":
+            event_id = value
+    if not name or not data:
+        return None
+    event = _EVENT.validate_json("\n".join(data), strict=True)
+    if event.type != name:
+        return None
+    if event_id and not re.fullmatch(r"[0-9]+(?::[0-9]+){3}", event_id):
+        return None
+    cursor = tuple(map(int, event_id.split(":"))) if event_id else None
+    return cursor, event
+
+
+async def _progress(response: httpx.Response) -> AsyncIterator[StageEvent | TerminalEvent | None]:
+    cursor = None
+    snapshot_stage = False
+    async for frame in _frames(response):
+        try:
+            decoded = _decode_frame(frame)
+        except ValueError:
+            continue
+        if decoded is None:
+            continue
+        event_id, event = decoded
+        # Only the last frame of a snapshot has an ID. A token can carry
+        # that watermark even though its text never enters the UI.
+        if event_id is not None:
+            if cursor is not None and event_id <= cursor:
+                continue
+            replaced = cursor is not None and event_id[:3] != cursor[:3]
+            cursor = event_id
+            if replaced and not snapshot_stage and event.type in ("message_start", "token"):
+                yield None
+            snapshot_stage = False
+        if isinstance(event, StageEvent):
+            snapshot_stage = event_id is None
+            yield event
+        elif isinstance(event, TerminalEvent):
+            yield event
+            return
 
 
 class APIError(Exception):
@@ -249,3 +332,22 @@ class APIClient:
 
     def status(self, session_id: str, run_id: str) -> Run:
         return self._decode(self._request("GET", self._path(session_id, "runs", run_id)), Run)
+
+    async def run_events(
+        self, session_id: str, run_id: str
+    ) -> AsyncIterator[StageEvent | TerminalEvent | None]:
+        """One connection. The server replays its snapshot without Last-Event-ID."""
+        url = self.base_url + self._path(session_id, "runs", run_id, "events")
+        # The server sends a keep-alive every 15 seconds.
+        try:
+            async with (
+                httpx.AsyncClient(timeout=httpx.Timeout(25, connect=3)) as client,
+                client.stream("GET", url, headers={"Accept": "text/event-stream"}) as response,
+            ):
+                media_type = response.headers.get("content-type", "").partition(";")[0]
+                if response.status_code != 200 or media_type.strip().lower() != "text/event-stream":
+                    raise APIError("Поток событий недоступен.", response.status_code)
+                async for event in _progress(response):
+                    yield event
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError) as exc:
+            raise APIError("Поток событий прерван.") from exc

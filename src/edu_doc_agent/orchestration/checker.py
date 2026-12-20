@@ -25,7 +25,12 @@ from edu_doc_agent.extraction.md_utils import split_sections
 from edu_doc_agent.extraction.models import RPDExtraction
 from edu_doc_agent.extraction.source import SourceRef
 from edu_doc_agent.orchestration.fields import field_title
-from edu_doc_agent.orchestration.structured import StructuredOutputError, invoke_structured
+from edu_doc_agent.orchestration.streaming import check_progress
+from edu_doc_agent.orchestration.structured import (
+    ModelProse,
+    StructuredOutputError,
+    invoke_structured,
+)
 from edu_doc_agent.orchestration.tools import plain_data
 from edu_doc_agent.validation.catalog import Rule
 from edu_doc_agent.validation.checks import CheckOutcome, not_checked, passed, violation
@@ -79,22 +84,22 @@ class Quote(BaseModel):
 
 class CheckerAnswer(BaseModel):
     satisfied: bool = Field(description="true — правило выполнено, false — нарушено")
-    explanation: str
+    explanation: ModelProse
     quotes: list[Quote] = []
-    not_checked_reason: str | None = Field(
+    not_checked_reason: ModelProse | None = Field(
         default=None, description="почему по переданным данным нельзя проверить правило"
     )
 
 
 class ReviewerVerdict(BaseModel):
     confirm: bool = Field(description="true — вывод чекера верен, нарушение есть")
-    reason: str
+    reason: ModelProse
     quotes: list[Quote] = Field(default=[], description="при confirm = false: цитаты из документов")
 
 
 class CheckerReply(BaseModel):
     keep: bool = Field(description="true — нарушение остаётся, false — снято")
-    explanation: str
+    explanation: ModelProse
 
 
 @dataclass
@@ -307,8 +312,8 @@ async def check_rule(
     for _ in range(MAX_FIXES + 1):
         try:
             answer = clean_quotes(await invoke_structured(checker, CheckerAnswer, history))
-        except StructuredOutputError as error:
-            return CheckerVerdict(not_checked(f"ответ агента-чекера не по схеме: {error}"), [])
+        except StructuredOutputError:
+            return CheckerVerdict(not_checked("ответ модели не по схеме"), [])
         if answer.not_checked_reason and answer.not_checked_reason.strip():
             return CheckerVerdict(not_checked(answer.not_checked_reason.strip()), [])
         problems = verify_answer(answer, unit, quote_texts)
@@ -338,6 +343,7 @@ async def _review(
     checker_history: list[BaseMessage],
 ) -> CheckerVerdict:
     """Спор ревьюера с чекером: до `MAX_REVIEW_ROUNDS` раундов, затем решает человек."""
+    await check_progress("review", "Перепроверяю найденные нарушения…")
     evidence = [Evidence(document=q.document, quote=q.quote) for q in answer.quotes]
     sections = _sections_with(answer.quotes, case.texts)
     quotes = "\n".join(f"- [{q.document}] «{q.quote}»" for q in answer.quotes)
